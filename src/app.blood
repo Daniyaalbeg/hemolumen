@@ -42,6 +42,8 @@ pub enum Msg {
     Export
     Settled
     Woke
+    /// Look at whoever is calling again.
+    Listen
     Save
     Resized(ui.WindowInfo)
     Use(Decoder)
@@ -82,6 +84,7 @@ pub struct App {
     pub show: Show = .All
     pub mix: Mix = .Hue
     pub folder: str = ""
+    pub folder_path: str = ""
     /// Counts the folders opened, to tell late work for an earlier one apart.
     pub round: u64 = 0
     pub scanning: bool = false
@@ -154,6 +157,11 @@ pub struct App {
 
     // Requests for the parts of the program that can touch the system.
     pub want_open: bool = false
+    /// A folder or photo a command asked for.
+    pub want_path: Option<str> = .None
+    pub want_quit: bool = false
+    /// Commands that are calling and haven't been answered yet.
+    pub callers: Vec<Caller> = []
     pub want_export: bool = false
     pub redraw: bool = true
     /// Something in the window changed outside of `on`, so it needs a new frame.
@@ -379,7 +387,7 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Settled | .Woke => a.replan = true
         .Use(d) => { a.decoder = d; a.again = true }
         .Glass(f) => { checkpoint(mut a); let e = a.edit(); e.lens = f; change(mut a, e); a.replan = true }
-        .Save => ()
+        .Save | .Listen => ()
         .CropOpen => {
             if a.current() is .Some(i) && !a.photos[i].broken {
                 if a.mode is .Grid { see(mut a, .Photo) }

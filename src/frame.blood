@@ -131,6 +131,14 @@ priv fn toward(a: Box4, b: Box4, angle: f32, shape: f32) -> Box4 {
     best
 }
 
+/// The same frame moved around a point, or as near to it as it can get: sideways first, then up or down.
+pub fn Crop.around(c: Crop, x: f32, y: f32, shape: f32) -> Crop {
+    let from = c.on_screen(shape)
+    let to = Crop { x, y, ..c }.on_screen(shape)
+    let side = toward(from, Box4 { x: to.x, ..from }, c.angle, shape)
+    from_screen(toward(side, Box4 { y: to.y, ..side }, c.angle, shape), c.angle, shape)
+}
+
 /// What part of the frame is held: -1, 0 or 1 across and down. Both 0 moves the whole frame.
 @derive(Copy, Eq)
 pub struct Grip { pub x: i64 = 0, pub y: i64 = 0 }

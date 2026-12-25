@@ -41,14 +41,14 @@ pub fn Book.keep(mut b: Book, at: str, w: Work) {
     b.works.insert(filed(w.id, at), w)
 }
 
-/// One line for each photo with something to remember.
+/// One line for each photo with something to remember. That a photo has no edits is worth remembering
+/// when it had some at another place, or it would get those back.
 pub fn write_book(b: Book) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     b.works.for_each { key, w =>
-        if !w.blank() {
-            let at = (key.find(" ") ?? 0) + 1
-            write_line(mut out, key[at..], w)
-        }
+        let at = (key.find(" ") ?? 0) + 1
+        let elsewhere = if b.of_photo.get_view(w.id) is .Some(p) { p != key[at..] } else { false }
+        if !w.blank() || elsewhere { write_line(mut out, key[at..], w) }
     }
     move out
 }

@@ -12,6 +12,11 @@ pub struct Trial {
     since: u64 = 0
     kept: f32 = 0.0
     pub export_to: Option<u64> = .None
+    /// Something to do as a command from outside would.
+    pub command: Option<Ask> = .None
+    /// Compare the screen with what `render` makes, and how far apart they turned out.
+    pub compare: bool = false
+    pub apart: u64 = 999
     /// The two folders `--try FOLDER OUTPUT/swap` goes back and forth between, and the next to open.
     pair: Vec<str> = []
     pub reopen: Option<str> = .None
@@ -111,7 +116,7 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
     }
     let ready = match t.step {
         0 => !a.scanning && a.photos.len() > 0 && grid_ready(a)
-        2 | 3 | 4 | 14 | 21 | 29 | 32 => raw && t.wait > 4
+        2 | 3 | 4 | 14 | 21 | 29 | 32 | 43 | 44 | 45 => raw && t.wait > 4
         22 | 30 => a.framing && t.wait > 4
         33 => a.zoomed && a.sharp && e.full.photo == a.shown[a.at] && t.wait > 4
         37 => raw && e.half.lens is .Never && t.wait > 4
@@ -212,12 +217,41 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
         39 => { t.check("As shot goes back to what the camera did", ed.lens is .Camera && a.shot.lens_data != ""); press(sh, 1350.0, NOISE_Y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1360.0), at16(NOISE_Y)) }
         40 => { t.check("the Noise slider moves (${ed.noise}), and the picture follows", ed.noise > 55.0 && e.quiet_for is .Some(c) && c.light == ed.noise); lift(sh, 1360.0, NOISE_Y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1100.0), at16(NOISE_Y)) }
         41 => { click(sh, 1350.0, NOISE_Y); click(sh, 1350.0, NOISE_Y) }
-        42 => t.check("double-clicking puts it back", ed.noise == PARAMS[44].usual)
+        42 => {
+            t.check("double-clicking puts it back", ed.noise == PARAMS[44].usual)
+            let p = a.photos[a.shown[a.at]].path.clone()
+            t.command = .Some(Ask { act: "change", photos: [Target { path: p.clone(), real: move p, id: a.photos[a.shown[a.at]].work.id }], set: ["look=mono"], label: "a try" })
+            t.kept = ed.look.to_f32()
+        }
+        43 => {
+            t.check("a command from outside changes the photo on screen (colour ${most_colour(e.out)})", ed.look == 12 && most_colour(e.out) <= 8)
+            let _ = sh.screenshot("${t.to}/10-command.png")
+            key(sh, 122, 1)
+        }
+        44 => { t.check("and Command-Z takes it back (colour ${most_colour(e.out)})", ed.look.to_f32() == t.kept && most_colour(e.out) > 30); t.compare = true }
+        45 => t.check("`render` makes the very pixels on screen (${e.plain.w}x${e.plain.h}, ${t.apart} apart)", t.apart == 0)
         _ => { t.over = true }
     }
     t.step += 1
     t.wait = 0
     t.since = now
+}
+
+/// The most that any part of the picture on screen differs from the one a command would make.
+pub fn screen_apart(a: App, e: Eye) -> u64 needs { std.sys.Fs, LibRaw, std.tasks.Tasks } {
+    let .Some(i) = a.current() else { return 999 }
+    let s = try { still(a.photos[i].path, a.edit(), std.num.max(e.plain.w, e.plain.h), .All, .Blood)? } catch { std.sys.IoError { .. } | Unreadable { .. } => return 999 }
+    if s.pic.w != e.plain.w || s.pic.h != e.plain.h || s.pic.px.len() != e.out.len() { return 998 }
+    let most: u64 = 0
+    for k in 0..e.out.len() { most = std.num.max(most, (std.num.max(e.out[k], s.pic.px[k]) - std.num.min(e.out[k], s.pic.px[k])).to_u64()) }
+    most
+}
+
+/// The strongest colour in a picture: the most that red and blue are apart.
+priv fn most_colour(px: [u8]) -> u64 {
+    let most: u64 = 0
+    for i in 0..px.len() / 4 { most = std.num.max(most, (std.num.max(px[i * 4], px[i * 4 + 2]) - std.num.min(px[i * 4], px[i * 4 + 2])).to_u64()) }
+    most
 }
 
 /// Whether a crop shows the same part of a photo on the camera's preview, which you flip through, as

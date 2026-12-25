@@ -130,6 +130,34 @@ pub fn is_raw(name: str) -> bool {
     false
 }
 
+/// What is in one folder: its RAW files in order, and the folders in it, last one first.
+priv fn look_in(folder: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let deeper: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { deeper.push(std.path.join(folder, e.name)) }
+        else if is_raw(e.name) { found.push(std.path.join(folder, e.name)) }
+    }
+    found.sort()
+    deeper.sort()
+    deeper.reverse()
+    (move found, move deeper)
+}
+priv const DEEPEST: u64 = 12
+
+/// Every RAW file under a folder, in the order the window lists them.
+pub fn raws_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folders: Vec<(str, u64)> = [(path.clone(), 0u64)]
+    while (try folders.pop()).ok() is .Some(at) {
+        let (found, deeper) = look_in(at.0)
+        if at.1 < DEEPEST { for f in deeper { folders.push((f.clone(), at.1 + 1)) } }
+        for f in move found { out.push(move f) }
+    }
+    move out
+}
+
 /// List the RAW files under `path`, sending each folder's files as soon as they are known.
 priv fn search(path: str, round: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>, out: std.sync.Channel<Sent>, bell: i32) needs { std.sys.Fs, Bell } {
     let folders: Vec<(str, u64)> = [(path.clone(), 0u64)]
@@ -137,18 +165,8 @@ priv fn search(path: str, round: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>
         // Another folder was opened: stop looking through this one.
         let replaced = std.sync.Shared.with_mutex(desk) { mut d => d.search is .Some(_) }
         if replaced { return }
-        let entries = std.sys.Fs.list(at.0) ?? []
-        let found: Vec<str> = []
-        let deeper: Vec<str> = []
-        for e in entries {
-            if e.name.starts_with(".") { continue }
-            if e.kind is .Dir { deeper.push(std.path.join(at.0, e.name)) }
-            else if is_raw(e.name) { found.push(std.path.join(at.0, e.name)) }
-        }
-        found.sort()
-        deeper.sort()
-        deeper.reverse()
-        if at.1 < 12 { for f in deeper { folders.push((f.clone(), at.1 + 1)) } }
+        let (found, deeper) = look_in(at.0)
+        if at.1 < DEEPEST { for f in deeper { folders.push((f.clone(), at.1 + 1)) } }
         if found.len() > 0 {
             let _ = out.send(Sent { round, done: .Found { photos: move found, last: false } })
             Bell.ring(bell)

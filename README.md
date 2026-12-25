@@ -20,6 +20,7 @@ like. *Hemo* is blood, and a *lumen* is both a unit of light and the inside of a
   the camera stores in the file.
 - **Sharpening** that can leave skies and skin alone.
 - **Culling.** Pick or reject, then export one photo or every pick as JPEG.
+- **Works for agents too.** One command, `hemolumen`, does everything the window does.
 - **Never writes to your photos.** Edits are kept in one text file in your Library folder.
 
 ![The crop tool](docs/crop.jpg)
@@ -59,6 +60,31 @@ Then click **Open** and choose a folder or a single photo.
 | ⌘E | Export JPEG. With **Picks** showing, exports all of them |
 
 Double-click a slider or color wheel to reset it.
+
+## For agents and scripts
+
+The app is also a command. It lists, looks at, grades, culls and exports photos, with the window open or
+closed. When it is open, you see each change as it is made, and ⌘Z undoes it.
+
+```sh
+make install-cli                                      # links `hemolumen` into ~/.local/bin
+hemolumen sheet ~/Pictures/trip                       # 24 photos on one numbered JPEG
+hemolumen render A.ARW exposure=0.4 look=chrome       # try settings without saving them
+hemolumen set A.ARW exposure=0.4 look=chrome
+hemolumen copy A.ARW B.ARW C.ARW
+hemolumen undo
+hemolumen export ~/Pictures/trip --picks --to ~/Desktop/trip
+```
+
+Every command takes `--json`. To teach an agent, give it [the skill](skills/hemolumen/SKILL.md):
+
+```sh
+npx skills add Daniyaalbeg/hemolumen
+```
+
+[docs/cli.md](docs/cli.md) has the details. The design follows
+[Hex](https://github.com/anomalyco/hex)'s command: one that drives the open app, answers in JSON and has
+fixed exit codes.
 
 ## Which cameras
 
@@ -139,10 +165,14 @@ exported files.
 | `develop.blood`, `look.blood` | Sliders, color and the film looks |
 | `desk.blood`, `host.blood` | Background work, caches, the window loop |
 | `app.blood`, `view.blood` | State and interface |
+| `cli.blood`, `words.blood`, `skill.blood` | The command, the names of its settings, and the guide for agents |
+| `control.blood` | Changing photos from outside: the lock, the socket and undo |
+| `still.blood` | Pictures without a window: renders, sheets and their numbers |
 | `store.blood` | Saved edits: `~/Library/Application Support/Hemolumen/edits.tsv` |
 
 ```sh
 make check                                       # types, lint, unit tests
+make check-live PHOTOS=FOLDER                    # commands against an open window
 build/hemolumen --race FILE...                   # LibRaw against Blood, with every value compared
 build/hemolumen --same FILE...                   # the same, from file to finished scene
 build/hemolumen --chew FILE...                   # damaged copies of a file

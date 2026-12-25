@@ -4,7 +4,10 @@ BREW ?= /opt/homebrew
 APP := build/Hemolumen.app/Contents
 LIBS := libraw/lib/libraw_r.25.dylib libomp/lib/libomp.dylib jpeg-turbo/lib/libjpeg.8.dylib little-cms2/lib/liblcms2.2.dylib
 
-.PHONY: all app run check
+# Where `make install-cli` puts the `hemolumen` command. It has to be on your PATH.
+BIN ?= $(HOME)/.local/bin
+
+.PHONY: all app run check check-live install-cli skill
 all: app
 
 build/hemolumen: src/*.blood native/*.c native/*.h package.blood
@@ -29,7 +32,22 @@ app: build/hemolumen packaging/Info.plist
 run: app
 	open build/Hemolumen.app
 
-check:
+# The command is the app itself, so this is a link to it.
+install-cli: app
+	mkdir -p $(BIN)
+	ln -sfn "$(CURDIR)/$(APP)/MacOS/Hemolumen" "$(BIN)/hemolumen"
+	"$(BIN)/hemolumen" --version
+
+# The guide for agents is kept in src/skill.blood, and this copy of it is for `npx skills add`.
+skill: build/hemolumen
+	build/hemolumen skill > skills/hemolumen/SKILL.md
+
+# Commands against an open window: make check-live PHOTOS=folder-with-raws
+check-live: build/hemolumen
+	python3 scripts/check-live.py build/hemolumen "$(PHOTOS)"
+
+check: build/hemolumen
 	blood check
 	blood lint
 	blood test
+	build/hemolumen skill | cmp - skills/hemolumen/SKILL.md

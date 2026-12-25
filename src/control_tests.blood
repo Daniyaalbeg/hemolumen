@@ -1,0 +1,232 @@
+namespace hemolumen
+
+priv fn why(s: str) -> str { try { let _ = read_change(s)?; "fine" } catch { Refusal { code, .. } => code } }
+
+/// An edit after some settings, or untouched when one of them is refused.
+priv fn after(set: Vec<str>, from: Edit, shape: f32) -> Edit {
+    try { Ask { set: set.clone() }.outcome(Work { edit: from }, Target { shape })?.edit } catch { Refusal { .. } => Edit {} }
+}
+
+test "every slider has one name on the command line, and every name works" {
+    for p in PARAMS {
+        let n: u64 = 0
+        for w in WORDS { if w.is == .Slider(p.id) { n += 1 } }
+        assert n == 1
+    }
+    for w in WORDS {
+        let same: u64 = 0
+        for o in WORDS { if o.name == w.name { same += 1 } }
+        assert same == 1
+        if w.range() is .Some(r) {
+            let at = w.name
+            assert r.0 <= r.2 && r.2 <= r.1
+            let e = after(["$at=${say(r.1)}"], Edit {}, 1.5)
+            // 360 degrees is 0 again.
+            let shown = if w.is is .WheelHue(_) { "0" } else { say(r.1) }
+            assert value_of(e, w.is) == shown
+            assert after(["$at=default"], e, 1.5) == (Edit {})
+            assert why("$at=${say(r.1 + 1.0)}") == "invalid-value"
+        }
+    }
+}
+
+test "settings are read the way people write them" {
+    assert after(["exposure=+0.5", "exposure-=0.2"], Edit {}, 1.5).exposure == 0.3
+    assert after(["exposure=4.9", "exposure+=3"], Edit {}, 1.5).exposure == 5.0
+    assert after(["look=classic neg"], Edit {}, 1.5).look == 5
+    assert after(["look=Velvia"], Edit {}, 1.5).look == 2
+    assert after(["look=portrait+"], Edit {}, 1.5).look == 6
+    assert after(["look=portrait"], Edit {}, 1.5).look == 7
+    assert after(["look=none"], Edit { look: 3 }, 1.5).look == 0
+    assert after(["lens=off"], Edit {}, 1.5).lens is .Never
+    assert after(["wheel-shadows-hue=240"], Edit {}, 1.5).wheels[0].hue == -120.0
+    assert after(["turns-=1"], Edit {}, 1.5).turns == 3
+    for s in ["exposure", "=1", "exposure=", "exposure=a", "exposure=nan", "exposure=inf", "exposure=1e9", "exposure=--1", "exposure=99", "turns=1.5", "look=nope", "lens=yes", "look+=1", "crop=1,2,3", "crop=0.5,0,0.6,1", "crop=0,0,0,0", "crop=4:0", "crop=100:1", "crop="] {
+        assert why(s) != "fine"
+    }
+    assert why("exposre=1") == "unknown-setting"
+}
+
+test "a photo's settings, written out, make the same edit again" (seed: u64, mut random: std.Tape) {
+    let e = Edit {}
+    let set: Vec<str> = []
+    for w in WORDS {
+        if random.pick(3) != 0 { continue }
+        if w.range() is .Some(r) { set.push("${w.name}=${say(r.0 + (r.1 - r.0) * random.pick(101).to_f32() / 100.0)}") }
+    }
+    if random.pick(2) == 0 { set.push("look=${random.pick(16)}") }
+    // Straightening after cropping has to do with the frame there was, which isn't what this is about.
+    let plain: Vec<str> = []
+    for s in set { if !s.starts_with("straighten") && !s.starts_with("turns") { plain.push(s.clone()) } }
+    e = after(plain, e, 1.5)
+    let again: Vec<str> = []
+    for s in settings_of(e, true) { if s.0 != "crop" { again.push("${s.0}=${s.1.replace("\"", "")}") } }
+    let f = after(again, Edit {}, 1.5)
+    for w in WORDS { assert value_of(e, w.is) == value_of(f, w.is) }
+}
+
+test "a frame asked for by name never leaves the photo, whatever comes before it" (seed: u64, mut random: std.Tape) {
+    let e = Edit {}
+    let shape: f32 = 0.5 + random.pick(20).to_f32() * 0.1
+    let now = shape
+    for _ in 0..6u64 {
+        let s = match random.pick(6) {
+            5 => "crop=${1 + random.pick(9)}:${1 + random.pick(9)}@${say(random.pick(101).to_f32() * 0.01)},${say(random.pick(101).to_f32() * 0.01)}"
+            0 => "crop=${1 + random.pick(16)}:${1 + random.pick(9)}"
+            1 => { let l = random.pick(60); let t = random.pick(60); "crop=${say(l.to_f32() * 0.01)},${say(t.to_f32() * 0.01)},${say((1 + random.pick(100 - l)).to_f32() * 0.01)},${say((1 + random.pick(100 - t)).to_f32() * 0.01)}" }
+            2 => "straighten=${say(random.pick(81).to_f32() * 0.5 - 20.0)}"
+            3 => "turns+=${random.pick(4)}"
+            _ => "crop=none"
+        }
+        try { read_change(s)?.make(mut e, mut now)? } catch { Refusal { .. } => { assert s.contains("16:1") || s.contains("15:1") || s.contains("14:1") || s.contains("13:1") || s.contains("12:1") || s.contains("11:1") } }
+        assert e.crop.whole() || e.crop.fits(now)
+        assert now == (if e.turns % 2 == 0 { shape } else { 1.0 / shape }) || std.f32.abs(now * (if e.turns % 2 == 0 { 1.0 / shape } else { shape }) - 1.0) < 0.001
+    }
+}
+
+test "straightening back and forth doesn't make a photo smaller each time" {
+    let e = after(["straighten=5", "straighten=-3", "straighten=8", "straighten=2"], Edit {}, 1.5)
+    assert e.crop == after(["straighten=2"], Edit {}, 1.5).crop
+    assert after(["straighten=0"], e, 1.5) == (Edit {})
+}
+
+test "a shape can be put around a point, and stops at the edge" {
+    let c = after(["crop=4:5@0.61,0.2"], Edit {}, 1.5).crop
+    assert std.f32.abs(c.x - 0.61) < 0.001 && std.f32.abs(c.w * 1.5 / c.h - 0.8) < 0.001 && c.h > 0.999
+    let edge = after(["crop=1:1@1,1"], Edit {}, 1.5).crop
+    assert std.f32.abs(edge.x + edge.w * 0.5 - 1.0) < 0.001
+    assert after(["crop=1:1@0.5,0.5"], Edit {}, 1.5).crop == after(["crop=1:1"], Edit {}, 1.5).crop
+    for s in ["crop=4:5@", "crop=4:5@2,0", "crop=4:5@0.5", "crop=4:5@0.5,0.5@1", "crop=@0.5,0.5"] { assert why(s) == "invalid-value" }
+}
+
+test "cameras go by the names they are sold under" {
+    assert called("Canon", "Canon EOS R6m2") == "Canon EOS R6 Mark II"
+    assert called("Canon", "Canon EOS 5D Mark III") == "Canon EOS 5D Mark III"
+    assert called("SONY", "ILCE-7M3") == "Sony ILCE-7M3"
+    assert called("NIKON CORPORATION", "NIKON Z 6") == "Nikon Z 6"
+    assert called("FUJIFILM", "X-T3") == "Fujifilm X-T3"
+    assert called("", "Thing") == "Thing" && called("DJI", "FC3411") == "DJI FC3411" && called("", "") == ""
+}
+
+/// A window with photos open, as if their files had been read.
+priv fn opened(names: Vec<str>) -> App {
+    let a = App { mode: .Photo }
+    for i in 0..names.len() { a.photos.push(Photo { path: "/p/${names[i]}", name: names[i].clone(), work: Work { id: i + 1 }, sure: true }) }
+    a.refilter()
+    a
+}
+priv fn target(name: str, id: u64) -> Target { Target { path: "/p/$name", real: "/p/$name", id, shape: 1.5 } }
+priv fn kept(home: str) -> Book needs { std.sys.Fs } { read_book(std.sys.Fs.read_text("$home/edits.tsv") ?? "") }
+
+test "a command and the person in front of the window don't lose each other's work" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let a = opened(["a.arw", "b.arw", "c.arw"])
+        let e = Eye {}
+        // The person moves a slider on the first photo, which isn't saved yet.
+        checkpoint(mut a)
+        slide(mut a, 1, 30.0)
+        let r = carry_out(mut a, mut e, Ask { act: "change", photos: [target("b.arw", 2), target("elsewhere.arw", 9)], set: ["exposure=1"], label: "one" }, "/h")
+        assert r.ok && r.changed == 2
+        let b = kept("/h")
+        assert b.guess("/p/a.arw").edit.contrast == 30.0
+        assert b.guess("/p/b.arw").edit.exposure == 1.0
+        assert b.guess("/p/elsewhere.arw").edit.exposure == 1.0
+        // A command on the photo they are at adds to what they did, and they can undo it.
+        let again = carry_out(mut a, mut e, Ask { act: "change", photos: [target("a.arw", 1)], set: ["exposure=2"], label: "two" }, "/h")
+        assert again.changed == 1
+        assert a.edit().contrast == 30.0 && a.edit().exposure == 2.0
+        assert a.past.back.len() == 2 && a.past.back[1].exposure == 0.0
+        // While a slider is held, it waits.
+        a.drag = .Some(1)
+        assert carry_out(mut a, mut e, Ask { act: "undo" }, "/h").code == "busy"
+        a.drag = .None
+        assert carry_out(mut a, mut e, Ask { act: "undo" }, "/h").changed == 1
+        assert a.edit().contrast == 30.0 && a.edit().exposure == 0.0
+    }
+}
+
+test "undo goes back one command at a time and leaves alone what changed since" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let a = opened(["a.arw", "b.arw"])
+        let e = Eye {}
+        let both: Vec<Target> = [target("a.arw", 1), target("b.arw", 2)]
+        assert carry_out(mut a, mut e, Ask { act: "change", photos: both.clone(), set: ["tint=10"], flag: "pick", label: "first" }, "/h").changed == 2
+        assert carry_out(mut a, mut e, Ask { act: "change", photos: both.clone(), set: ["tint=20"], label: "second" }, "/h").changed == 2
+        assert carry_out(mut a, mut e, Ask { act: "change", photos: both.clone(), set: ["tint=20"], label: "nothing" }, "/h").same == 2
+        slide(mut a, 7, 50.0)
+        let r = carry_out(mut a, mut e, Ask { act: "undo" }, "/h")
+        assert r.message == "second" && r.changed == 1 && r.same == 1
+        assert a.photos[0].work.edit.tint == 50.0 && a.photos[1].work.edit.tint == 10.0
+        // A program without a window reads the same notes.
+        let b = App {}
+        let f = Eye {}
+        load_book(mut f, mut b, "/h")
+        assert carry_out(mut b, mut f, Ask { act: "undo" }, "/h").changed == 1
+        assert kept("/h").guess("/p/b.arw").blank()
+        assert carry_out(mut b, mut f, Ask { act: "undo" }, "/h").code == "nothing-to-undo"
+    }
+}
+
+test "all of a change or none of it, and a rehearsal changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let a = opened(["a.arw", "b.arw"])
+        let e = Eye {}
+        assert carry_out(mut a, mut e, Ask { act: "change", photos: [target("a.arw", 1), target("b.arw", 77)], set: ["tint=10"] }, "/h").code == "replaced"
+        assert carry_out(mut a, mut e, Ask { act: "change", photos: [target("a.arw", 1)], set: ["tint=10", "nope=1"] }, "/h").code == "unknown-setting"
+        let r = carry_out(mut a, mut e, Ask { act: "change", photos: [target("a.arw", 1)], set: ["tint=10"], dry: true }, "/h")
+        assert r.ok && r.changed == 1
+        assert a.photos[0].work.blank() && a.photos[1].work.blank()
+        assert !(std.sys.Fs.exists("/h/edits.tsv") ?? true)
+        // Edits that couldn't be read are never written over.
+        e.can_save = false
+        assert carry_out(mut a, mut e, Ask { act: "change", photos: [target("a.arw", 1)], set: ["tint=10"] }, "/h").code == "unreadable"
+    }
+}
+
+test "copying leaves the frame alone unless asked" {
+    let line = std.bytes.Bytes.new()
+    let from = Edit { exposure: 1.0, turns: 1, crop: Crop { w: 0.5, h: 0.5, shape: 1.5 } }
+    write_line(mut line, "/p/a.arw", Work { id: 1, edit: from })
+    let own = Edit { tint: 9.0, crop: Crop { w: 0.7, h: 0.7, shape: 1.5 } }
+    let base = line.to_str()?.trim()
+    let a = Ask { base: base.clone() }.outcome(Work { edit: own }, Target {})?
+    assert a.edit == (Edit { exposure: 1.0, crop: own.crop })
+    assert Ask { base, frame: true }.outcome(Work { edit: own }, Target {})?.edit == from
+}
+
+test "a photo that was moved and then reset stays reset" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let b = Book {}
+        b.keep("/old/a.arw", Work { id: 5, edit: Edit { exposure: 1.0 } })
+        let moved = Target { path: "/new/a.arw", real: "/new/a.arw", id: 5 }
+        assert b.find(moved).1.edit.exposure == 1.0
+        let a = App {}
+        let e = Eye { book: move b }
+        assert carry_out(mut a, mut e, Ask { act: "change", photos: [moved.clone()], reset: true, label: "reset" }, "/h").changed == 1
+        assert kept("/h").find(moved).1.blank()
+    }
+}
+
+test "file headers full of random numbers never crash the card reader" (seed: u64, mut random: std.Tape) {
+    let b = Vec.filled<u8>(64 + random.pick(3000), 0)
+    for i in 0..b.len() { if random.pick(3) == 0 { b[i] = random.pick(256).to_u8() } }
+    match random.pick(4) {
+        0 => { b[0] = 0x49; b[1] = 0x49; b[2] = 42; b[3] = 0; b[4] = 8; b[5] = 0; b[6] = 0; b[7] = 0 }
+        1 => { b[0] = 0x4d; b[1] = 0x4d; b[2] = 0; b[3] = 42; b[4] = 0; b[5] = 0; b[6] = 0; b[7] = 8 }
+        2 => { b[4] = 0x66; b[5] = 0x74; b[6] = 0x79; b[7] = 0x70; b[20] = 0x43; b[21] = 0x4d; b[22] = 0x54; b[23] = 0x31; b[40] = 0x43; b[41] = 0x4d; b[42] = 0x54; b[43] = 0x32; b[44] = 0x49; b[45] = 0x49 }
+        _ => { b[0] = 0x46; b[1] = 0x55; b[2] = 0x4a; b[3] = 0x49 }
+    }
+    assert card_of(b, b.len()).id > 0
+}
+
+test "a sheet holds pictures of any size, and a picture's numbers are its own" {
+    let white = Pic { w: 30, h: 20, px: Vec.filled<u8>(30 * 20 * 4, 255) }
+    let thin = Pic { w: 3, h: 50, px: Vec.filled<u8>(3 * 50 * 4, 0) }
+    let s = sheet([white.clone(), thin, Pic {}, white.clone()], 3, 30, 9998)
+    assert s.w == 3 * 38 + 8 && s.h == 2 * 58 + 8 && s.px.len() == s.w * s.h * 4
+    let n = numbers_of(white)
+    assert n.middle == 255 && n.blown[0] == 100.0 && n.black == 0.0
+    let half = Pic { w: 2, h: 1, px: [0, 0, 0, 255, 100, 100, 100, 255] }
+    assert numbers_of(half).black == 50.0 && numbers_of(half).bright == 100 && numbers_of(half).dark == 0
+    assert numbers_of(Pic {}).middle == 0
+}

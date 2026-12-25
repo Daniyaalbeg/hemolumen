@@ -583,21 +583,24 @@ priv fn load_book(mut e: Eye, mut a: App, home: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn save(mut a: App, mut e: Eye, home: str) needs { std.sys.Fs } {
-    if !a.unsaved || !e.can_save { return }
+/// Whether everything is saved now, except for photos whose files haven't been read yet.
+priv fn save(mut a: App, mut e: Eye, home: str) -> bool needs { std.sys.Fs } {
+    if !a.unsaved { return true }
+    if !e.can_save { return false }
     let waiting = false
     for p in a.photos {
         // Its file hasn't been read yet, so there is nothing to file this under. Try again shortly.
         if !p.sure { if p.touched && !p.broken { waiting = true }; continue }
         let at = place(p.path)
-        if !p.work.blank() || e.book.exactly(p.work.id, at) is .Some(_) { e.book.keep(at, p.work) }
+        if !p.work.blank() || p.touched || e.book.exactly(p.work.id, at) is .Some(_) { e.book.keep(at, p.work) }
     }
     let out = write_book(e.book)
     try {
         std.sys.Fs.make_dir_all(home)?
         std.sys.Fs.write_atomic(std.path.join(home, "edits.tsv"), out)?
         a.unsaved = waiting
-    } catch { std.sys.IoError { .. } => a.note = "Couldn't save your edits. The disk may be full." }
+        true
+    } catch { std.sys.IoError { .. } => { a.note = "Couldn't save your edits. The disk may be full."; false } }
 }
 
 priv fn open_folder(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<std.sync.Mutex<Desk>>, chosen: str) needs { ui.WindowHost } {
@@ -618,6 +621,7 @@ priv fn open_folder(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Sh
     a.past = Past {}
     a.image = ui.ImageId.none()
     a.folder = std.path.file_name(path) ?? path.clone()
+    a.folder_path = path.clone()
     a.scanning = true
     a.note = ""
     e.flips.clear()
@@ -648,7 +652,7 @@ priv fn open_folder(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Sh
 }
 
 /// A name in `folder` that isn't taken.
-priv fn free_name(folder: str, photo: str, taken: Vec<str>) -> str needs { std.sys.Fs } {
+pub fn free_name(folder: str, photo: str, taken: Vec<str>) -> str needs { std.sys.Fs } {
     let dot = photo.len()
     while dot > 0 && photo.byte(dot - 1) != '.' { dot -= 1 }
     let stem: view str = photo[0..if dot > 1 { dot - 1 } else { photo.len() }]
@@ -693,16 +697,19 @@ priv fn send_export(mut a: App, desk: std.sync.Shared<std.sync.Mutex<Desk>>, whi
 
 // ---- The loop ----
 
-priv fn shell(a: App, bell: i32, mut sh: ui.app.Shell<u64, Msg>) {
+priv fn shell(a: App, bell: i32, ear: i32, mut sh: ui.app.Shell<u64, Msg>) {
     sh.window_with(WINDOW, "Hemolumen", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1440.0, h: 900.0 }, min: .Some(ui.app.Size { w: 960.0, h: 600.0 }) }, capacity: 2048 })
     sh.on_change { info => .Resized(info) }
     sh.fd(bell, .Woke)
+    if ear >= 0 { sh.fd(ear, .Woke) }
     if a.mode is .Photo && !a.sharp_enough() { sh.every("settle", std.time.millis(90), .Settled) }
     if a.unsaved { sh.every("save", std.time.seconds(2), .Save) }
+    if a.callers.len() > 0 { sh.every("callers", std.time.millis(5), .Listen) }
 }
 
-pub fn window_loop(start: str, tour: Option<str>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32, hands: u64) -> bool
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, Bell }
+/// `ear` is where commands call, and `hidden` runs without showing a window, for checks.
+pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32, ear: Option<std.os.Fd>, hands: u64) -> bool
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
 {
     let a = App {}
     let e = Eye {}
@@ -713,13 +720,16 @@ pub fn window_loop(start: str, tour: Option<str>, desk: std.sync.Shared<std.sync
     let trying = swapping || guide.to.ends_with("/try")
     let trial = Trial { to: guide.to.clone() }
     let touring = tour is .Some(_) && !trying
-    let r = if trying || touring && !guide.to.ends_with("/live") { ui.app.Runner.open_headless<u64, Msg>() } else { ui.app.Runner.open<u64, Msg>() }
+    let r = if hidden || trying || touring && !guide.to.ends_with("/live") { ui.app.Runner.open_headless<u64, Msg>() } else { ui.app.Runner.open<u64, Msg>() }
     defer r.close()
     let begun = false
     let left_ns: u64 = 0
     let taken: Vec<(Kind, u64)> = []
-    while r.next(mut a, { s, mut sh => shell(s, bell, mut sh) }, { id, s, mut v => draw(id, s, mut v) }, { mut s, move m, mut c => on(mut s, m, mut c) }) {
+    let ear_no: i32 = if ear is .Some(f) { f.borrow().raw_fd() } else { -1 }
+    while r.next(mut a, { s, mut sh => shell(s, bell, ear_no, mut sh) }, { id, s, mut v => draw(id, s, mut v) }, { mut s, move m, mut c => on(mut s, m, mut c) }) {
         Bell.hush(bell)
+        if ear is .Some(f) { hear(f, mut a, mut e, home) }
+        if a.want_quit { break }
         let more = false
         let t0 = std.perf.now_ns()
         let _ = r.with_window(WINDOW) { mut sh =>
@@ -744,15 +754,17 @@ pub fn window_loop(start: str, tour: Option<str>, desk: std.sync.Shared<std.sync
         if a.want_open {
             a.want_open = false
             let picked = ask_where(mut a, ui.desktop.OpenFileOptions { title: .Some("Open a folder or a RAW photo"), prompt: .Some("Open"), can_choose_files: true, can_choose_directories: true })
-            if picked is .Some(p) && p.len() > 0 {
-                save(mut a, mut e, home)
-                let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, desk, p[0]) }
-                poke(tokens, hands)
-                try { std.sys.Fs.make_dir_all(home)?; std.sys.Fs.write_atomic(std.path.join(home, "last.txt"), p[0])? } catch { std.sys.IoError { .. } => a.note = "Couldn't remember this folder for next time" }
-            }
+            if picked is .Some(p) && p.len() > 0 { a.want_path = .Some(p[0].clone()) }
+        }
+        let asked = std.mem.replace(mut a.want_path, Option<str>.None)
+        if move asked is .Some(p) {
+            let _ = save(mut a, mut e, home)
+            let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, desk, p) }
+            poke(tokens, hands)
+            try { std.sys.Fs.make_dir_all(home)?; std.sys.Fs.write_atomic(std.path.join(home, "last.txt"), p)? } catch { std.sys.IoError { .. } => a.note = "Couldn't remember this folder for next time" }
         }
         if a.want_export { a.want_export = false; begin_export(mut a, desk); poke(tokens, hands) }
-        if a.unsaved && std.perf.now_ns() - a.saved_ns > 1900000000 && a.drag is .None { save(mut a, mut e, home); a.saved_ns = std.perf.now_ns() }
+        if a.unsaved && std.perf.now_ns() - a.saved_ns > 1900000000 && a.drag is .None { let _ = save(mut a, mut e, home); a.saved_ns = std.perf.now_ns() }
         let t1 = std.perf.now_ns()
         if a.redraw { let _ = r.with_window(WINDOW) { mut sh => paint(mut a, mut e, mut sh) }; if touring { e.took[1].push(std.perf.now_ns() - t1) } }
         let t2 = std.perf.now_ns()
@@ -786,6 +798,9 @@ pub fn window_loop(start: str, tour: Option<str>, desk: std.sync.Shared<std.sync
                 let next = std.mem.replace(mut trial.reopen, Option<str>.None)
                 if move next is .Some(p) { let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, desk, p) }; poke(tokens, hands) }
             } else { let _ = r.with_window(WINDOW) { mut sh => trial.next(a, e, sh) } }
+            let asked = std.mem.replace(mut trial.command, Option<Ask>.None)
+            if move asked is .Some(q) { let _ = carry_out(mut a, mut e, q, home) }
+            if trial.compare { trial.compare = false; trial.apart = screen_apart(a, e) }
             if trial.export_to is .Some(i) { trial.export_to = .None; send_export(mut a, desk, [i], trial.to); poke(tokens, hands) }
             if trial.over { break }
         }
@@ -800,7 +815,8 @@ pub fn window_loop(start: str, tour: Option<str>, desk: std.sync.Shared<std.sync
             left_ns = std.perf.now_ns()
         }
     }
-    save(mut a, mut e, home)
+    hang_up(mut a)
+    let _ = save(mut a, mut e, home)
     trial.failed == 0
 }
 
@@ -825,9 +841,50 @@ priv fn report_jobs(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys
 /// Wake every worker that is resting.
 priv fn poke(tokens: std.sync.Channel<u8>, hands: u64) { for _ in 0..hands { let _ = tokens.try_send(0) } }
 
-/// Open the window with its workers, and wait for them all when it closes.
-pub fn start(folder: str, tour: Option<str>) -> u8
-    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, LibRaw, Bell }
+/// Open the window, unless it is open already: then it is asked to show `folder`. Two of them would
+/// write over each other's edits.
+pub fn start(folder: str, hidden: bool) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+{
+    let home = home_dir()
+    let began = std.sys.Clock.now()
+    loop {
+        let lock = try { try_lock(home)? } catch {
+            // Nothing can be saved here, which the window will say when it comes to that.
+            std.sys.IoError { .. } => return run_deaf(folder, .None, hidden)
+        }
+        if move lock is .Some(f) {
+            defer std.sys.Fs.close_quiet(move f)
+            // Whoever has the lock is the only one, so a socket still lying there is a dead one's.
+            let at = socket_of(home)
+            let _ = std.sys.Fs.remove(at) ?? ()
+            let ear = try { let s = std.sys.Unix.listen(at, 16)?; Option<std.os.Fd>.Some(move s) } catch { std.sys.IoError { .. } => .None }
+            if ear is .Some(s) { let _ = std.sys.Net.set_nonblocking(s, true) ?? () }
+            let code = run(folder, .None, hidden, ear)
+            if move ear is .Some(s) { std.sys.Fs.close_quiet(move s); let _ = std.sys.Fs.remove(at) ?? () }
+            return code
+        }
+        let path = if folder == "" || folder == "--open" { "" } else { folder }
+        if call(home, Ask { act: if path == "" { "status" } else { "open" }, path: path.clone() }) is .Some(_) { return 0 }
+        // A command that is about to finish, or a window that is about to open or close.
+        if std.sys.Clock.now() - began > TURN { std.sys.Stdio.eprintln("Something else is using the saved edits in $home."); return 1 }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// The window without anywhere for commands to call.
+pub fn run_deaf(folder: str, tour: Option<str>, hidden: bool) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+{
+    let ear: Option<std.os.Fd> = .None
+    let code = run(folder, tour, hidden, ear)
+    if move ear is .Some(s) { std.sys.Fs.close_quiet(move s) }
+    code
+}
+
+/// The window with its workers, until it closes.
+pub fn run(folder: str, tour: Option<str>, hidden: bool, ear: Option<std.os.Fd>) -> u8
+    needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
 {
     let ends = Vec.filled<i32>(2, 0)
     if Bell.make(mut ends.slice_mut(0, 2)) != 0 { return 3 }
@@ -841,7 +898,7 @@ pub fn start(folder: str, tour: Option<str>) -> u8
     let good = scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..hands { crew.push_linear(fork { work(desk, tokens, out, ring) }) }
-        let good = window_loop(folder, tour, desk, tokens, out, wait, hands)
+        let good = window_loop(folder, tour, hidden, desk, tokens, out, wait, ear, hands)
         std.sync.Shared.with_mutex(desk) { mut d => d.wants.clear(); d.exports.clear(); d.search = .None }
         std.sync.Channel.close(tokens)
         std.sync.Channel.close(out)

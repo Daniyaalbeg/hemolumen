@@ -1,0 +1,307 @@
+namespace hemolumen
+
+// Pictures for someone without the window: a photo the way the window shows it, several side by side,
+// and what can be said about one in numbers.
+
+/// A finished picture, and what is known about the photo.
+pub struct Still {
+    pub pic: Pic = Pic {}
+    pub shot: Shot = Shot {}
+    pub id: u64 = 0
+    /// The size of the whole photo as it would be exported, which can be a pixel more: some RAWs have an
+    /// odd number, and half of those is all that may have been read.
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// Width over height before cropping.
+    pub shape: f32 = 1.5
+}
+
+/// Which part to show: all of it, or a piece at full size around a point, as shares of the photo.
+@derive(Copy)
+pub enum Aim { All, Close { x: f32, y: f32 } }
+
+/// Develop a photo from its RAW, no longer than `side` pixels, or at full size when that is 0. The
+/// steps and their order are those of the window and of an export, so what you see is what you get.
+pub fn still(path: str, e: Edit, side: u64, aim: Aim, decoder: Decoder) -> Still needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_head(fd)?
+    let id = fingerprint(head.bytes, head.total)
+    let (scene, base, shot) = develop_raw(fd, mut head, e, false, decoder)?
+    let shape = scene.w.to_f32() / std.num.max(scene.h, 1).to_f32()
+    let c = e.crop.onto(shape)
+    let times: u64 = 2
+    let (kw, kh) = c.size(scene.w, scene.h)
+    // The half-size RAW is only enough for a picture that is smaller still.
+    if aim is .Close { .. } || side == 0 || side > std.num.max(kw, kh) {
+        let (full, b, s) = develop_raw(fd, mut head, e, true, decoder)?
+        scene = move full
+        base = b
+        shot = move s
+        times = 1
+        let k = c.size(scene.w, scene.h)
+        kw = k.0
+        kh = k.1
+    }
+    let (fw, fh) = c.size(scene.w * times, scene.h * times)
+    let out = Still { shot: move shot, id, w: fw, h: fh, shape }
+    let kept = if c.whole() { move scene } else { cut(scene, c, 0, 0, kw, kh) }
+    let (w, h) = if aim is .All && side > 0 { fit_in(kw, kh, side, side) } else { (kw, kh) }
+    if w != kw || h != kh { kept = shrink(kept, w, h) }
+    let quiet = calm(kept, kept.noise, e.calm(fw.to_f32() / w.to_f32()), 0, 0, w, h)
+    let k = e.edge(w.to_f32() / fw.to_f32())
+    if !k.idle() { quiet = sharpen(quiet, k, base, 0, 0, w, h) }
+    out.pic.w = w
+    out.pic.h = h
+    render(quiet, recipe(e, quiet.cam, quiet.white, base), mut out.pic.px)
+    if aim is .Close { x, y } {
+        let pw = std.num.min(side, w)
+        let ph = std.num.min(side * 2 / 3, h)
+        let left = std.num.min(std.f32.max(x * w.to_f32() - pw.to_f32() * 0.5, 0.0).to_u64(), w - pw)
+        let top = std.num.min(std.f32.max(y * h.to_f32() - ph.to_f32() * 0.5, 0.0).to_u64(), h - ph)
+        let part = Pic { w: pw, h: ph, px: Vec.filled<u8>(pw * ph * 4, 255) }
+        paste(mut part, out.pic, left, top, 0, 0, pw, ph)
+        out.pic = move part
+    }
+    move out
+}
+
+/// Width over height of a photo as it is turned now, before cropping. That takes developing it, as the
+/// border some cameras trim is only known then.
+pub fn shape_when(path: str, e: Edit, decoder: Decoder) -> f32 needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_head(fd)?
+    let (s, _, _) = develop_raw(fd, mut head, e, false, decoder)?
+    s.w.to_f32() / std.num.max(s.h, 1).to_f32()
+}
+
+/// A small picture as the library shows it, from the camera's own JPEG with the edit on top. Empty when
+/// the file can't be read.
+pub fn thumbnail(path: str, e: Edit, w: u64, h: u64) -> Pic needs { std.sys.Fs, LibRaw, std.tasks.Tasks } {
+    let done = try { act(Job { kind: .Thumb, photo: 0, path: path.clone(), edit: e, w, h }, .Blood)? } catch { std.sys.IoError { .. } | Unreadable { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Done.Failed { kind: .Thumb, photo: 0 } }
+    if move done is .Pic { pic, .. } { move pic } else { Pic {} }
+}
+
+/// One photo through every look, with its other settings as they are.
+pub fn every_look(path: str, e: Edit, side: u64, decoder: Decoder) -> Vec<Pic> needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_head(fd)?
+    let (scene, base, _) = develop_raw(fd, mut head, e, false, decoder)?
+    let c = e.crop.onto(scene.w.to_f32() / std.num.max(scene.h, 1).to_f32())
+    let (kw, kh) = c.size(scene.w, scene.h)
+    if !c.whole() { scene = cut(scene, c, 0, 0, kw, kh) }
+    let (w, h) = fit_in(kw, kh, side, side)
+    let small = shrink(scene, w, h)
+    let shrunk = (kw * 2).to_f32() / w.to_f32()
+    small = calm(small, small.noise, e.calm(shrunk), 0, 0, w, h)
+    let out: Vec<Pic> = []
+    for i in 0..LOOKS.len() {
+        let p = Pic { w, h }
+        render(small, recipe(Edit { look: i, ..e }, small.cam, small.white, base), mut p.px)
+        out.push(move p)
+    }
+    move out
+}
+
+/// Copy a rectangle of one picture onto another.
+priv fn paste(mut to: Pic, from: Pic, fx: u64, fy: u64, x: u64, y: u64, w: u64, h: u64) {
+    for r in 0..h {
+        let src = ((fy + r) * from.w + fx) * 4
+        let at = ((y + r) * to.w + x) * 4
+        let _ = std.slice.copy_from(mut to.px.slice_mut(at, at + w * 4), from.px.view_of()[src..src + w * 4])
+    }
+}
+
+priv const SHEET_GREY: u8 = 0x16
+priv const GAP: u64 = 8
+
+/// Lay pictures out in rows, numbered from `first`.
+pub fn sheet(pics: Vec<Pic>, columns: u64, cell: u64, first: u64) -> Pic {
+    let cols = std.num.max(std.num.min(columns, pics.len()), 1)
+    let rows = (pics.len() + cols - 1) / cols
+    // Rows are as high as the highest picture there is, so a sheet of wide ones has no empty bands.
+    let high: u64 = 1
+    for p in pics { high = std.num.max(high, p.h) }
+    let out = Pic { w: cols * (cell + GAP) + GAP, h: rows * (high + GAP) + GAP }
+    out.px = Vec.filled<u8>(out.w * out.h * 4, SHEET_GREY)
+    for i in 0..pics.len() {
+        let x = GAP + (i % cols) * (cell + GAP)
+        let y = GAP + (i / cols) * (high + GAP)
+        let w = std.num.min(pics[i].w, cell)
+        let left = x + (cell - w) / 2
+        let top = y + (high - pics[i].h) / 2
+        paste(mut out, pics[i], 0, 0, left, top, w, pics[i].h)
+        number(mut out, first + i, left, top, std.num.max(cell / 110, 2))
+    }
+    move out
+}
+
+/// The digits, five rows of three dots each, top row first.
+priv const DIGITS: [u16; 10] = [0b111101101101111, 0b010110010010111, 0b111001111100111, 0b111001111001111, 0b101101111001001, 0b111100111001111, 0b111100111101111, 0b111001001001001, 0b111101111101111, 0b111101111001111]
+
+/// Write a number in the corner, white on black, with dots `dot` pixels wide.
+priv fn number(mut to: Pic, n: u64, x: u64, y: u64, dot: u64) {
+    let text = "$n"
+    let w = (text.len() * 4 + 1) * dot
+    let h = 7 * dot
+    for r in 0..h {
+        for c in 0..w {
+            if x + c >= to.w || y + r >= to.h { continue }
+            let col = c / dot
+            let row = r / dot
+            let lit = false
+            if col > 0 && row > 0 && row < 6 && (col - 1) % 4 < 3 {
+                let digit = DIGITS[(text.byte((col - 1) / 4) - 48).to_u64()].to_u64()
+                lit = digit >> (14 - ((row - 1) * 3 + (col - 1) % 4)) & 1 == 1
+            }
+            let at = ((y + r) * to.w + x + c) * 4
+            for k in 0..3u64 { to.px[at + k] = if lit { 255 } else { 0 } }
+        }
+    }
+}
+
+/// A picture in numbers, from 0 to 255 as in the finished file.
+@derive(Copy)
+pub struct Numbers {
+    /// How bright the darkest twentieth, the middle and the brightest twentieth are.
+    pub dark: u64 = 0
+    pub middle: u64 = 0
+    pub bright: u64 = 0
+    /// The average red, green and blue.
+    pub mean: [f32; 3] = [0.0, 0.0, 0.0]
+    /// How much of the picture is pure black, and has red, green or blue at its limit, in percent.
+    pub black: f32 = 0.0
+    pub blown: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+pub fn numbers_of(p: Pic) -> Numbers {
+    let n = p.w * p.h
+    let out = Numbers {}
+    if n == 0 || p.px.len() < n * 4 { return out }
+    let bins = Vec.filled<u64>(256, 0)
+    let sum: [u64; 3] = [0, 0, 0]
+    let blown: [u64; 3] = [0, 0, 0]
+    let black: u64 = 0
+    for i in 0..n {
+        let c = p.px.view_of()[i * 4..i * 4 + 4]
+        for k in 0..3u64 { sum[k] += c[k].to_u64(); if c[k] >= 254 { blown[k] += 1 } }
+        if c[0] <= 1 && c[1] <= 1 && c[2] <= 1 { black += 1 }
+        bins[(c[0].to_u64() * 2126 + c[1].to_u64() * 7152 + c[2].to_u64() * 722 + 5000) / 10000] += 1
+    }
+    let share = 100.0 / n.to_f32()
+    out.black = black.to_f32() * share
+    for k in 0..3u64 { out.mean[k] = sum[k].to_f32() / n.to_f32(); out.blown[k] = blown[k].to_f32() * share }
+    let seen: u64 = 0
+    for b in 0..256u64 {
+        let before = seen
+        seen += bins[b]
+        if before * 20 < n { out.dark = b }
+        if before * 2 < n { out.middle = b }
+        if before * 20 < n * 19 { out.bright = b }
+    }
+    out
+}
+
+// ---- What a file says about itself, from its first tables alone. Reading thousands of these is quick,
+// where a RAW decoder wants each file whole.
+
+/// Empty and 0 for what isn't there.
+pub struct Card { pub id: u64 = 0, pub camera: str = "", pub taken: str = "", pub iso: u64 = 0, pub shutter: f32 = 0.0, pub aperture: f32 = 0.0, pub focal: f32 = 0.0 }
+
+pub fn read_card(path: str) -> Card needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let total = std.sys.Fs.stat_fd(fd)?.len
+    if total < 64 { fail Unreadable {} }
+    card_of(std.sys.Fs.read_exact_at(fd, 0, std.num.min(total, 98304))?, total)
+}
+
+pub fn card_of(b: [u8], total: u64) -> Card {
+    let out = Card { id: fingerprint(b, total) }
+    if b.len() < 64 { return out }
+    if be32(b, 4) == 0x66747970 {
+        // A CR3 has them in two boxes near the front, each laid out like a file of its own.
+        for i in 0..std.num.min(b.len() - 16, 4096) {
+            let name = be32(b, i)
+            if name == 0x434d5431 { read_first(b, i + 4, mut out) }
+            if name == 0x434d5432 { read_exif(b, i + 4, u32_at(b, i + 8, be16(b, i + 4) == 0x4949), mut out); break }
+        }
+    } else if be32(b, 0) == 0x46554a49 {
+        let at = be32(b, 84)
+        if at < b.len() && be16(b, at + 2) == 0xffe1 { read_first(b, at + 12, mut out) }
+    } else { read_first(b, 0, mut out) }
+    out
+}
+
+/// Where a value is, its type and how many there are, in the tables that start at `base`.
+priv fn entry(b: [u8], base: u64, ifd: u64, tag: u64, little: bool) -> (u64, u64, u64) {
+    if ifd == 0 || base > b.len() || ifd > b.len() { return (0, 0, 0) }
+    let p = base + ifd
+    let n = std.num.min(u16_at(b, p, little), 512)
+    for i in 0..n {
+        let e = p + 2 + i * 12
+        if u16_at(b, e, little) != tag { continue }
+        let kind = u16_at(b, e + 2, little)
+        let count = u32_at(b, e + 4, little)
+        let size: u64 = match kind { 3 | 8 => 2, 4 | 9 => 4, 5 | 10 => 8, _ => 1 }
+        return (if count * size <= 4 { e + 8 } else { base + u32_at(b, e + 8, little) }, kind, count)
+    }
+    (0, 0, 0)
+}
+
+priv fn words_at(b: [u8], at: (u64, u64, u64)) -> str {
+    if at.0 == 0 || at.2 == 0 || at.2 > 128 || at.0 > b.len() || at.2 > b.len() - at.0 { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..at.2 { let c = b[at.0 + i]; if c == 0 { break }; if c >= 32 && c < 127 { out.push_byte(c) } }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn ratio_at(b: [u8], at: (u64, u64, u64), little: bool) -> f32 {
+    if at.0 == 0 || at.1 != 5 || at.0 > b.len() { return 0.0 }
+    let under = u32_at(b, at.0 + 4, little)
+    if under == 0 { 0.0 } else { u32_at(b, at.0, little).to_f32() / under.to_f32() }
+}
+
+priv fn read_first(b: [u8], base: u64, mut out: Card) {
+    let little = be16(b, base) == 0x4949
+    let ifd = u32_at(b, base + 4, little)
+    let make = words_at(b, entry(b, base, ifd, 0x010f, little))
+    let model = words_at(b, entry(b, base, ifd, 0x0110, little))
+    out.camera = called(make, model)
+    let exif = entry(b, base, ifd, 0x8769, little)
+    if exif.0 != 0 { read_exif(b, base, u32_at(b, exif.0, little), mut out) }
+}
+
+/// A camera by the name it is sold under, as LibRaw has it: "NIKON CORPORATION" and "NIKON Z 6" make
+/// "Nikon Z 6", and Canon's "EOS R6m2" is the EOS R6 Mark II.
+pub fn called(make: str, model: str) -> str {
+    let brand = make.split(" ")[0].clone()
+    let rest = model.clone()
+    if brand != "" && std.text.eq_ignore_ascii_case(model[0..std.num.min(brand.len(), model.len())], brand) { rest = model[brand.len()..].trim() }
+    if brand != "" && brand.len() > 3 {
+        let small = std.bytes.Bytes.new()
+        for i in 0..brand.len() { let c = brand.byte(i); small.push_byte(if i > 0 && c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+        brand = small.to_str() ?? brand.clone()
+    }
+    if brand == "Canon" {
+        if rest.ends_with("m2") { rest = "${rest[0..rest.len() - 2]} Mark II" }
+        if rest.ends_with("m3") { rest = "${rest[0..rest.len() - 2]} Mark III" }
+    }
+    "$brand $rest".trim()
+}
+
+priv fn read_exif(b: [u8], base: u64, ifd: u64, mut out: Card) {
+    let little = be16(b, base) == 0x4949
+    // "2024:05:18 14:03:59" becomes the usual "2024-05-18T14:03:59".
+    let when = words_at(b, entry(b, base, ifd, 0x9003, little))
+    if when.len() == 19 && when.byte(4) == ':' && when.byte(10) == ' ' && when.byte(0) != '0' { out.taken = "${when[0..4]}-${when[5..7]}-${when[8..10]}T${when[11..19]}" }
+    let iso = entry(b, base, ifd, 0x8827, little)
+    if iso.0 != 0 { out.iso = if iso.1 == 4 { u32_at(b, iso.0, little) } else { u16_at(b, iso.0, little) } }
+    // Above 65535 the real number is in a tag of its own.
+    if out.iso == 65535 { let real = entry(b, base, ifd, 0x8832, little); if real.0 != 0 { out.iso = u32_at(b, real.0, little) } }
+    out.shutter = ratio_at(b, entry(b, base, ifd, 0x829a, little), little)
+    out.aperture = ratio_at(b, entry(b, base, ifd, 0x829d, little), little)
+    out.focal = ratio_at(b, entry(b, base, ifd, 0x920a, little), little)
+}
