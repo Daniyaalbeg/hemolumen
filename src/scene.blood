@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // From sensor values to an upright picture in linear light, ready to be developed.
 

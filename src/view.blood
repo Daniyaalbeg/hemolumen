@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // Everything you see. Greys are neutral, so that the interface never tints how a photo looks.
 
@@ -25,6 +25,28 @@ priv fn chip(mut v: ui.View<Msg>, key: str, label: str, on: bool, msg: Msg) {
         bg: if on { tone(0x3a3a3a) } else { .Some(ui.Color.clear()) }, hover_bg: tone(if on { 0x3a3a3a } else { 0x2a2a2a })
     })
     v.button_styled(key, label, st, msg)
+}
+
+/// The same, narrow enough for five in a row.
+priv fn tool(mut v: ui.View<Msg>, key: str, label: str, on: bool, msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets { left: 8.0, right: 8.0, top: 6.0, bottom: 6.0 }, radius: 7.0
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: tone(if on { INK } else { SOFT }), hover_color: tone(INK)
+        bg: if on { tone(0x3a3a3a) } else { .Some(ui.Color.clear()) }, hover_bg: tone(if on { 0x3a3a3a } else { 0x2a2a2a })
+    })
+    v.button_styled(key, label, st, msg)
+}
+
+/// A filled box at a place inside a stack.
+priv fn box_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, st: ui.StyleId) {
+    if w <= 0.0 || h <= 0.0 { return }
+    v.col(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.spacer("y", .Fill, .Fixed(std.f32.max(y, 0.0)))
+        v.row("across", ui.Box { w: .Fill, h: .Fixed(h) }) { mut v =>
+            v.spacer("x", .Fixed(std.f32.max(x, 0.0)), .Fixed(1.0))
+            v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+        }
+    }
 }
 
 pub fn draw(_id: u64, a: App, mut v: ui.View<Msg>) {
@@ -58,8 +80,9 @@ priv fn keys(a: App, mut v: ui.View<Msg>) {
     v.key(.Down, ui.Mods {}, .Step(if a.mode is .Grid { rows } else { 1 }))
     v.key(.Home, ui.Mods {}, .Go(0))
     v.key(.End, ui.Mods {}, .Go(std.u32.MAX.to_u64()))
-    v.key(.Enter, ui.Mods {}, .See(.Photo))
-    v.key(.Escape, ui.Mods {}, .See(.Grid))
+    v.key(.Enter, ui.Mods {}, if a.cropping { .CropDone } else { .See(.Photo) })
+    v.key(.Escape, ui.Mods {}, if a.cropping { .CropCancel } else { .See(.Grid) })
+    v.key(letter('c'), ui.Mods {}, if a.cropping { .CropDone } else { .CropOpen })
     v.key(letter('g'), ui.Mods {}, .See(.Grid))
     v.key(letter('e'), ui.Mods {}, .See(.Photo))
     v.key(letter('p'), ui.Mods {}, .Mark(.Pick))
@@ -200,7 +223,8 @@ priv fn dot(mut v: ui.View<Msg>, mark: Flag) {
 priv fn stage(a: App, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: tone(BACK), clip_children: true })
     v.col("stage", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
-        if !a.image.is_none() && a.image_w > 0.0 { v.image("photo", ui.Size { w: a.image_w, h: a.image_h }, a.image) }
+        if a.framing { framed_photo(a, mut v) }
+        else if !a.image.is_none() && a.image_w > 0.0 { v.image("photo", ui.Size { w: a.image_w, h: a.image_h }, a.image) }
         else if a.current() is .Some(i) && a.photos[i].broken { words(mut v, "bad", "This file can't be read", 13.0, ui.FACE_REGULAR, SOFT) }
     }
     let zoomed = a.zoomed
@@ -208,8 +232,14 @@ priv fn stage(a: App, mut v: ui.View<Msg>) {
     // While zoomed, a drag moves the photo by its own size, not the window's.
     let (sx, sy) = a.pan_scale()
     let panning = a.pan_from is .Some(_)
+    let framing = a.framing
+    let holding = a.grip is .Some(_)
     v.on_input { move e =>
+        let (mx, my) = (e.x - e.rect.w * 0.5, e.y - e.rect.h * 0.5)
         match e.kind {
+            .Down { button: .Left, clicks } if framing => .Send(if clicks == 2 { .CropDone } else { .Hold { x: mx, y: my } })
+            .Move if framing => if holding { .Send(.Pull { x: mx, y: my }) } else { .Pass }
+            .Up { .. } | .Cancel if framing => if holding { .Send(.Drop) } else { .Pass }
             .Down { button: .Left, clicks } => {
                 if clicks == 2 {
                     let x = if zoomed || iw <= 0.0 { 0.5 } else { std.f32.clamp((e.x - (e.rect.w - iw) * 0.5) / iw, 0.0, 1.0) }
@@ -221,6 +251,51 @@ priv fn stage(a: App, mut v: ui.View<Msg>) {
             .Up { .. } | .Cancel => if panning { .Send(.Drop) } else { .Pass }
             _ => .Pass
         }
+    }
+}
+
+/// The whole photo with the frame over it. What will be cut off is dimmed.
+priv fn framed_photo(a: App, mut v: ui.View<Msg>) {
+    let (iw, ih) = (a.image_w, a.image_h)
+    let (l0, t0, w, h) = a.frame()
+    let l = l0 + iw * 0.5
+    let t = t0 + ih * 0.5
+    v.stack("crop", ui.Box { w: .Fixed(iw), h: .Fixed(ih) }) { mut v =>
+        v.image("photo", ui.Size { w: iw, h: ih }, a.image)
+        let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0c, 0.66)) })
+        box_at(mut v, "above", 0.0, 0.0, iw, t, dim)
+        box_at(mut v, "below", 0.0, t + h, iw, ih - t - h, dim)
+        box_at(mut v, "left", 0.0, t, l, h, dim)
+        box_at(mut v, "right", l + w, t, iw - l - w, h, dim)
+        // Thirds, or a finer grid to line a horizon up with while straightening.
+        let leaning = a.drag is .Some(d) && d == ANGLE
+        let thin = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, if leaning { 0.34 } else { 0.24 })) })
+        let parts: u64 = if leaning { 9 } else { 3 }
+        for n in 1..parts {
+            let at = n.to_f32() / parts.to_f32()
+            v.stack_at("down", n, ui.Box { w: .Fill, h: .Fill }) { mut v => box_at(mut v, "line", l + w * at - 0.5, t, 1.0, h, thin) }
+            v.stack_at("over", n, ui.Box { w: .Fill, h: .Fill }) { mut v => box_at(mut v, "line", l, t + h * at - 0.5, w, 1.0, thin) }
+        }
+        let edge = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.8)) })
+        box_at(mut v, "top", l, t, w, 1.0, edge)
+        box_at(mut v, "bottom", l, t + h - 1.0, w, 1.0, edge)
+        box_at(mut v, "start", l, t, 1.0, h, edge)
+        box_at(mut v, "end", l + w - 1.0, t, 1.0, h, edge)
+        // Handles: a bracket at each corner and a bar on each side.
+        let grip = v.style(ui.Style { bg: tone(0xffffff) })
+        let long = std.f32.min(std.f32.min(w, h) * 0.3, 20.0)
+        for k in 0..4u64 {
+            let x = if k % 2 == 0 { l } else { l + w }
+            let y = if k < 2 { t } else { t + h }
+            v.stack_at("corner", k, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                box_at(mut v, "flat", if k % 2 == 0 { x } else { x - long }, if k < 2 { y } else { y - 3.0 }, long, 3.0, grip)
+                box_at(mut v, "tall", if k % 2 == 0 { x } else { x - 3.0 }, if k < 2 { y } else { y - long }, 3.0, long, grip)
+            }
+        }
+        box_at(mut v, "side-top", l + (w - long) * 0.5, t, long, 3.0, grip)
+        box_at(mut v, "side-bottom", l + (w - long) * 0.5, t + h - 3.0, long, 3.0, grip)
+        box_at(mut v, "side-left", l, t + (h - long) * 0.5, 3.0, long, grip)
+        box_at(mut v, "side-right", l + w - 3.0, t + (h - long) * 0.5, 3.0, long, grip)
     }
 }
 
@@ -251,7 +326,8 @@ priv const INSIDE: f32 = 280.0
 priv fn panel(a: App, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: tone(SIDEBAR), pad: ui.Insets { left: 16.0, right: 16.0, top: 14.0, bottom: 24.0 } })
     let e = a.edit()
-    v.scroll("panel", ui.Box { w: .Fixed(PANEL), h: .Fill, gap: 16.0, style: st }) { mut v =>
+    // Two names, so that each keeps its own place: the crop tools always start in view.
+    v.scroll(if a.cropping { "crop-panel" } else { "panel" }, ui.Box { w: .Fixed(PANEL), h: .Fill, gap: 16.0, style: st }) { mut v =>
         v.col("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
             let round = v.style(ui.Style { radius: 6.0, bg: tone(0x181818) })
             if a.histo.is_none() { v.rect("histo", ui.Box { w: .Fixed(INSIDE), h: .Fixed(70.0), style: round }) }
@@ -259,12 +335,14 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
             words(mut v, "camera", a.shot.camera, 11.5, ui.FACE_MEDIUM, INK)
             words(mut v, "exposure", shot_line(a.shot), 11.0, ui.FACE_REGULAR, SOFT)
         }
-        v.row("tools", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
-            chip(mut v, "before", "Before", a.before, .Compare)
-            chip(mut v, "turn", "Rotate", false, .Turn(1))
-            chip(mut v, "undo", "Undo", false, .Undo)
-            chip(mut v, "reset", "Reset", false, .Reset)
+        v.row("tools", ui.Box { w: .Fill, gap: 2.0, align: .Center }) { mut v =>
+            tool(mut v, "before", "Before", a.before, .Compare)
+            tool(mut v, "crop", "Crop", a.cropping, if a.cropping { .CropDone } else { .CropOpen })
+            tool(mut v, "turn", "Rotate", false, .Turn(1))
+            tool(mut v, "undo", "Undo", false, .Undo)
+            tool(mut v, "reset", "Reset", false, if a.cropping { .CropReset } else { .Reset })
         }
+        if a.cropping { crop_panel(a, e, mut v); return }
         films(a, e, mut v)
         section(mut v, "light", "Light") { mut v => for id in 0..6u64 { slider(a, e, mut v, id) } }
         section(mut v, "color", "Color") { mut v => for id in 6..10u64 { slider(a, e, mut v, id) } }
@@ -282,15 +360,45 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
             for id in 13..16u64 { slider(a, e, mut v, id) }
         }
         section(mut v, "effects", "Effects") { mut v => for id in 11..13u64 { slider(a, e, mut v, id) } }
+        section(mut v, "detail", "Detail") { mut v =>
+            for id in 40..43u64 { slider(a, e, mut v, id) }
+            if !a.zoomed { words(mut v, "hint", "Press Z to zoom in and judge sharpness.", 11.0, ui.FACE_REGULAR, FAINT) }
+        }
         section(mut v, "decoder", "RAW decoder") { mut v =>
             v.row("which", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
-                chip(mut v, "libraw", "LibRaw", a.decoder is .LibRaw, .Use(.LibRaw))
                 chip(mut v, "blood", "Blood", a.decoder is .Blood, .Use(.Blood))
+                chip(mut v, "libraw", "LibRaw", a.decoder is .LibRaw, .Use(.LibRaw))
                 v.space()
                 if a.took_ns > 0 { words(mut v, "took", "${a.took_ns / 1000000} ms", 11.5, ui.FACE_TABULAR_MONO, SOFT) }
             }
-            words(mut v, "note", "Blood reads Sony ARW and Canon CR2.", 11.0, ui.FACE_REGULAR, FAINT)
+            words(mut v, "note", "LibRaw reads whatever Blood can't yet.", 11.0, ui.FACE_REGULAR, FAINT)
         }
+    }
+}
+
+priv const RATIOS: [Ratio; 6] = [.Original, .Free, .Square, .FiveFour, .ThreeTwo, .Wide]
+priv const RATIO_NAMES: [str; 6] = ["Original", "Free", "Square", "5:4", "3:2", "16:9"]
+
+priv fn crop_panel(a: App, e: Edit, mut v: ui.View<Msg>) {
+    section(mut v, "shape", "Shape") { mut v =>
+        for r in 0..2u64 {
+            v.row_ix(r, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                for i in r * 3..r * 3 + 3 { chip(mut v, RATIO_NAMES[i], RATIO_NAMES[i], a.ratio == RATIOS[i], .Shape(RATIOS[i])) }
+            }
+        }
+        v.row("sides", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            chip(mut v, "wide", "Landscape", !a.tall, if a.tall { .Swap } else { .Settled })
+            chip(mut v, "tall", "Portrait", a.tall, if a.tall { .Settled } else { .Swap })
+        }
+    }
+    section(mut v, "level", "Level") { mut v => slider(a, e, mut v, ANGLE) }
+    v.row("finish", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        let st = v.style(ui.Style {
+            pad: ui.Insets { left: 18.0, right: 18.0, top: 8.0, bottom: 8.0 }, radius: 7.0
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: tone(0x141414), bg: tone(0xececec), hover_bg: tone(0xffffff), hover_color: tone(0x141414)
+        })
+        v.button_styled("done", "Done", st, .CropDone)
+        chip(mut v, "cancel", "Cancel", false, .CropCancel)
     }
 }
 
@@ -347,12 +455,11 @@ priv fn films(a: App, e: Edit, mut v: ui.View<Msg>) {
 }
 
 priv fn shown_value(id: u64, x: f32) -> str {
-    if id == 0 {
-        let n = std.f32.round(std.f32.abs(x) * 100.0).to_u64()
-        return "${if x < -0.004 { "-" } else if n > 0 { "+" } else { "" }}${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
-    }
-    let n = std.f32.round(std.f32.abs(x)).to_u64()
-    "${if x <= -0.5 { "-" } else if n > 0 && PARAMS[id].low < 0.0 { "+" } else { "" }}$n"
+    let scale: u64 = match PARAMS[id].decimals { 0 => 1, 1 => 10, _ => 100 }
+    let n = std.f32.round(std.f32.abs(x) * scale.to_f32()).to_u64()
+    let sign = if n == 0 || PARAMS[id].low >= 0.0 { "" } else if x < 0.0 { "-" } else { "+" }
+    if scale == 1 { return "$sign$n" }
+    "$sign${n / scale}.${if scale == 100 && n % 100 < 10 { "0" } else { "" }}${n % scale}"
 }
 
 /// Drag anywhere along it; double-click to put it back.
@@ -407,12 +514,14 @@ priv fn slider(a: App, e: Edit, mut v: ui.View<Msg>, id: u64) {
     }
 }
 
-/// Round to what the label shows, and catch on the default so it is easy to return to.
+/// Round to what the label shows, and catch on the default so it is easy to return to. Straightening
+/// is about small angles, so it hardly catches at all.
 priv fn settle_value(id: u64, x: f32) -> f32 {
     let usual = PARAMS[id].usual
     let span = PARAMS[id].high - PARAMS[id].low
-    if std.f32.abs(x - usual) < span * 0.008 { return usual }
-    if id == 0 { std.f32.round(x * 100.0) / 100.0 } else { std.f32.round(x) }
+    if std.f32.abs(x - usual) < span * (if id == ANGLE { 0.002 } else { 0.008 }) { return usual }
+    let scale: f32 = match PARAMS[id].decimals { 0 => 1.0, 1 => 10.0, _ => 100.0 }
+    std.f32.round(x * scale) / scale
 }
 
 priv const DISC: f32 = 84.0

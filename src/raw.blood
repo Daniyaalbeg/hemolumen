@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 /// Calls into `native/libraw_shim.c`. Each handle is used by one thread at a time.
 pub shareable extern service LibRaw {
@@ -87,24 +87,21 @@ pub fn load_scene(file: [u8], full: bool, decoder: Decoder) -> (Scene, Shot) nee
 }
 
 /// Measure black from the strips either side of the picture that light never reaches, one level for
-/// each step of the 2x2 tile. False when the sensor has no such strips.
+/// each step of the 2x2 tile. `lm_levels` says where they are. False when there are none.
 @overflow(wrap)
 priv fn masked_black(s: Sensor, mut i: Vec<i32>) -> bool {
-    let left = i[14].to_u64()
     let top = i[15].to_u64()
-    let right = left + i[16].to_u64()
+    let end = top + i[17].to_u64()
+    let strips: [(u64, u64); 2] = [(2, i[14].to_u64()), (i[16].to_u64(), s.w)]
+    if end > s.h || strips[0].1 > s.w || strips[1].0 > s.w { return false }
     let sum: [u64; 4] = [0, 0, 0, 0]
     let n: [u64; 4] = [0, 0, 0, 0]
-    if top + i[17].to_u64() > s.h || right > s.w { return false }
-    for y in top..top + i[17].to_u64() {
-        for side in 0..2u64 {
-            let (from, to) = if side == 0 { (2u64, if left > 2 { left - 2 } else { 0 }) } else { (right + 2, s.w) }
-            let x = from
-            while x < to {
-                let k = ((y - top) & 1) * 2 + ((x + left) & 1)
+    for y in top..end {
+        for strip in strips {
+            for x in strip.0..strip.1 {
+                let k = ((y + i[13].to_u64()) & 1) * 2 + ((x + i[12].to_u64()) & 1)
                 sum[k] += s.px[y * s.w + x].to_u64()
                 n[k] += 1
-                x += 1
             }
         }
     }

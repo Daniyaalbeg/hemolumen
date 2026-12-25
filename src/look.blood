@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // Film looks. These are this app's own recipes, made to feel like well-known film simulations. They
 // are not Fujifilm's data and won't match a camera's output exactly.

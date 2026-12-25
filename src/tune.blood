@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // Matching an untouched photo to the brightness of the camera's own JPEG.
 

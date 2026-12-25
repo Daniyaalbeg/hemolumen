@@ -1,12 +1,12 @@
 // Command-line checks: `--race` times LibRaw against Blood, `--bench` times every step of showing a
 // photo, and `--develop` writes a PNG.
-namespace lumen.spike
+namespace hemolumen.spike
 
 pub fn ms(ns: u64) -> str { let t = ns / 10000; "${t / 100}.${if t % 100 < 10 { "0" } else { "" }}${t % 100}" }
 priv fn middle(mut v: Vec<u64>) -> u64 { v.sort(); v[v.len() / 2] }
 
 /// Median of `rounds`, taking turns so that both meet the same heat and clock speed.
-priv fn race(path: str, rounds: u64) -> str needs { std.sys.Fs, lumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn race(path: str, rounds: u64) -> str needs { std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError } {
     let file = std.sys.Fs.read(path)?
     let open: Vec<u64> = []
     let theirs: Vec<u64> = []
@@ -14,13 +14,13 @@ priv fn race(path: str, rounds: u64) -> str needs { std.sys.Fs, lumen.LibRaw, st
     let wide: Vec<u64> = []
     let verdict = ""
     for _ in 0..rounds {
-        let .Some(r) = lumen.libraw_sensor(file) else { return "LibRaw can't read it" }
+        let .Some(r) = hemolumen.libraw_sensor(file) else { return "LibRaw can't read it" }
         open.push(r.open_ns)
         theirs.push(r.unpack_ns)
         let a = std.perf.now_ns()
-        let one = lumen.decode_sensor(file, false)
+        let one = hemolumen.decode_sensor(file, false)
         let b = std.perf.now_ns()
-        let all = lumen.decode_sensor(file, true)
+        let all = hemolumen.decode_sensor(file, true)
         let c = std.perf.now_ns()
         ours.push(b - a)
         wide.push(c - b)
@@ -37,44 +37,44 @@ priv fn race(path: str, rounds: u64) -> str needs { std.sys.Fs, lumen.LibRaw, st
 }
 
 /// The camera's own small JPEG, for matching brightness.
-priv fn small_jpeg(file: [u8]) -> Option<lumen.Pic> needs { std.tasks.Tasks } {
-    let p = lumen.peek(file, file.len())
+priv fn small_jpeg(file: [u8]) -> Option<hemolumen.Pic> needs { std.tasks.Tasks } {
+    let p = hemolumen.peek(file, file.len())
     let .Some(j) = p.pick(600) else { return .None }
-    try { Option<lumen.Pic>.Some(lumen.settle(move image.jpeg_decode(file[j.at..j.at + j.len], image.Caps { max_pixels: 80000000 }, 8)?, p.turn, 1200, 1200)) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+    try { Option<hemolumen.Pic>.Some(hemolumen.settle(move image.jpeg_decode(file[j.at..j.at + j.len], image.Caps { max_pixels: 80000000 }, 8)?, p.turn, 1200, 1200)) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
 }
 
-priv fn bench(path: str, decoder: lumen.Decoder) -> str needs { std.sys.Fs, lumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, lumen.Unreadable } {
+priv fn bench(path: str, decoder: hemolumen.Decoder) -> str needs { std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, hemolumen.Unreadable } {
     let file = std.sys.Fs.read(path)?
     let t0 = std.perf.now_ns()
-    let (half, shot) = lumen.load_scene(file, false, decoder)?
+    let (half, shot) = hemolumen.load_scene(file, false, decoder)?
     let t1 = std.perf.now_ns()
-    let (full, _) = lumen.load_scene(file, true, decoder)?
+    let (full, _) = hemolumen.load_scene(file, true, decoder)?
     let t2 = std.perf.now_ns()
     // A 2560 by 1600 window is about the largest a laptop shows.
     let k = std.f64.min(2560.0 / half.w.to_f64(), std.f64.min(1600.0 / half.h.to_f64(), 1.0))
-    let fit = lumen.shrink(half, (half.w.to_f64() * k).to_u64(), (half.h.to_f64() * k).to_u64())
+    let fit = hemolumen.shrink(half, (half.w.to_f64() * k).to_u64(), (half.h.to_f64() * k).to_u64())
     let t3 = std.perf.now_ns()
     let folds: Vec<u64> = []
     let draws: Vec<u64> = []
     let out: Vec<u8> = []
     for i in 0..20u64 {
         let a = std.perf.now_ns()
-        let r = lumen.recipe(lumen.Edit { exposure: i.to_f32() * 0.02, contrast: 20.0, look: 4 }, fit.cam, fit.white, 1.0)
+        let r = hemolumen.recipe(hemolumen.Edit { exposure: i.to_f32() * 0.02, contrast: 20.0, look: 4 }, fit.cam, fit.white, 1.0)
         let b = std.perf.now_ns()
-        lumen.render(fit, r, mut out)
+        hemolumen.render(fit, r, mut out)
         folds.push(b - a)
         draws.push(std.perf.now_ns() - b)
     }
     let a = std.perf.now_ns()
-    let r = lumen.recipe(lumen.Edit {}, full.cam, full.white, 1.0)
+    let r = hemolumen.recipe(hemolumen.Edit {}, full.cam, full.white, 1.0)
     let all: Vec<u8> = []
-    lumen.render(full, r, mut all)
+    hemolumen.render(full, r, mut all)
     let whole = std.perf.now_ns() - a
     "${shot.camera}, ${shot.lens}, ISO ${shot.iso.to_u64()} | half ${half.w}x${half.h} ${ms(t1 - t0)} | full ${full.w}x${full.h} ${ms(t2 - t1)} | fit ${fit.w}x${fit.h} ${ms(t3 - t2)} | slider: tables ${ms(middle(mut folds))} + pixels ${ms(middle(mut draws))} | full render ${ms(whole)}"
 }
 
 /// Whether both decoders lead to exactly the same scene, and how long each takes from file to scene.
-priv fn same(path: str) -> str needs { std.sys.Fs, lumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, lumen.Unreadable } {
+priv fn same(path: str) -> str needs { std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, hemolumen.Unreadable } {
     let file = std.sys.Fs.read(path)?
     let theirs: Vec<u64> = []
     let ours: Vec<u64> = []
@@ -82,9 +82,9 @@ priv fn same(path: str) -> str needs { std.sys.Fs, lumen.LibRaw, std.tasks.Tasks
     let n: u64 = 0
     for _ in 0..5u64 {
         let t0 = std.perf.now_ns()
-        let (a, _) = lumen.load_scene(file, false, .LibRaw)?
+        let (a, _) = hemolumen.load_scene(file, false, .LibRaw)?
         let t1 = std.perf.now_ns()
-        let (b, _) = lumen.load_scene(file, false, .Blood)?
+        let (b, _) = hemolumen.load_scene(file, false, .Blood)?
         ours.push(std.perf.now_ns() - t1)
         theirs.push(t1 - t0)
         n = a.px.len()
@@ -96,7 +96,7 @@ priv fn same(path: str) -> str needs { std.sys.Fs, lumen.LibRaw, std.tasks.Tasks
 
 /// Damage a file over and over and hand it to every reader. A reader that isn't careful stops the
 /// whole program, so getting to the end is the test.
-priv fn chew(path: str, seconds: u64) -> str needs { std.sys.Fs, lumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn chew(path: str, seconds: u64) -> str needs { std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError } {
     let good = std.sys.Fs.read(path)?
     let began = std.perf.now_ns()
     let seed: u64 = 0x9e3779b97f4a7c15
@@ -115,35 +115,35 @@ priv fn chew(path: str, seconds: u64) -> str needs { std.sys.Fs, lumen.LibRaw, s
             b[(v >> 8) % reach] = (v & 0xff).to_u8()
         }
         if seed % 5 == 0 { b.truncate(64 + (seed >> 9) % (b.len() - 64)) }
-        let p = lumen.peek(b, b.len())
+        let p = hemolumen.peek(b, b.len())
         for j in p.jpegs {
             if j.at + j.len > b.len() { return "a picture past the end of the file" }
             let _ = try { Option<image.Image>.Some(image.jpeg_decode(b.view_of()[j.at..j.at + j.len], image.Caps { max_pixels: 80000000 }, 8)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
         }
-        let _ = lumen.decode_sensor(b, false)
-        if rounds % 3 == 0 { try { let _ = lumen.load_scene(b, false, if rounds % 2 == 0 { lumen.Decoder.LibRaw } else { lumen.Decoder.Blood })?; read += 1 } catch { lumen.Unreadable { .. } => refused += 1 } }
+        let _ = hemolumen.decode_sensor(b, false)
+        if rounds % 3 == 0 { try { let _ = hemolumen.load_scene(b, false, if rounds % 2 == 0 { hemolumen.Decoder.LibRaw } else { hemolumen.Decoder.Blood })?; read += 1 } catch { hemolumen.Unreadable { .. } => refused += 1 } }
     }
     "$rounds damaged copies survived, $read still opened, $refused refused"
 }
 
 /// Contact sheet: every look on one photo, or one look at the size asked for.
-priv fn develop(path: str, to: str, look: u64, side: u64) needs { std.sys.Fs, lumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, lumen.Unreadable, image.Error } {
+priv fn develop(path: str, to: str, look: u64, side: u64) needs { std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, hemolumen.Unreadable, image.Error } {
     let file = std.sys.Fs.read(path)?
-    let (half, _) = lumen.load_scene(file, false, .LibRaw)?
+    let (half, _) = hemolumen.load_scene(file, false, .LibRaw)?
     let k = side.to_f64() / std.num.max(half.w, half.h).to_f64()
-    let s = lumen.shrink(half, (half.w.to_f64() * k).to_u64(), (half.h.to_f64() * k).to_u64())
-    let base = if small_jpeg(file) is .Some(j) { lumen.match_exposure(s, j) } else { 1.0 }
+    let s = hemolumen.shrink(half, (half.w.to_f64() * k).to_u64(), (half.h.to_f64() * k).to_u64())
+    let base = if small_jpeg(file) is .Some(j) { hemolumen.match_exposure(s, j) } else { 1.0 }
     let out: Vec<u8> = []
     if look < 16 {
-        let r = lumen.recipe(lumen.Edit { look }, s.cam, s.white, base)
-        lumen.render(s, r, mut out)
+        let r = hemolumen.recipe(hemolumen.Edit { look }, s.cam, s.white, base)
+        hemolumen.render(s, r, mut out)
         std.sys.Fs.write(to, image.png_encode(image.Image { w: s.w.to_u32(), h: s.h.to_u32(), pixels: move out })?)?
         return
     }
     let sheet = Vec.filled<u8>(s.w * 4 * s.h * 4 * 4, 255)
     for i in 0..16u64 {
-        let r = lumen.recipe(lumen.Edit { look: i }, s.cam, s.white, base)
-        lumen.render(s, r, mut out)
+        let r = hemolumen.recipe(hemolumen.Edit { look: i }, s.cam, s.white, base)
+        hemolumen.render(s, r, mut out)
         for y in 0..s.h {
             let at = (((i / 4) * s.h + y) * s.w * 4 + (i % 4) * s.w) * 4
             let _ = std.slice.copy_from(mut sheet.slice_mut(at, at + s.w * 4), out.view_of()[y * s.w * 4..(y + 1) * s.w * 4])
@@ -158,7 +158,7 @@ priv fn camera(path: str, to: str) needs { std.sys.Fs, std.tasks.Tasks } fails {
     if small_jpeg(file) is .Some(j) { std.sys.Fs.write(to, image.png_encode(image.Image { w: j.w.to_u32(), h: j.h.to_u32(), pixels: j.px.clone() })?)? }
 }
 
-pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, lumen.LibRaw, std.tasks.Tasks } {
+pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, hemolumen.LibRaw, std.tasks.Tasks } {
     let mode = args[0]
     for i in 1..args.len() {
         let said = try {
@@ -173,7 +173,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, lumen.LibRaw, std.
             }
         } catch {
             std.sys.IoError { .. } => "can't read or write the file"
-            lumen.Unreadable { code } => "can't decode it ($code)"
+            hemolumen.Unreadable { code } => "can't decode it ($code)"
             image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => "image error"
         }
         if said != "" { std.sys.Stdio.eprintln("${args[i]}: $said") }

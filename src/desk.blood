@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // Background work. The window keeps an ordered list of what it wants next; workers take from the
 // front. Because the list is replaced whenever you move, work for photos you've already flipped
@@ -30,6 +30,8 @@ pub struct Job {
     pub kind: Kind
     pub photo: u64
     pub path: str
+    /// The folder it belongs to. `photo` is only a position in that folder's list.
+    pub round: u64 = 0
     pub edit: Edit = Edit {}
     pub w: u64 = 0
     pub h: u64 = 0
@@ -37,9 +39,11 @@ pub struct Job {
     pub to: str = ""
 }
 
-/// Something finished, on its way to the window.
+/// Something finished, with the folder it was for. Another folder may be open by the time it lands.
+pub struct Sent { pub round: u64, pub done: Done }
+
 pub enum Done {
-    Found { photos: Vec<str>, round: u64, last: bool }
+    Found { photos: Vec<str>, last: bool }
     Pic { kind: Kind, photo: u64, id: u64, edit: Edit, pic: Pic }
     Developed { photo: u64, id: u64, turns: u64, full: bool, scene: Scene, base: f32, shot: Shot, took: u64 }
     Looks { photo: u64, edit: Edit, pics: Vec<Pic> }
@@ -56,7 +60,7 @@ pub struct Desk {
     pub posted: Vec<(Kind, u64)> = []
     /// Folders waiting to be searched, with the round they belong to.
     pub search: Option<(str, u64)> = .None
-    pub decoder: Decoder = .LibRaw
+    pub decoder: Decoder = .Blood
     /// How long each finished job took, for `--tour`.
     pub spent: Vec<(Kind, u64, u64)> = []
 }
@@ -86,7 +90,7 @@ priv fn take_task(mut d: Desk) -> Task {
 }
 
 /// One worker: runs until the token channel closes.
-pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Done>, bell: i32) needs { std.sys.Fs, LibRaw, Bell, std.tasks.Tasks } {
+pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32) needs { std.sys.Fs, LibRaw, Bell, std.tasks.Tasks } {
     loop {
         try { let _ = tokens.recv()? } catch { std.sync.ChannelClosed {} => return }
         loop {
@@ -97,6 +101,7 @@ pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channe
                 .Do(job) => {
                     let kind = job.kind
                     let photo = job.photo
+                    let round = job.round
                     let began = std.perf.now_ns()
                     let done = try { act(job, decoder)? } catch { std.sys.IoError { .. } | Unreadable { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Done.Failed { kind, photo } }
                     let took = std.perf.now_ns() - began
@@ -105,7 +110,7 @@ pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channe
                         for i in 0..d.busy.len() { if d.busy[i].0 == kind && d.busy[i].1 == photo { let _ = d.busy.swap_remove(i) ?? (kind, photo); break } }
                         if !(kind is .Export) { d.posted.push((kind, photo)) }
                     }
-                    let _ = out.send(move done)
+                    let _ = out.send(Sent { round, done: move done })
                     Bell.ring(bell)
                 }
             }
@@ -126,7 +131,7 @@ pub fn is_raw(name: str) -> bool {
 }
 
 /// List the RAW files under `path`, sending each folder's files as soon as they are known.
-priv fn search(path: str, round: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>, out: std.sync.Channel<Done>, bell: i32) needs { std.sys.Fs, Bell } {
+priv fn search(path: str, round: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>, out: std.sync.Channel<Sent>, bell: i32) needs { std.sys.Fs, Bell } {
     let folders: Vec<(str, u64)> = [(path.clone(), 0u64)]
     while (try folders.pop()).ok() is .Some(at) {
         // Another folder was opened: stop looking through this one.
@@ -145,11 +150,11 @@ priv fn search(path: str, round: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>
         deeper.reverse()
         if at.1 < 12 { for f in deeper { folders.push((f.clone(), at.1 + 1)) } }
         if found.len() > 0 {
-            let _ = out.send(.Found { photos: move found, round, last: false })
+            let _ = out.send(Sent { round, done: .Found { photos: move found, last: false } })
             Bell.ring(bell)
         }
     }
-    let _ = out.send(.Found { photos: [], round, last: true })
+    let _ = out.send(Sent { round, done: .Found { photos: [], last: true } })
     Bell.ring(bell)
 }
 
@@ -195,10 +200,11 @@ priv fn decode_jpeg(b: [u8]) -> Option<image.Image> {
     try { Option<image.Image>.Some(image.jpeg_decode(b, image.Caps { max_pixels: 160000000 }, 8)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
 }
 
-/// The camera's picture, upright and no larger than `w` by `h`. Empty when there isn't a usable one.
-priv fn camera_pic(fd: std.os.Fd, mut h: Head, edge: u32, turns: u64, w: u64, hh: u64) -> Pic needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+/// The camera's picture, upright and no larger than `w` by `h`. It comes from the smallest one stored
+/// that is `edge` pixels long, or the largest there is. Empty when that is under `least`.
+priv fn camera_pic(fd: std.os.Fd, mut h: Head, edge: u32, least: u32, turns: u64, w: u64, hh: u64) -> Pic needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Some(j) = choose(fd, mut h, edge)? else { return Pic {} }
-    if std.num.max(j.w, j.h) < edge { return Pic {} }
+    if std.num.max(j.w, j.h) < least { return Pic {} }
     let got = if j.at + j.len <= h.bytes.len() { decode_jpeg(h.bytes.view_of()[j.at..j.at + j.len]) }
         else { decode_jpeg(std.sys.Fs.read_exact_at(fd, j.at, j.len)?) }
     if move got is .Some(img) { settle(move img, add_turns(h.tables.turn, turns), w, hh) } else { Pic {} }
@@ -213,26 +219,31 @@ priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.
     let turns = job.edit.turns
     match job.kind {
         .Quick => {
-            let pic = if head.tables.pick(1) is .Some(j) && j.w > 0 && j.w <= 700 { camera_pic(fd, mut head, 1, turns, job.w, job.h)? } else { Pic {} }
+            let pic = if head.tables.pick(1) is .Some(j) && j.w > 0 && j.w <= 700 { camera_pic(fd, mut head, 1, 1, turns, job.w, job.h)? } else { Pic {} }
             if pic.w == 0 { fail Unreadable {} }
             trim_bars(mut pic)
+            if !job.edit.crop.whole() { pic = framed(pic, job.edit.as_shot()) }
             .Pic { kind: job.kind, photo, id, edit: job.edit, pic: move pic }
         }
         .Thumb | .Flip => {
             // A thumbnail can come from any picture with enough detail. Flipping wants about a
             // screen's worth, and the medium preview decodes ten times faster than the full one.
-            let pic = camera_pic(fd, mut head, if job.kind is .Thumb { 400 } else { 1000 }, turns, job.w, job.h)?
+            // A cropped one starts from a larger picture, so that what is kept still has the detail.
+            let c = job.edit.crop
+            let least: u32 = if job.kind is .Thumb { 400 } else { 1000 }
+            let edge = std.f32.min(least.to_f32() / std.f32.max(c.w, c.h), 60000.0).to_u32()
+            let room_w = (job.w.to_f32() / c.w).to_u64()
+            let room_h = (job.h.to_f32() / c.h).to_u64()
+            let pic = camera_pic(fd, mut head, edge, least, turns, room_w, room_h)?
             if pic.w == 0 {
                 // No usable picture inside, as in some DNGs and scans: develop one.
                 let (scene, base, _) = develop_raw(fd, mut head, job.edit, false, decoder)?
-                let (w, h) = fit_in(scene.w, scene.h, job.w, job.h)
-                let s = shrink(scene, w, h)
-                pic = Pic { w, h }
+                let (w, h) = fit_in(scene.w, scene.h, room_w, room_h)
+                let (kw, kh) = c.size(w, h)
+                let s = cut(shrink(scene, w, h), c, 0, 0, kw, kh)
+                pic = Pic { w: s.w, h: s.h }
                 render(s, recipe(job.edit, s.cam, s.white, base), mut pic.px)
-            } else if job.edit != (Edit { turns }) {
-                let s = jpeg_scene(pic)
-                render(s, recipe(job.edit, s.cam, s.white, 1.0), mut pic.px)
-            }
+            } else if !job.edit.untouched() || !c.whole() { pic = framed(pic, job.edit) }
             .Pic { kind: job.kind, photo, id, edit: job.edit, pic: move pic }
         }
         .Half | .Full => {
@@ -242,7 +253,7 @@ priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.
             .Developed { photo, id, turns, full, scene: move scene, base, shot: move shot, took: std.perf.now_ns() - t0 }
         }
         .Looks => {
-            let pic = camera_pic(fd, mut head, 400, turns, LOOK_W, LOOK_H)?
+            let pic = camera_pic(fd, mut head, 400, 400, turns, LOOK_W, LOOK_H)?
             if pic.w == 0 { fail Unreadable {} }
             let s = jpeg_scene(pic)
             let pics: Vec<Pic> = []
@@ -255,6 +266,10 @@ priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.
         }
         .Export => {
             let (scene, base, _) = develop_raw(fd, mut head, job.edit, true, decoder)?
+            let c = job.edit.crop
+            if !c.whole() { let (w, h) = c.size(scene.w, scene.h); scene = cut(scene, c, 0, 0, w, h) }
+            let k = job.edit.edge(1.0)
+            if !k.idle() { scene = sharpen(scene, k, base, 0, 0, scene.w, scene.h) }
             let px: Vec<u8> = []
             render(scene, recipe(job.edit, scene.cam, scene.white, base), mut px)
             let jpeg = image.jpeg_encode(image.Image { w: scene.w.to_u32(), h: scene.h.to_u32(), pixels: move px }, 93)?
@@ -264,13 +279,23 @@ priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.
     }
 }
 
+/// The camera's picture with an edit's crop and colours. It isn't sharpened: the camera has done that.
+priv fn framed(p: Pic, e: Edit) -> Pic needs { std.tasks.Tasks } {
+    let c = e.crop.onto(p.w.to_f32() / std.num.max(p.h, 1).to_f32())
+    let s = jpeg_scene(p)
+    if !c.whole() { let (w, h) = c.size(s.w, s.h); s = cut(s, c, 0, 0, w, h) }
+    let out = Pic { w: s.w, h: s.h }
+    render(s, recipe(e, s.cam, s.white, 1.0), mut out.px)
+    out
+}
+
 /// Decode the RAW itself, turned as asked, with the exposure that matches the camera's JPEG.
 priv fn develop_raw(fd: std.os.Fd, mut head: Head, e: Edit, full: bool, decoder: Decoder) -> (Scene, f32, Shot) needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
     let (scene, shot) = load_scene(std.sys.Fs.read_exact_at(fd, 0, head.total)?, full, decoder)?
     if e.turns != 0 { scene = turned(move scene, e.turns) }
     // Compare small copies, so that the half-size and full versions agree.
     let base: f32 = 1.0
-    let pic = camera_pic(fd, mut head, 400, e.turns, 600, 600)?
+    let pic = camera_pic(fd, mut head, 400, 400, e.turns, 600, 600)?
     if pic.w > 0 {
         let (w, h) = fit_in(scene.w, scene.h, 600, 600)
         base = match_exposure(shrink(scene, w, h), pic)

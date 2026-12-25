@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // The app's state and what each action does to it. No drawing, files or threads here.
 
@@ -45,6 +45,16 @@ pub enum Msg {
     Save
     Resized(ui.WindowInfo)
     Use(Decoder)
+    CropOpen
+    CropDone
+    CropCancel
+    CropReset
+    Shape(Ratio)
+    /// Swap between lying and standing.
+    Swap
+    /// The pointer on the photo while cropping, in points from the middle of the stage.
+    Hold { x: f32, y: f32 }
+    Pull { x: f32, y: f32 }
 }
 
 pub struct Photo {
@@ -53,6 +63,8 @@ pub struct Photo {
     pub work: Work = Work {}
     /// The fingerprint has been read from the file, so `work` is certain to be this photo's.
     pub sure: bool = false
+    /// You changed something here since it was listed.
+    pub touched: bool = false
     pub broken: bool = false
 }
 
@@ -68,6 +80,8 @@ pub struct App {
     pub show: Show = .All
     pub mix: Mix = .Hue
     pub folder: str = ""
+    /// Counts the folders opened, to tell late work for an earlier one apart.
+    pub round: u64 = 0
     pub scanning: bool = false
     /// A file that was opened by itself, to go to once its folder is listed.
     pub land_on: str = ""
@@ -96,7 +110,7 @@ pub struct App {
     pub sharp: bool = false
     pub shot: Shot = Shot {}
     /// Which code reads RAW files, and how long the last one took.
-    pub decoder: Decoder = .LibRaw
+    pub decoder: Decoder = .Blood
     pub took_ns: u64 = 0
     /// Read the current RAW again.
     pub again: bool = false
@@ -110,6 +124,25 @@ pub struct App {
     pub pan_from: Option<(f32, f32)> = .None
     pub moved_ns: u64 = 0
     pub heading: i64 = 1
+
+    // Cropping.
+    pub cropping: bool = false
+    /// The whole photo is on screen, so the frame can be drawn over it.
+    pub framing: bool = false
+    opening: bool = false
+    /// Width over height of the current photo, uncropped.
+    pub shape: f32 = 1.5
+    pub ratio: Ratio = .Original
+    pub tall: bool = false
+    /// The frame as you last drew it. Straightening shrinks the frame to fit, always starting from
+    /// this, so straightening back gives you the same frame again.
+    drawn: Crop = Crop {}
+    /// The edit from before cropping, for Cancel.
+    before_crop: Edit = Edit {}
+    pub grip: Option<Grip> = .None
+    held_x: f32 = 0.0
+    held_y: f32 = 0.0
+    held: Crop = Crop {}
 
     pub clip: Option<Edit> = .None
     pub past: Past = Past {}
@@ -214,6 +247,7 @@ priv fn go(mut a: App, to: u64) {
     a.zoomed = false
     a.before = false
     a.drag = .None
+    leave_crop(mut a)
     a.shot = Shot {}
     a.note = ""
     a.moved_ns = std.perf.now_ns()
@@ -236,6 +270,7 @@ priv fn change(mut a: App, e: Edit) {
     if a.photos[i].work.edit == e { return }
     let turned = a.photos[i].work.edit.turns != e.turns
     a.photos[i].work.edit = e
+    a.photos[i].touched = true
     a.before = false
     a.unsaved = true
     a.redraw = true
@@ -257,6 +292,7 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Mark(f) => {
             if a.current() is .Some(i) {
                 a.photos[i].work.flag = if a.photos[i].work.flag == f { .None } else { f }
+                a.photos[i].touched = true
                 a.unsaved = true
                 if a.show is .Picks { a.refilter() }
             }
@@ -264,18 +300,14 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Grab { id, to } => {
             checkpoint(mut a)
             a.drag = .Some(id)
-            let e = a.edit()
-            set_param(mut e, id, to)
-            change(mut a, e)
+            slide(mut a, id, to)
         }
-        .Slide { id, to } => { let e = a.edit(); set_param(mut e, id, to); change(mut a, e) }
-        .Drop => { a.drag = .None; a.pan_from = .None; a.replan = true }
+        .Slide { id, to } => slide(mut a, id, to)
+        .Drop => { a.drag = .None; a.pan_from = .None; a.grip = .None; a.replan = true }
         .Usual(id) => {
             checkpoint(mut a)
             a.drag = .None
-            let e = a.edit()
-            set_param(mut e, id, PARAMS[id].usual)
-            change(mut a, e)
+            slide(mut a, id, PARAMS[id].usual)
             a.replan = true
         }
         .Wheel { k, hue, amount, first } => {
@@ -288,10 +320,11 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .WheelClear(k) => { checkpoint(mut a); a.drag = .None; let e = a.edit(); e.wheels[k] = Wheel {}; change(mut a, e); a.replan = true }
         .Look(i) => { checkpoint(mut a); let e = a.edit(); e.look = i; change(mut a, e) }
         .Tab(m) => a.mix = m
-        .Turn(n) => { checkpoint(mut a); let e = a.edit(); e.turns = (e.turns + n) % 4; a.zoomed = false; change(mut a, e) }
+        .Turn(n) => { checkpoint(mut a); let e = a.edit(); e.turns = (e.turns + n) % 4; e.crop = e.crop.quarters(n); a.zoomed = false; change(mut a, e); turn_frame(mut a, n) }
         .Compare => { a.before = !a.before; a.redraw = true }
         .Zoom { x, y } => {
             if a.mode is .Photo {
+                leave_crop(mut a)
                 a.zoomed = !a.zoomed
                 a.zx = x
                 a.zy = y
@@ -316,7 +349,8 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Paste => {
             if a.clip is .Some(c) {
                 checkpoint(mut a)
-                change(mut a, Edit { turns: a.edit().turns, ..c })
+                // How a photo is framed belongs to that photo.
+                change(mut a, Edit { turns: a.edit().turns, crop: a.edit().crop, ..c })
                 a.replan = true
                 a.note = "Pasted edits"
             }
@@ -325,6 +359,7 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if a.current() is .Some(i) && a.past.photo == i && (try a.past.back.pop()).ok() is .Some(e) {
                 a.past.ahead.push(a.edit())
                 change(mut a, e)
+                a.drawn = e.crop
                 a.replan = true
             }
         }
@@ -332,6 +367,7 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if a.current() is .Some(i) && a.past.photo == i && (try a.past.ahead.pop()).ok() is .Some(e) {
                 a.past.back.push(a.edit())
                 change(mut a, e)
+                a.drawn = e.crop
                 a.replan = true
             }
         }
@@ -340,6 +376,54 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Settled | .Woke => a.replan = true
         .Use(d) => { a.decoder = d; a.again = true }
         .Save => ()
+        .CropOpen => {
+            if a.current() is .Some(i) && !a.photos[i].broken {
+                if a.mode is .Grid { see(mut a, .Photo) }
+                a.cropping = true
+                a.framing = false
+                a.zoomed = false
+                a.before = false
+                a.before_crop = a.edit()
+                a.opening = true
+                a.redraw = true
+                a.replan = true
+            }
+        }
+        .CropDone => { leave_crop(mut a); a.redraw = true; a.replan = true }
+        .CropCancel => {
+            let was = a.before_crop
+            // Only the framing goes back, not colours changed or turns made meanwhile.
+            let e = a.edit()
+            let back = Edit { crop: was.crop.quarters(e.turns + 4 - was.turns), ..e }
+            if back != e { checkpoint(mut a); change(mut a, back) }
+            leave_crop(mut a)
+            a.redraw = true
+            a.replan = true
+        }
+        .CropReset => { checkpoint(mut a); a.ratio = .Original; a.tall = a.shape < 1.0; a.drawn = Crop {}; let e = a.edit(); e.crop = Crop {}; change(mut a, e); a.replan = true }
+        .Shape(r) => { checkpoint(mut a); a.ratio = r; reframe(mut a, a.edit().crop.angle); a.replan = true }
+        .Swap => { checkpoint(mut a); a.tall = !a.tall; if a.ratio is .Free { let d = a.drawn; a.drawn = Crop { w: d.h / a.shape, h: d.w * a.shape, ..d } }; reframe(mut a, a.edit().crop.angle); a.replan = true }
+        .Hold { x, y } => {
+            if a.framing && a.grab_at(x, y) is .Some(g) {
+                checkpoint(mut a)
+                a.grip = .Some(g)
+                a.held_x = x
+                a.held_y = y
+                a.held = a.edit().crop
+            }
+        }
+        .Pull { x, y } => {
+            if a.grip is .Some(g) {
+                let k = a.sheet_scale()
+                let e = a.edit()
+                e.crop = dragged(a.held, g, (x - a.held_x) / k, (y - a.held_y) / k, a.held_ratio(), a.shape).neat(a.shape)
+                a.drawn = e.crop
+                // Only the frame moves, so the photo needn't be drawn again.
+                let drawn = a.redraw
+                change(mut a, e)
+                if e.vignette == 0.0 { a.redraw = drawn }
+            }
+        }
         .Resized(info) => {
             a.w = info.w
             a.h = info.h
@@ -351,8 +435,96 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+priv fn slide(mut a: App, id: u64, to: f32) {
+    if id == ANGLE { reframe(mut a, std.f32.clamp(to, PARAMS[id].low, PARAMS[id].high)); return }
+    let e = a.edit()
+    set_param(mut e, id, to)
+    change(mut a, e)
+}
+
+// ---- Cropping ----
+
+/// Width over height the frame is held to, or 0.
+pub fn App.held_ratio(a: App) -> f32 {
+    let r = a.ratio.wide(a.shape)
+    if r > 0.0 && a.tall { 1.0 / r } else { r }
+}
+
+/// The whole photo is up, `shape` times as wide as it is high: the frame can be drawn over it. The
+/// first time, start from the frame the photo has, held to whichever shape that already is.
+pub fn App.can_frame(mut a: App, shape: f32) {
+    a.shape = shape
+    a.framing = true
+    if !a.opening { return }
+    a.opening = false
+    let c = a.edit().crop
+    a.tall = c.w * a.shape < c.h
+    a.drawn = c
+    a.ratio = .Free
+    let is = c.w * a.shape / c.h
+    for r in [Ratio.Wide, .ThreeTwo, .FiveFour, .Square, .Original] {
+        let v = r.wide(a.shape)
+        if std.f32.abs((if a.tall { 1.0 / v } else { v }) / is - 1.0) < 0.004 { a.ratio = r }
+    }
+    // A photo that was only straightened gives everything back when it is straightened back.
+    let most = Crop { angle: c.angle }.within(a.shape)
+    if std.f32.abs(most.w - c.w) + std.f32.abs(most.h - c.h) + std.f32.abs(c.x - 0.5) + std.f32.abs(c.y - 0.5) < 0.004 { a.drawn = Crop {} }
+}
+
+/// Fit the frame you drew to the shape and angle asked for.
+priv fn reframe(mut a: App, angle: f32) {
+    if !a.framing { return }
+    let e = a.edit()
+    e.crop = Crop { angle, ..a.drawn }.covering(a.held_ratio(), a.shape).within(a.shape).neat(a.shape)
+    change(mut a, e)
+}
+
+priv fn turn_frame(mut a: App, n: u64) {
+    if n % 2 == 1 { a.shape = 1.0 / a.shape; a.tall = !a.tall }
+    a.drawn = a.drawn.quarters(n)
+    a.framing = false
+    a.grip = .None
+}
+
+priv fn leave_crop(mut a: App) { a.cropping = false; a.framing = false; a.grip = .None }
+
+/// The size of the leaning photo in units of its own height, and how many points one unit is.
+pub fn App.sheet(a: App) -> (f32, f32) {
+    let t = a.edit().crop.angle * 0.017453292
+    let s = std.f32.abs(std.f32.sin(t))
+    let c = std.f32.cos(t)
+    (a.shape * c + s, a.shape * s + c)
+}
+pub fn App.sheet_scale(a: App) -> f32 {
+    let (w, h) = a.sheet()
+    let (sw, sh) = a.stage()
+    std.f32.min(sw / w, sh / h)
+}
+
+/// The frame on screen: left, top, width and height in points, from the middle of the stage.
+pub fn App.frame(a: App) -> (f32, f32, f32, f32) {
+    let b = a.edit().crop.on_screen(a.shape)
+    let k = a.sheet_scale()
+    ((b.x - b.w * 0.5) * k, (b.y - b.h * 0.5) * k, b.w * k, b.h * k)
+}
+
+/// Which part of the frame is under the pointer.
+pub fn App.grab_at(a: App, x: f32, y: f32) -> Option<Grip> {
+    let (l, t, w, h) = a.frame()
+    let slack: f32 = 14.0
+    if x < l - slack || x > l + w + slack || y < t - slack || y > t + h + slack { return .None }
+    // A small frame still leaves its middle third for moving it.
+    let sx = std.f32.min(slack, w / 3.0)
+    let sy = std.f32.min(slack, h / 3.0)
+    .Some(Grip {
+        x: if x < l + sx { -1 } else if x > l + w - sx { 1 } else { 0 }
+        y: if y < t + sy { -1 } else if y > t + h - sy { 1 } else { 0 }
+    })
+}
+
 priv fn see(mut a: App, m: Mode) {
     if a.shown.is_empty() { return }
+    leave_crop(mut a)
     a.mode = m
     a.zoomed = false
     a.moved_ns = std.perf.now_ns()

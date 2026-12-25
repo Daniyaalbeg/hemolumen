@@ -1,10 +1,10 @@
-/// Lumen: a fast RAW photo editor. Blood owns the app, the colour pipeline and the
+/// Hemolumen: a fast RAW photo editor. Blood owns the app, the colour pipeline and the
 /// preview reader. `native/libraw_shim.c` is a thin wrapper over LibRaw, the one
 /// external library, which unpacks sensor data.
 Package {
-    name: "lumen"
+    name: "hemolumen"
     version: "0.1.0"
-    entry: "lumen.main"
+    entry: "hemolumen.main"
     ffi: Ffi {
         symbols: ["lm_*"]
         macos: Link {

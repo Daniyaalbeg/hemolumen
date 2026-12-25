@@ -1,7 +1,7 @@
-namespace lumen
+namespace hemolumen
 
 // Drives the real app through a script, without showing a window, and reports how long things took.
-// Run with `lumen --tour FOLDER OUTPUT-FOLDER`.
+// Run with `hemolumen --tour FOLDER OUTPUT-FOLDER`.
 
 pub struct Tour {
     pub to: str = ""
@@ -37,7 +37,7 @@ pub fn Tour.watch(mut t: Tour, a: App, e: Eye, sh: ui.Window) needs { ui.WindowH
 priv fn Tour.steps(t: Tour, mut e: Eye) needs { std.sys.Stdio } {
     let name: [str; 4] = ["results", "paint", "plan", "window"]
     let line = "   steps, middle/95% ms:"
-    for i in 0..4u64 { line.push(" ${name[i]} ${lumen.spike.ms(at_share(e.took[i], 50))}/${lumen.spike.ms(at_share(e.took[i], 95))}"); e.took[i].clear() }
+    for i in 0..4u64 { line.push(" ${name[i]} ${hemolumen.spike.ms(at_share(e.took[i], 50))}/${hemolumen.spike.ms(at_share(e.took[i], 95))}"); e.took[i].clear() }
     t.log(line)
 }
 
@@ -60,7 +60,7 @@ pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys
             if !a.scanning && a.photos.len() > 0 && t.found_ns == 0 { t.found_ns = past }
             if a.thumbs.len() > 0 && t.first_ns == 0 { t.first_ns = past }
             if a.scanning || !grid_ready(a) { return .None }
-            t.log("library: ${a.photos.len()} photos | all listed in ${lumen.spike.ms(t.found_ns)} ms | first thumbnail ${lumen.spike.ms(t.first_ns)} ms | whole first screen sharp ${lumen.spike.ms(past)} ms")
+            t.log("library: ${a.photos.len()} photos | all listed in ${hemolumen.spike.ms(t.found_ns)} ms | first thumbnail ${hemolumen.spike.ms(t.first_ns)} ms | whole first screen sharp ${hemolumen.spike.ms(past)} ms")
             t.stage = 1
             t.count = 0
             .Some(.Scroll(0.1))
@@ -72,7 +72,7 @@ pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys
             t.sent = now
             // Redraw the same screen for a while, to see how steady the display is without any work.
             if t.count < 130 { return .Some(.Scroll(if t.count % 2 == 0 { 1.0 } else { -1.0 })) }
-            t.log("bare redraws of the library: ${lumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${lumen.spike.ms(at_share(t.slides, 95))} ms (95%), ${lumen.spike.ms(at_share(t.slides, 100))} ms (worst)")
+            t.log("bare redraws of the library: ${hemolumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${hemolumen.spike.ms(at_share(t.slides, 95))} ms (95%), ${hemolumen.spike.ms(at_share(t.slides, 100))} ms (worst)")
             t.slides.clear()
             t.stage = 2
             .Some(.Enter(0))
@@ -93,7 +93,7 @@ pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys
             if t.waiting || now - t.sent < 33000000 { return .None }
             t.count += 1
             if t.count >= std.num.min(a.shown.len() - 1, 120) {
-                t.log("flipping at 30 photos a second: ${t.flips.len()} flips | camera preview on screen in ${lumen.spike.ms(at_share(t.flips, 50))} ms (middle), ${lumen.spike.ms(at_share(t.flips, 95))} ms (95%), ${lumen.spike.ms(at_share(t.flips, 100))} ms (worst) | ${t.ready} within one 60 Hz frame")
+                t.log("flipping at 30 photos a second: ${t.flips.len()} flips | camera preview on screen in ${hemolumen.spike.ms(at_share(t.flips, 50))} ms (middle), ${hemolumen.spike.ms(at_share(t.flips, 95))} ms (95%), ${hemolumen.spike.ms(at_share(t.flips, 100))} ms (worst) | ${t.ready} within one 60 Hz frame")
                 t.steps(mut e)
                 t.log("   late: ${t.late.to_str() ?? ""}")
                 t.stage = 4
@@ -125,7 +125,7 @@ pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys
         }
         5 => {
             if e.grade != 3 || !settled(a) { return .None }
-            t.log("RAW developed and all film looks drawn ${lumen.spike.ms(now - t.sent)} ms after stopping")
+            t.log("RAW developed and all film looks drawn ${hemolumen.spike.ms(now - t.sent)} ms after stopping")
             t.stage = 6
             t.count = 0
             t.steps(mut e)
@@ -136,7 +136,7 @@ pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys
             if t.count > 0 { t.slides.push(now - t.sent) }
             t.count += 1
             if t.count > 60 {
-                t.log("dragging a slider: ${lumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${lumen.spike.ms(at_share(t.slides, 95))} ms (95%)")
+                t.log("dragging a slider: ${hemolumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${hemolumen.spike.ms(at_share(t.slides, 95))} ms (95%)")
                 t.steps(mut e)
                 t.stage = 7
                 t.count = 0
@@ -150,7 +150,7 @@ pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys
         9 => {
             if e.full.photo != (a.current() ?? 0) || a.redraw { return .None }
             t.count += 1
-            if t.count == 1 { t.log("zoom to 1:1 from RAW ${lumen.spike.ms(now - t.sent)} ms") }
+            if t.count == 1 { t.log("zoom to 1:1 from RAW ${hemolumen.spike.ms(now - t.sent)} ms") }
             if t.count == 4 { t.shots.push("3-zoom") }
             if t.count < 8 { .None } else { t.stage = 10; .Some(.Usual(0)) }
         }

@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // RGBA helpers for previews and thumbnails, and the small pictures the panel draws.
 

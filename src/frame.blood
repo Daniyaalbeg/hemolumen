@@ -1,0 +1,270 @@
+namespace hemolumen
+
+// Cropping and straightening. A crop is a frame over the photo; straightening turns the photo under
+// it. Places and sizes are shares of the photo, so the same crop fits the RAW, the camera's JPEG and
+// every size in between. Nothing here changes a pixel until `cut`.
+
+/// The part of a photo that is kept.
+@derive(Copy, Eq)
+pub struct Crop {
+    /// The middle of the frame. Straightening pivots here, so what is in the middle stays there.
+    pub x: f32 = 0.5
+    pub y: f32 = 0.5
+    pub w: f32 = 1.0
+    pub h: f32 = 1.0
+    /// Degrees the photo is turned clockwise under the frame.
+    pub angle: f32 = 0.0
+    /// Width over height of the photo the frame was drawn on. 0 for a photo that isn't cropped.
+    pub shape: f32 = 0.0
+}
+
+/// The shapes a frame can be held to.
+@derive(Copy, Eq)
+pub enum Ratio { Free, Original, Square, FiveFour, ThreeTwo, Wide }
+
+/// Width over height, lying down. 0 when any shape will do.
+pub fn Ratio.wide(r: Ratio, shape: f32) -> f32 {
+    match r { .Free => 0.0, .Original => std.f32.max(shape, 1.0 / shape), .Square => 1.0, .FiveFour => 1.25, .ThreeTwo => 1.5, .Wide => 1.7777778 }
+}
+
+pub fn Crop.whole(c: Crop) -> bool { c == (Crop {}) }
+
+/// Sine and cosine of the straightening angle.
+priv fn lean(angle: f32) -> (f32, f32) { let t = angle * 0.017453292; (std.f32.sin(t), std.f32.cos(t)) }
+
+/// How far the frame's corners reach from its middle, as shares of the photo's width and height.
+priv fn Crop.reach(c: Crop, shape: f32) -> (f32, f32) {
+    let (s, k) = lean(c.angle)
+    let a = c.w * shape * 0.5
+    let b = c.h * 0.5
+    ((a * std.f32.abs(k) + b * std.f32.abs(s)) / shape, a * std.f32.abs(s) + b * std.f32.abs(k))
+}
+
+/// Whether all of the frame is over the photo.
+pub fn Crop.fits(c: Crop, shape: f32) -> bool {
+    let (rx, ry) = c.reach(shape)
+    let give: f32 = 0.0002
+    c.w > 0.0 && c.h > 0.0 && c.x - rx >= - give && c.x + rx <= 1.0 + give && c.y - ry >= - give && c.y + ry <= 1.0 + give
+}
+
+/// The same frame, made smaller around its middle until all of it is over the photo.
+pub fn Crop.within(c: Crop, shape: f32) -> Crop {
+    if c.fits(shape) { return c }
+    let out = c
+    out.x = std.f32.clamp(c.x, 0.02, 0.98)
+    out.y = std.f32.clamp(c.y, 0.02, 0.98)
+    out.w = std.f32.max(c.w, 0.001)
+    out.h = std.f32.max(c.h, 0.001)
+    let (rx, ry) = out.reach(shape)
+    let k = std.f32.min(std.f32.min(std.f32.min(out.x, 1.0 - out.x) / rx, std.f32.min(out.y, 1.0 - out.y) / ry), 1.0)
+    out.w = out.w * k
+    out.h = out.h * k
+    out
+}
+
+/// A frame around the whole photo is no crop at all.
+pub fn Crop.neat(c: Crop, shape: f32) -> Crop {
+    if c.angle == 0.0 && c.w > 0.9995 && c.h > 0.9995 { Crop {} } else { Crop { shape, ..c } }
+}
+
+/// The smallest frame of a given shape around this one, or the largest that fits the photo.
+pub fn Crop.covering(c: Crop, ratio: f32, shape: f32) -> Crop {
+    if ratio <= 0.0 { return c }
+    let w = c.w * shape
+    let h = c.h
+    if w < h * ratio { w = h * ratio } else { h = w / ratio }
+    Crop { w: w / shape, h, ..c }
+}
+
+/// The frame after the photo is turned a quarter clockwise.
+pub fn Crop.quarter(c: Crop) -> Crop {
+    if c.whole() { return c }
+    Crop { x: 1.0 - c.y, y: c.x, w: c.h, h: c.w, angle: c.angle, shape: if c.shape > 0.0 { 1.0 / c.shape } else { 0.0 } }
+}
+pub fn Crop.quarters(c: Crop, n: u64) -> Crop { let out = c; for _ in 0..n % 4 { out = out.quarter() }; out }
+
+/// The same frame on a picture of another shape. A camera set to 16:9 stores a JPEG that is the
+/// middle of the RAW, so the two don't line up edge to edge.
+pub fn Crop.onto(c: Crop, shape: f32) -> Crop {
+    if c.whole() || c.shape <= 0.0 { return c }
+    let r = shape / c.shape
+    if std.f32.abs(r - 1.0) < 0.004 { return c }
+    let out = Crop { shape, ..c }
+    if r > 1.0 { out.y = 0.5 + (c.y - 0.5) * r; out.h = c.h * r } else { out.x = 0.5 + (c.x - 0.5) / r; out.w = c.w / r }
+    out.within(shape)
+}
+
+/// The kept size, for a photo of `w` by `h` pixels.
+pub fn Crop.size(c: Crop, w: u64, h: u64) -> (u64, u64) {
+    (std.num.clamp(std.f32.round(c.w * w.to_f32()).to_u64(), 1, std.num.max(w, 1)), std.num.clamp(std.f32.round(c.h * h.to_f32()).to_u64(), 1, std.num.max(h, 1)))
+}
+
+// ---- Dragging the frame. On screen the frame is upright and the photo leans, so this works in
+// screen directions, in units of the photo's height, measured from the photo's middle.
+
+@derive(Copy)
+pub struct Box4 { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn Crop.on_screen(c: Crop, shape: f32) -> Box4 {
+    let (s, k) = lean(c.angle)
+    let x = (c.x - 0.5) * shape
+    let y = c.y - 0.5
+    Box4 { x: x * k - y * s, y: x * s + y * k, w: c.w * shape, h: c.h }
+}
+
+priv fn from_screen(b: Box4, angle: f32, shape: f32) -> Crop {
+    let (s, k) = lean(angle)
+    Crop { x: (b.x * k + b.y * s) / shape + 0.5, y: b.y * k - b.x * s + 0.5, w: b.w / shape, h: b.h, angle, shape }
+}
+
+/// As far from `a` towards `b` as the frame can go and stay over the photo. `a` has to be over it.
+priv fn toward(a: Box4, b: Box4, angle: f32, shape: f32) -> Box4 {
+    if from_screen(b, angle, shape).fits(shape) { return b }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let best = a
+    for _ in 0..18u64 {
+        let t = (lo + hi) * 0.5
+        let m = Box4 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, w: a.w + (b.w - a.w) * t, h: a.h + (b.h - a.h) * t }
+        if from_screen(m, angle, shape).fits(shape) { lo = t; best = m } else { hi = t }
+    }
+    best
+}
+
+/// What part of the frame is held: -1, 0 or 1 across and down. Both 0 moves the whole frame.
+@derive(Copy, Eq)
+pub struct Grip { pub x: i64 = 0, pub y: i64 = 0 }
+
+priv const LEAST: f32 = 0.04
+
+/// The frame after dragging `grip` by (dx, dy), starting from `from`. `ratio` is 0 for any shape.
+pub fn dragged(from: Crop, grip: Grip, dx: f32, dy: f32, ratio: f32, shape: f32) -> Crop {
+    let a = from.on_screen(shape)
+    if grip.x == 0 && grip.y == 0 {
+        let c = from_screen(Box4 { x: a.x + dx, y: a.y + dy, ..a }, from.angle, shape)
+        let (rx, ry) = c.reach(shape)
+        c.x = std.f32.clamp(c.x, std.f32.min(rx, 0.5), std.f32.max(1.0 - rx, 0.5))
+        c.y = std.f32.clamp(c.y, std.f32.min(ry, 0.5), std.f32.max(1.0 - ry, 0.5))
+        return c
+    }
+    let gx = grip.x.to_f32()
+    let gy = grip.y.to_f32()
+    let w = if grip.x == 0 { a.w } else { std.f32.max(a.w + gx * dx, LEAST) }
+    let h = if grip.y == 0 { a.h } else { std.f32.max(a.h + gy * dy, LEAST) }
+    if ratio > 0.0 {
+        if grip.y == 0 { h = w / ratio }
+        else if grip.x == 0 { w = h * ratio }
+        else if w / ratio > h { h = w / ratio }
+        else { w = h * ratio }
+    }
+    // The side or corner opposite the one you hold stays put.
+    let b = Box4 { x: a.x + gx * (w - a.w) * 0.5, y: a.y + gy * (h - a.h) * 0.5, w, h }
+    let got = toward(a, b, from.angle, shape)
+    if ratio <= 0.0 {
+        // Stopped by one edge: keep going along it.
+        got = toward(got, Box4 { x: a.x + gx * (w - a.w) * 0.5, w, ..got }, from.angle, shape)
+        got = toward(got, Box4 { y: a.y + gy * (h - a.h) * 0.5, h, ..got }, from.angle, shape)
+    }
+    from_screen(got, from.angle, shape)
+}
+
+// ---- Pixels ----
+
+/// A rectangle of the kept part, `w` by `h` pixels from (x, y). The kept part is `c.size(s.w, s.h)`.
+pub fn cut(s: Scene, c: Crop, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    let (kw, kh) = c.size(s.w, s.h)
+    let mx = c.x * s.w.to_f32()
+    let my = c.y * s.h.to_f32()
+    if c.angle == 0.0 {
+        // Whole pixels, copied as they are.
+        let left = std.f32.clamp(std.f32.round(mx - kw.to_f32() * 0.5), 0.0, (s.w - kw).to_f32()).to_u64()
+        let top = std.f32.clamp(std.f32.round(my - kh.to_f32() * 0.5), 0.0, (s.h - kh).to_f32()).to_u64()
+        return crop(s, left + x, top + y, std.num.min(w, kw), std.num.min(h, kh))
+    }
+    lay(s, c.angle, mx, my, 1.0, x.to_f32() - kw.to_f32() * 0.5, y.to_f32() - kh.to_f32() * 0.5, w, h)
+}
+
+/// Draw `s` turned clockwise by `angle` around its point (mx, my) at `k` times its size, on a sheet
+/// of `w` by `h` whose corner is at (x0, y0) from that point. The fourth channel says how much of
+/// each pixel the photo covers.
+pub fn lay(s: Scene, angle: f32, mx: f32, my: f32, k: f32, x0: f32, y0: f32, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 || s.w == 0 || s.h == 0 { return Scene {} }
+    let (sn, cs) = lean(angle)
+    let px = Vec.filled<f16>(w * h * 4, 0.0)
+    let src = s.px.view_of()
+    let sw = s.w
+    let sh = s.h
+    let sx = cs / k
+    let sy = - sn / k
+    std.tasks.par_for_chunks_mut(mut px, w * 4 * 16) { i, mut rows =>
+        for r in 0..rows.len() / (w * 4) {
+            let dx = x0 + 0.5
+            let dy = y0 + (i * 16 + r).to_f32() + 0.5
+            let fx = mx + (dx * cs + dy * sn) / k - 0.5
+            let fy = my + (dy * cs - dx * sn) / k - 0.5
+            lean_row(src, sw, sh, fx, fy, sx, sy, mut rows[r * w * 4..(r + 1) * w * 4])
+        }
+    }
+    Scene { w, h, px: move px, cam: s.cam, white: s.white }
+}
+
+/// One row, sampled along a slanted line with Catmull-Rom weights, which keep detail crisp.
+@overflow(wrap)
+priv fn lean_row(src: [f16], sw: u64, sh: u64, fx: f32, fy: f32, sx: f32, sy: f32, mut out: [f16]) {
+    let ew = sw.to_i64() - 1
+    let eh = sh.to_i64() - 1
+    for x in 0..out.len() / 4 {
+        let px = fx + sx * x.to_f32()
+        let py = fy + sy * x.to_f32()
+        // How much of this pixel is over the photo.
+        let over = std.f32.min(std.f32.min(px, ew.to_f32() - px), std.f32.min(py, eh.to_f32() - py)) + 1.0
+        if over <= 0.0 { std.simd.f16x4.store_slice(std.simd.f32x4.splat(0.0).to_f16(), mut out, x * 4); continue }
+        let bx = std.f32.floor(px)
+        let by = std.f32.floor(py)
+        let wx = taps(px - bx)
+        let wy = taps(py - by)
+        let ix = bx.to_i64() - 1
+        let iy = by.to_i64() - 1
+        let sum = std.simd.f32x4.splat(0.0)
+        if ix >= 0 && iy >= 0 && ix + 3 <= ew && iy + 3 <= eh {
+            for j in 0..4u64 {
+                let at = ((iy.to_u64() + j) * sw + ix.to_u64()) * 4
+                let line = std.simd.f16x4.load_slice(src, at).to_f32() * std.simd.f32x4.splat(wx[0])
+                    + std.simd.f16x4.load_slice(src, at + 4).to_f32() * std.simd.f32x4.splat(wx[1])
+                    + std.simd.f16x4.load_slice(src, at + 8).to_f32() * std.simd.f32x4.splat(wx[2])
+                    + std.simd.f16x4.load_slice(src, at + 12).to_f32() * std.simd.f32x4.splat(wx[3])
+                sum = sum + line * std.simd.f32x4.splat(wy[j])
+            }
+        } else {
+            for j in 0..4u64 {
+                let yy = std.num.clamp(iy + j.to_i64(), 0, eh).to_u64()
+                for i in 0..4u64 {
+                    let xx = std.num.clamp(ix + i.to_i64(), 0, ew).to_u64()
+                    sum = sum + std.simd.f16x4.load_slice(src, (yy * sw + xx) * 4).to_f32() * std.simd.f32x4.splat(wx[i] * wy[j])
+                }
+            }
+        }
+        let v = std.simd.f32x4.from_array([std.f32.max(sum.lane(0), 0.0), std.f32.max(sum.lane(1), 0.0), std.f32.max(sum.lane(2), 0.0), std.f32.min(over, 1.0)])
+        std.simd.f16x4.store_slice(v.to_f16(), mut out, x * 4)
+    }
+}
+
+@inline(always)
+priv fn taps(t: f32) -> [f32; 4] {
+    let u = 1.0 - t
+    [- 0.5 * t * u * u, 1.0 + t * t * (1.5 * t - 2.5), 1.0 + u * u * (1.5 * u - 2.5), - 0.5 * u * t * t]
+}
+
+/// Where a leaning photo doesn't reach, show the window's own grey.
+pub fn blank_outside(s: Scene, grey: u8, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let w = s.w
+    let src = s.px.view_of()
+    std.tasks.par_for_chunks_mut(mut out, w * 4 * 32) { i, mut rows =>
+        let from = i * 32 * w * 4
+        for x in 0..rows.len() / 4 {
+            let over = src[from + x * 4 + 3].to_f32()
+            if over >= 1.0 { continue }
+            for k in 0..3u64 { rows[x * 4 + k] = (rows[x * 4 + k].to_f32() * over + grey.to_f32() * (1.0 - over)).to_u8() }
+        }
+    }
+}

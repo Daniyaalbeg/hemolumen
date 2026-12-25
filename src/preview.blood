@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // Finds the JPEG pictures a camera stores inside a RAW file, reading only the file's tables.
 // TIFF-based files (ARW, CR2, NEF, DNG and most others), Canon CR3 and Fuji RAF are covered.

@@ -1,4 +1,4 @@
-# Lumen
+# Hemolumen
 
 A fast RAW photo editor for the Mac, written in Blood.
 
@@ -42,7 +42,7 @@ Double-click a slider or color wheel to reset it.
 | `develop.blood`, `look.blood` | Sliders, color and the film looks |
 | `desk.blood`, `host.blood` | Background work, caches, the window loop |
 | `app.blood`, `view.blood` | State and interface |
-| `store.blood` | Saved edits: `~/Library/Application Support/Lumen/edits.tsv` |
+| `store.blood` | Saved edits: `~/Library/Application Support/Hemolumen/edits.tsv` |
 
 The film looks are recipes made for this app, in the style of Fujifilm's simulations. They aren't
 Fujifilm's data and won't match a camera exactly.
@@ -51,11 +51,11 @@ Fujifilm's data and won't match a camera exactly.
 
 ```sh
 make check                                   # types, lint, unit tests
-build/lumen --race FILE...                   # LibRaw against Blood, with every value compared
-build/lumen --same FILE...                   # the same, from file to finished scene
-build/lumen --chew FILE...                   # damaged copies of a file
-build/lumen --tour FOLDER OUTPUT/live        # timings in a real window
-build/lumen --try FOLDER OUTPUT/try          # real mouse and key events, checked
+build/hemolumen --race FILE...                   # LibRaw against Blood, with every value compared
+build/hemolumen --same FILE...                   # the same, from file to finished scene
+build/hemolumen --chew FILE...                   # damaged copies of a file
+build/hemolumen --tour FOLDER OUTPUT/live        # timings in a real window
+build/hemolumen --try FOLDER OUTPUT/try          # real mouse and key events, checked
 ```
 
 Needs Blood 0.0.19 and LibRaw (`brew install libraw`) to build.

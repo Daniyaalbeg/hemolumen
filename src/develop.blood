@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // The developing engine. Every global adjustment is folded into three things: one matrix, one tone
 // table and one colour cube. Moving a slider rebuilds those, so the cost of a frame doesn't depend
@@ -34,7 +34,20 @@ pub struct Edit {
     pub vignette: f32 = 0.0
     /// Quarter turns clockwise, on top of the camera's own orientation.
     pub turns: u64 = 0
+    /// How much to sharpen. Not 0 to begin with, because a RAW comes out softer than the camera's JPEG.
+    pub sharpen: f32 = 30.0
+    /// The size of the detail to sharpen, in pixels of the full-size photo.
+    pub radius: f32 = 1.0
+    /// How much to leave smooth areas alone.
+    pub masking: f32 = 0.0
+    pub crop: Crop = Crop {}
 }
+
+/// Whether the colours are as the camera made them. Cropping and sharpening don't count.
+pub fn Edit.untouched(e: Edit) -> bool { e == (Edit { turns: e.turns, sharpen: e.sharpen, radius: e.radius, masking: e.masking, crop: e.crop }) }
+
+/// The photo as shot, framed the way it is now, to compare with.
+pub fn Edit.as_shot(e: Edit) -> Edit { Edit { turns: e.turns, crop: e.crop } }
 
 // ---- Tables ----
 

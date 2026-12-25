@@ -1,4 +1,4 @@
-namespace lumen
+namespace hemolumen
 
 // Sensor decoders written in Blood. Each gives exactly the values LibRaw does, margins included.
 
@@ -270,20 +270,31 @@ priv fn cr2(b: [u8], s: Strip) -> Option<Sensor> {
     }
     if w == 0 || h == 0 || w * h > 400000000 { return .None }
     for c in 0..parts { if tables[pick[c]].is_empty() { return .None } }
+    // Canon cuts the picture into upright slices, and some bodies code two sensor rows as one long
+    // line, so the sensor's shape comes from the slices and only its area from the coded size.
+    let coded = w
+    let (count, a, z) = if s.slices[2] == 0 { (0u64, w, w) } else { (s.slices[0], s.slices[1], s.slices[2]) }
+    w = count * a + z
+    if (coded * h) % w != 0 || w > coded * 2 || coded > w * 2 || (parts == 2 && (a % 2 != 0 || z % 2 != 0)) { return .None }
+    h = coded * h / w
     let px = Vec.filled<u16>(w * h, 0)
-    let (count, a, z) = if s.slices[0] == 0 { (0u64, w, w) } else { (s.slices[0], s.slices[1], s.slices[2]) }
-    if count * a + z != w || (parts == 2 && (a % 2 != 0 || z % 2 != 0)) { return .None }
     let bits = Bits { at: p }
     let start: i64 = 1i64 << (bits_each.to_i64() - 1)
-    if parts == 2 { cr2_two(b, mut bits, tables[pick[0]].view_of(), tables[pick[1]].view_of(), start, w, h, count, a, z, mut px.slice_mut(0, w * h)) }
-    else { cr2_any(b, mut bits, tables, pick, parts, start, w, h, count, a, z, mut px.slice_mut(0, w * h)) }
+    if parts == 2 { cr2_two(b, mut bits, tables[pick[0]].view_of(), tables[pick[1]].view_of(), start, coded, w, h, count, a, z, mut px.slice_mut(0, w * h)) }
+    else { cr2_any(b, mut bits, tables, pick, parts, start, coded, w, h, count, a, z, mut px.slice_mut(0, w * h)) }
+    // The 1D Mark III starts every photo two pixels early.
+    if w == 3984 {
+        for i in 2..px.len() { px[i - 2] = px[i] }
+        px[w * h - 2] = 0
+        px[w * h - 1] = 0
+    }
     .Some(Sensor { w, h, px: move px })
 }
 
 /// Two interleaved components, which is what most Canon bodies write. Kept apart from `cr2_any` so
 /// the two predictors stay in registers.
 @overflow(wrap)
-priv fn cr2_two(b: [u8], mut bits: Bits, t0: [u32], t1: [u32], start: i64, w: u64, h: u64, count: u64, a: u64, z: u64, mut out: [u16]) {
+priv fn cr2_two(b: [u8], mut bits: Bits, t0: [u32], t1: [u32], start: i64, coded: u64, w: u64, h: u64, count: u64, a: u64, z: u64, mut out: [u16]) {
     let r = bits
     let top0 = start
     let top1 = start
@@ -310,14 +321,14 @@ priv fn cr2_two(b: [u8], mut bits: Bits, t0: [u32], t1: [u32], start: i64, w: u6
                 out[row + x + 1] = p1.to_u16()
                 x += 2
                 col += 2
-                if col >= w { col = 0 }
+                if col >= coded { col = 0 }
             }
         }
     }
 }
 
 @overflow(wrap)
-priv fn cr2_any(b: [u8], mut bits: Bits, tables: Vec<Vec<u32>>, pick: [u64; 4], parts: u64, start: i64, w: u64, h: u64, count: u64, a: u64, z: u64, mut out: [u16]) {
+priv fn cr2_any(b: [u8], mut bits: Bits, tables: Vec<Vec<u32>>, pick: [u64; 4], parts: u64, start: i64, coded: u64, w: u64, h: u64, count: u64, a: u64, z: u64, mut out: [u16]) {
     let r = bits
     let top: [i64; 4] = [start, start, start, start]
     let left: [i64; 4] = [0, 0, 0, 0]
@@ -334,7 +345,7 @@ priv fn cr2_any(b: [u8], mut bits: Bits, tables: Vec<Vec<u32>>, pick: [u64; 4], 
                 col += 1
                 c += 1
                 if c == parts { c = 0 }
-                if col >= w { col = 0; c = 0 }
+                if col >= coded { col = 0; c = 0 }
             }
         }
     }

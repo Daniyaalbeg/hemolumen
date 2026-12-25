@@ -57,13 +57,22 @@ static void levels(libraw_data_t *r, int32_t *i) {
 
 // The levels as the file's tables give them, before unpacking. Returns 1 when the camera doesn't
 // record a black level, as Canon's older ones don't: it is then measured from the sensor's masked
-// border, for which 14..17 are the uncropped left, top, width and height.
+// border, for which 14 is where the strip left of the picture ends, 16 where the strip right of it
+// begins, 15 the first row and 17 the number of rows. Some models leak light into the cells beside
+// the picture, so LibRaw lists how far to stay away from it. Negative for a layout not handled here.
 int32_t lm_levels(int64_t h, int32_t *i) {
     libraw_data_t *r = (libraw_data_t *)(intptr_t)h;
+    const libraw_image_sizes_t *s = &r->sizes;
     levels(r, i);
-    i[14] = r->sizes.left_margin; i[15] = r->sizes.top_margin; i[16] = r->sizes.width; i[17] = r->sizes.height;
     if (i[5] <= 0) return -1;
-    return i[6] > 0 ? 0 : 1;
+    if (i[6] > 0) return 0;
+    const int (*m)[4] = s->mask;
+    if (m[0][1] || m[0][3] > 0 || m[1][1] || m[1][3]) return -1;
+    i[14] = s->left_margin - 2 + m[0][3]; i[16] = s->left_margin + s->width + 2;
+    if (i[14] < 2) i[14] = 2;
+    if (i[16] > s->raw_width) i[16] = s->raw_width;
+    i[15] = s->top_margin; i[17] = s->height;
+    return s->top_margin + s->height > s->raw_height ? -1 : 1;
 }
 
 // Decode the sensor data. Levels are only final after this, so they are reported here.

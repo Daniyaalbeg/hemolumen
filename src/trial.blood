@@ -1,7 +1,7 @@
-namespace lumen
+namespace hemolumen
 
 // Uses the app the way a person does: real pointer and key events, sent to a hidden window, with a
-// check after each. Run with `lumen --try FOLDER OUTPUT-FOLDER`, twice to check that edits persist.
+// check after each. Run with `hemolumen --try FOLDER OUTPUT-FOLDER`, twice to check that edits persist.
 
 pub struct Trial {
     pub to: str = ""
@@ -12,9 +12,69 @@ pub struct Trial {
     since: u64 = 0
     kept: f32 = 0.0
     pub export_to: Option<u64> = .None
+    /// The two folders `--try FOLDER OUTPUT/swap` goes back and forth between, and the next to open.
+    pair: Vec<str> = []
+    pub reopen: Option<str> = .None
+    ids: Map<str, u64> = Map.new()
+    seen: u64 = 0
+    wrong: u64 = 0
 }
 
+/// How many photos have been identified, and how many of those as some other photo.
+priv fn Trial.mixed_up(mut t: Trial, a: App) -> (u64, u64) needs { std.sys.Fs } {
+    let known: u64 = 0
+    let wrong: u64 = 0
+    for p in a.photos {
+        if !p.sure { continue }
+        known += 1
+        let id = t.ids.lookup_str(p.path) ?? 0
+        if id == 0 { let file = std.sys.Fs.read(p.path) ?? []; id = fingerprint(file, file.len()); t.ids.insert(p.path.clone(), id) }
+        if id != p.work.id { wrong += 1 }
+    }
+    (known, wrong)
+}
+
+/// Switch folders over and over while the last one is still loading. Whatever was half done must
+/// never end up on a photo of the next folder.
+pub fn Trial.swap(mut t: Trial, a: App, start: str) needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs } {
+    let now = std.perf.now_ns()
+    if t.since == 0 {
+        t.since = now
+        let up = std.path.parent(start) ?? ""
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(up) ?? [] { if e.kind is .Dir { names.push(std.path.join(up, e.name)) } }
+        names.sort()
+        for n in names { if n >= start && t.pair.len() < 2 { t.pair.push(n.clone()) } }
+    }
+    if now - t.since > 60000000000 || t.pair.len() < 2 { t.check("switching folders finished in time", false); t.over = true; return }
+    // Leave at a different moment each time, from nearly at once to nearly done.
+    t.wait += 1
+    if t.step < SWAPS { if a.photos.is_empty() || t.wait < 1 + t.step * 7 % 23 { return } }
+    else if a.scanning || !grid_ready(a) { return }
+    let (known, wrong) = t.mixed_up(a)
+    t.seen += known
+    t.wrong += wrong
+    if t.step < SWAPS {
+        t.step += 1
+        t.wait = 0
+        t.reopen = .Some(t.pair[t.step % 2].clone())
+        return
+    }
+    t.check("switching folders $SWAPS times never mixes photos up (${t.wrong} of ${t.seen} wrong)", t.seen > 100 && t.wrong == 0)
+    t.over = true
+}
+priv const SWAPS: u64 = 60
+
 priv const KEY: u32 = 7
+/// Where the crop panel's shapes and its slider are in a 1440 by 900 window.
+priv const SHAPES_Y: f32 = 283.0
+priv const LEVEL_Y: f32 = 438.0
+
+/// A corner or side of the crop frame, in window points. -1, 0 and 1 are the near side, middle and far side.
+priv fn corner(a: App, x: f32, y: f32) -> (f32, f32) {
+    let (l, t, w, h) = a.frame()
+    ((a.w - PANEL) * 0.5 + l + w * (x + 1.0) * 0.5, BAR + (a.h - BAR - STRIP) * 0.5 + t + h * (y + 1.0) * 0.5)
+}
 priv const RIGHT_KEY: i32 = 63235
 priv const LEFT_KEY: i32 = 63234
 
@@ -48,8 +108,10 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
     }
     let ready = match t.step {
         0 => !a.scanning && a.photos.len() > 0 && grid_ready(a)
-        2 | 3 | 4 | 14 => raw && t.wait > 4
-        16 => a.exporting == 0 && t.wait > 4
+        2 | 3 | 4 | 14 | 21 | 29 | 32 => raw && t.wait > 4
+        22 | 30 => a.framing && t.wait > 4
+        33 => a.zoomed && a.sharp && e.full.photo == a.shown[a.at] && t.wait > 4
+        16 | 35 => a.exporting == 0 && t.wait > 4
         _ => t.wait > 6
     }
     if !ready { return }
@@ -59,6 +121,9 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
                 // Second run: what the first one did should be back.
                 t.check("the film look survived a restart", a.photos[2].work.edit.look == 4)
                 t.check("the rotation survived a restart", a.photos[2].work.edit.turns == 1)
+                let framed: u64 = 0
+                for p in a.photos { if !p.work.edit.crop.whole() && p.work.edit.crop.angle != 0.0 { framed += 1 } }
+                t.check("the crop survived a restart", framed == 1)
                 t.over = true
                 return
             }
@@ -91,7 +156,50 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
         17 => ()
         18 => { let _ = sh.screenshot("${t.to}/5-panel.png"); key(sh, 27, 0) }
         19 => { t.check("Escape goes back to the library", a.mode is .Grid); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(700.0), at16(500.0)); let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-3000.0)) }
-        20 => { t.check("scrolling moves the library", a.top > 1000.0) }
+        20 => { t.check("scrolling moves the library", a.top > 1000.0); key(sh, 101, 0) }
+        // Cropping, on whichever photo is current.
+        21 => { t.export_to = .None; key(sh, 99, 0) }
+        22 => {
+            t.check("C opens the crop tool with the whole photo framed", a.cropping && a.framing && ed.crop.whole())
+            let _ = sh.screenshot("${t.to}/6-crop.png")
+            let (x, y) = corner(a, 1.0, 1.0)
+            press(sh, x - 2.0, y - 2.0)
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(x - 202.0), at16(y - 42.0))
+        }
+        23 => {
+            let c = ed.crop
+            t.check("dragging a corner crops, keeps the shape and leaves the opposite corner (${c.w}, ${c.h})", !c.whole() && std.f32.abs(c.w - c.h) < 0.002 && std.f32.abs(c.x - c.w * 0.5) < 0.002 && std.f32.abs(c.y - c.h * 0.5) < 0.002)
+            t.kept = c.w
+            lift(sh, 10.0, 10.0)
+            press(sh, 564.0, 402.0)
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(604.0), at16(422.0))
+        }
+        24 => {
+            let c = ed.crop
+            t.check("dragging inside moves the frame without resizing it", std.f32.abs(c.w - t.kept) < 0.001 && c.x > c.w * 0.5 + 0.01)
+            lift(sh, 604.0, 422.0)
+        }
+        25 => { t.check("letting go lets go", a.grip is .None); let _ = sh.screenshot("${t.to}/7-frame.png"); click(sh, 1297.0, SHAPES_Y) }
+        26 => { t.check("the Square button makes it square", ed.crop.w * a.shape / ed.crop.h > 0.996 && ed.crop.w * a.shape / ed.crop.h < 1.004); press(sh, 1284.0, LEVEL_Y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1331.0), at16(LEVEL_Y)) }
+        27 => {
+            t.check("the Straighten slider turns the photo (${ed.crop.angle}) and stays over it", ed.crop.angle > 4.0 && ed.crop.angle < 10.0 && ed.crop.fits(a.shape))
+            let _ = sh.screenshot("${t.to}/8-lean.png")
+            lift(sh, 1331.0, LEVEL_Y)
+        }
+        28 => key(sh, 13, 0)
+        29 => { t.check("Return finishes, and the photo on screen is square", !a.cropping && std.f32.abs(a.image_w / a.image_h - 1.0) < 0.01); t.kept = ed.crop.angle; key(sh, 99, 0) }
+        30 => { t.check("opening it again shows the same frame", a.framing && a.ratio is .Square && ed.crop.angle == t.kept); let (x, y) = corner(a, -1.0, 0.0); press(sh, x, y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(x + 90.0), at16(y)) }
+        31 => { lift(sh, 5.0, 5.0); key(sh, 27, 0) }
+        32 => { t.check("Escape puts the frame back", !a.cropping && ed.crop.angle == t.kept); key(sh, 122, 0) }
+        33 => { t.check("Z zooms into the cropped photo", a.zoomed && e.full.photo == a.shown[a.at] && a.full_w < e.full.scene.w.to_f32() / a.scale * 0.9); let _ = sh.screenshot("${t.to}/9-zoom.png"); key(sh, 122, 0) }
+        34 => t.export_to = .Some(a.shown[a.at])
+        35 => {
+            let name = a.photos[a.shown[a.at]].name
+            let out = std.path.join(t.to, "${name[0..name.len() - 4]}-2.jpg")
+            let img = try { Option<image.Image>.Some(image.decode(std.sys.Fs.read(out)?, image.Caps { max_pixels: 80000000 })?) } catch { std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+            let (w, h) = ed.crop.size(e.full.scene.w, e.full.scene.h)
+            t.check("the exported JPEG is the cropped size, ${w}x${h}", img is .Some(j) && j.w.to_u64() == w && j.h.to_u64() == h)
+        }
         _ => { t.over = true }
     }
     t.step += 1
