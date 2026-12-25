@@ -362,7 +362,23 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
         section(mut v, "effects", "Effects") { mut v => for id in 11..13u64 { slider(a, e, mut v, id) } }
         section(mut v, "detail", "Detail") { mut v =>
             for id in 40..43u64 { slider(a, e, mut v, id) }
-            if !a.zoomed { words(mut v, "hint", "Press Z to zoom in and judge sharpness.", 11.0, ui.FACE_REGULAR, FAINT) }
+            for id in 44..46u64 { slider(a, e, mut v, id) }
+            if !a.zoomed { words(mut v, "hint", "Press Z to zoom in and judge these.", 11.0, ui.FACE_REGULAR, FAINT) }
+        }
+        section(mut v, "lens", "Lens correction") { mut v =>
+            v.row("which", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                chip(mut v, "camera", "As shot", e.lens is .Camera, .Glass(.Camera))
+                chip(mut v, "always", "Full", e.lens is .Always, .Glass(.Always))
+                chip(mut v, "never", "Off", e.lens is .Never, .Glass(.Never))
+            }
+            let what = match e.lens {
+                .Never => "Shows the photo as the lens drew it."
+                _ if a.shot.camera == "" => " "
+                _ if a.shot.lens_data == "" => "This file says nothing about its lens."
+                .Camera => "Matches what your camera did in its JPEG."
+                .Always => "Corrects ${a.shot.lens_data}."
+            }
+            words(mut v, "note", what, 11.0, ui.FACE_REGULAR, FAINT)
         }
         section(mut v, "decoder", "RAW decoder") { mut v =>
             v.row("which", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
@@ -371,7 +387,7 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
                 v.space()
                 if a.took_ns > 0 { words(mut v, "took", "${a.took_ns / 1000000} ms", 11.5, ui.FACE_TABULAR_MONO, SOFT) }
             }
-            words(mut v, "note", "LibRaw reads whatever Blood can't yet.", 11.0, ui.FACE_REGULAR, FAINT)
+            words(mut v, "note", if a.decoder is .Blood && a.shot.by is .LibRaw && a.shot.camera != "" { "Blood can't read this one yet, so LibRaw did." } else { "LibRaw reads whatever Blood can't yet." }, 11.0, ui.FACE_REGULAR, FAINT)
         }
     }
 }

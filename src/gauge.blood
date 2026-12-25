@@ -1,0 +1,307 @@
+namespace hemolumen
+
+// Measures how the camera's own JPEG differs in shape from the RAW: many cameras straighten out their
+// lens's distortion in one and not the other.
+
+/// Brightness in stops, one number a pixel.
+priv struct Plane { w: u64 = 0, h: u64 = 0, px: Vec<f32> = [] }
+
+priv fn plane_of(s: Scene) -> Plane needs { std.tasks.Tasks } {
+    let c = s.cam
+    let px = Vec.filled<f32>(s.w * s.h, 0.0)
+    let w = s.w
+    std.tasks.par_for_chunks_mut(mut px, w * 32) { k, mut rows =>
+        let from = k * w * 32
+        for i in 0..rows.len() {
+            let r = s.px[(from + i) * 4].to_f32()
+            let g = s.px[(from + i) * 4 + 1].to_f32()
+            let b = s.px[(from + i) * 4 + 2].to_f32()
+            let y = 0.2126 * (c[0] * r + c[1] * g + c[2] * b) + 0.7152 * (c[3] * r + c[4] * g + c[5] * b) + 0.0722 * (c[6] * r + c[7] * g + c[8] * b)
+            rows[i] = quick_log2(std.f32.max(y, 0.0) + 0.004)
+        }
+    }
+    Plane { w, h: s.h, px: move px }
+}
+
+priv const PATCH: u64 = 24
+
+/// Compare the two, both already upright, patch by patch. For every patch that matched: where it is in
+/// the JPEG, from the middle and as shares of the way to a corner, and how many times as far from the
+/// middle it is in the RAW.
+pub fn gauge_patches(s: Scene, pic: Pic, like: Option<Glass>) -> Vec<(f32, f32, f32)> needs { std.tasks.Tasks } {
+    if pic.w < 200 || pic.h < 200 { return [] }
+    // The JPEG is often trimmed on one side or the other, but never stretched.
+    let k = std.f64.max(pic.w.to_f64() / s.w.to_f64(), pic.h.to_f64() / s.h.to_f64())
+    if k > 1.0 { return [] }
+    let raw = plane_of(shrink(s, std.f64.round(s.w.to_f64() * k).to_u64(), std.f64.round(s.h.to_f64() * k).to_u64()))
+    let jpeg = plane_of(jpeg_scene(pic))
+    let w = pic.w
+    let h = pic.h
+    let spots: Vec<(u64, u64)> = []
+    let hop = PATCH * 3 / 4
+    let y: u64 = 1
+    while y + PATCH + 1 < h {
+        let x: u64 = 1
+        while x + PATCH + 1 < w { spots.push((x, y)); x += hop }
+        y += hop
+    }
+    let found = std.tasks.par_map_dynamic(spots, 16, { p => match_patch(raw, jpeg, p.0, p.1, like) })
+    let half = std.f32.sqrt((raw.w * raw.w + raw.h * raw.h).to_f32()) * 0.5
+    let out: Vec<(f32, f32, f32)> = []
+    for i in 0..spots.len() {
+        if found[i].1 <= 0.0 { continue }
+        out.push(((spots[i].0.to_f32() + (PATCH.to_f32() - w.to_f32()) * 0.5) / half, (spots[i].1.to_f32() + (PATCH.to_f32() - h.to_f32()) * 0.5) / half, found[i].1))
+    }
+    move out
+}
+
+/// How far out a patch of the JPEG is found in the RAW, looking only along the line from the middle.
+/// Gives its distance from the middle, and the ratio, or 0 when nothing matches well.
+priv fn match_patch(raw: Plane, jpeg: Plane, x: u64, y: u64, like: Option<Glass>) -> (f32, f32) {
+    let cx = jpeg.w.to_f32() * 0.5
+    let cy = jpeg.h.to_f32() * 0.5
+    let dx = x.to_f32() + PATCH.to_f32() * 0.5 - cx
+    let dy = y.to_f32() + PATCH.to_f32() * 0.5 - cy
+    let r = std.f32.sqrt(dx * dx + dy * dy)
+    if r < 30.0 { return (r, 0.0) }
+    // The patch, with its average taken off. A smooth one has nothing to match.
+    let want = Vec.with_capacity<f32>(PATCH * PATCH)
+    let mean: f32 = 0.0
+    for j in 0..PATCH { for i in 0..PATCH { let v = jpeg.px[(y + j) * jpeg.w + x + i]; want.push(v); mean += v } }
+    mean = mean / (PATCH * PATCH).to_f32()
+    let power: f32 = 0.0
+    for i in 0..want.len() { want[i] -= mean; power += want[i] * want[i] }
+    if power < 0.02 * (PATCH * PATCH).to_f32() { return (r, 0.0) }
+    let mx = (raw.w.to_f32() - jpeg.w.to_f32()) * 0.5
+    let my = (raw.h.to_f32() - jpeg.h.to_f32()) * 0.5
+    // Look anywhere it could be, or close to where a known bend puts it.
+    let from = - (r * 0.18).to_i64() - 3
+    let to = (r * 0.10).to_i64() + 3
+    if like is .Some(g) {
+        let at = r * ((if g.bend_on { g.bend_at(r / (std.f32.sqrt((raw.w * raw.w + raw.h * raw.h).to_f32()) * 0.5)) } else { 1.0 }) - 1.0)
+        from = std.f32.floor(at - r * 0.035).to_i64() - 3
+        to = std.f32.ceil(at + r * 0.035).to_i64() + 3
+    }
+    let scores: Vec<f32> = []
+    for d in from..to + 1 { scores.push(agree(raw, want, power, mx + x.to_f32() + dx / r * d.to_f32(), my + y.to_f32() + dy / r * d.to_f32())) }
+    let best: u64 = 0
+    for i in 0..scores.len() { if scores[i] > scores[best] { best = i } }
+    if scores[best] < 0.88 || best == 0 || best + 1 == scores.len() { return (r, 0.0) }
+    // It has to stand out from every other place it could be, or it is a repeating pattern or an edge
+    // that points at the middle.
+    for i in 0..scores.len() { if (i + 4 < best || i > best + 4) && scores[i] > scores[best] - 0.08 { return (r, 0.0) } }
+    let a = scores[best - 1]
+    let b = scores[best]
+    let c = scores[best + 1]
+    let bend = a - 2.0 * b + c
+    if bend > -0.004 { return (r, 0.0) }
+    let d = from.to_f32() + best.to_f32() + 0.5 * (a - c) / bend
+    (r, 1.0 + d / r)
+}
+
+/// How alike a patch and the picture at (x, y) are, from -1 to 1.
+@overflow(wrap)
+priv fn agree(p: Plane, want: Vec<f32>, power: f32, x: f32, y: f32) -> f32 {
+    if x < 0.0 || y < 0.0 { return -1.0 }
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    if x0 + PATCH + 1 >= p.w || y0 + PATCH + 1 >= p.h { return -1.0 }
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let sum: f32 = 0.0
+    let square: f32 = 0.0
+    let both: f32 = 0.0
+    for j in 0..PATCH {
+        let a = p.px.view_of()[(y0 + j) * p.w + x0..(y0 + j) * p.w + x0 + PATCH + 1]
+        let b = p.px.view_of()[(y0 + j + 1) * p.w + x0..(y0 + j + 1) * p.w + x0 + PATCH + 1]
+        let line = want.view_of()[j * PATCH..(j + 1) * PATCH]
+        for i in 0..PATCH {
+            let v = (a[i] * (1.0 - fx) + a[i + 1] * fx) * (1.0 - fy) + (b[i] * (1.0 - fx) + b[i + 1] * fx) * fy
+            sum += v
+            square += v * v
+            both += v * line[i]
+        }
+    }
+    let spread = square - sum * sum / (PATCH * PATCH).to_f32()
+    if spread <= 0.0001 { return -1.0 }
+    both / std.f32.sqrt(spread * power)
+}
+
+/// How the camera framed its JPEG, next to the RAW.
+@derive(Copy)
+pub struct Framing {
+    /// How much the corrected picture was enlarged. Most cameras fill the frame, but Canon's compacts and
+    /// newest lenses leave the middle at its own size, and nothing in the file says which.
+    pub zoom: f32 = 1.0
+    /// The share of the RAW the JPEG shows. Some cameras leave a thin border in the RAW.
+    pub kept: f32 = 1.0
+}
+
+/// Work that out from where things are in the two.
+pub fn framing(g: Option<Glass>, s: Scene, pic: Pic) -> Framing needs { std.tasks.Tasks } {
+    let out = Framing {}
+    let bent = false
+    if g is .Some(l) { out.zoom = l.filling(s.w.to_f32() / std.num.max(s.h, 1).to_f32()); bent = l.bend_on }
+    let got: Vec<i64> = []
+    for p in gauge_patches(s, pic, g) {
+        let r = std.f32.sqrt(p.0 * p.0 + p.1 * p.1)
+        let k = if g is .Some(l) { if bent { l.bend_at(r) } else { 1.0 } } else { 1.0 }
+        got.push((p.2 / k * 1000000.0).to_i64())
+    }
+    if got.len() < 24 { return out }
+    got.sort()
+    let scale = got[got.len() / 2].to_f32() / 1000000.0
+    if bent && std.f32.abs(scale - 1.0) < std.f32.abs(scale - out.zoom) { out.zoom = 1.0 }
+    // Only trim what is plainly a border, and when the patches agree about it.
+    let kept = scale / (if bent { out.zoom } else { 1.0 })
+    let spread = (got[got.len() * 3 / 4] - got[got.len() / 4]).to_f32() / 1000000.0
+    if got.len() >= 60 && kept > 0.97 && kept < 0.9985 && spread < 0.006 { out.kept = kept }
+    out
+}
+
+// ---- Light and fringes ----
+
+/// By distance from the middle: how much brighter the JPEG has become than the RAW, compared with the
+/// middle, and how far red and blue sit from green in the RAW, as ratios.
+@derive(Copy)
+pub struct Halo { pub r: f32 = 0.0, pub light: f32 = 1.0, pub red: f32 = 1.0, pub blue: f32 = 1.0, pub n: u64 = 0, pub n_light: u64 = 0 }
+
+/// `s` is a half-size scene, where every colour stands for itself; `pic` lines up with it.
+pub fn halo(s: Scene, small: Scene, pic: Pic) -> Vec<Halo> needs { std.tasks.Tasks } {
+    let out: Vec<Halo> = []
+    let half = std.f32.sqrt((s.w * s.w + s.h * s.h).to_f32()) * 0.5
+    let spots: Vec<(u64, u64)> = []
+    let y: u64 = 8
+    while y + 72 < s.h { let x: u64 = 8; while x + 72 < s.w { spots.push((x, y)); x += 32 }; y += 32 }
+    let found = std.tasks.par_map_dynamic(spots, 32, { p => (fringe_patch(s, p.0, p.1, 0), fringe_patch(s, p.0, p.1, 2)) })
+    // The JPEG's tone curve, learned from the middle of the picture: stops of RAW light for each level.
+    let raw = plane_of(small)
+    let sums = Vec.filled<f32>(256, 0.0)
+    let counts = Vec.filled<f32>(256, 0.0)
+    let far = std.f32.sqrt((small.w * small.w + small.h * small.h).to_f32()) * 0.5
+    let bins: [Vec<i64>; 12] = [[], [], [], [], [], [], [], [], [], [], [], []]
+    for pass in 0..2u64 {
+        for y in 0..small.h { for x in 0..small.w {
+            let dx = x.to_f32() - small.w.to_f32() * 0.5
+            let dy = y.to_f32() - small.h.to_f32() * 0.5
+            let r = std.f32.sqrt(dx * dx + dy * dy) / far
+            let at = (y * small.w + x) * 4
+            let level = (pic.px[at].to_u64() * 54 + pic.px[at + 1].to_u64() * 183 + pic.px[at + 2].to_u64() * 19) >> 8
+            let v = raw.px[y * small.w + x]
+            if pass == 0 { if r < 0.25 { sums[level] += v; counts[level] += 1.0 } }
+            else if level > 20 && level < 225 && counts[level] > 25.0 {
+                let k = std.num.min((r * 12.0).to_u64(), 11)
+                bins[k].push(((sums[level] / counts[level] - v) * 10000.0).to_i64())
+            }
+        } }
+    }
+    for k in 0..12u64 {
+        let reds: Vec<i64> = []
+        let blues: Vec<i64> = []
+        for i in 0..spots.len() {
+            let dx = spots[i].0.to_f32() + 32.0 - s.w.to_f32() * 0.5
+            let dy = spots[i].1.to_f32() + 32.0 - s.h.to_f32() * 0.5
+            let r = std.f32.sqrt(dx * dx + dy * dy) / half
+            if (r * 12.0).to_u64() != k { continue }
+            if found[i].0 != 0.0 { reds.push((found[i].0 / (r * half) * 10000000.0).to_i64()) }
+            if found[i].1 != 0.0 { blues.push((found[i].1 / (r * half) * 10000000.0).to_i64()) }
+        }
+        let h = Halo { r: (k.to_f32() + 0.5) / 12.0, n: std.num.min(reds.len(), blues.len()), n_light: bins[k].len() }
+        if bins[k].len() > 50 { bins[k].sort(); h.light = std.f32.exp2(bins[k][bins[k].len() / 2].to_f32() / 10000.0) }
+        if h.n >= 5 {
+            reds.sort()
+            blues.sort()
+            h.red = 1.0 + reds[reds.len() / 2].to_f32() / 10000000.0
+            h.blue = 1.0 + blues[blues.len() / 2].to_f32() / 10000000.0
+        }
+        out.push(h)
+    }
+    move out
+}
+
+/// How many pixels further out than green a colour sits, in a 64-pixel patch, along the line from the
+/// middle. 0 when there is nothing to tell by. It finds the shift that best explains the difference
+/// between the two, given how fast green changes.
+priv fn fringe_patch(s: Scene, x0: u64, y0: u64, c: u64) -> f32 {
+    let dx = x0.to_f32() + 32.0 - s.w.to_f32() * 0.5
+    let dy = y0.to_f32() + 32.0 - s.h.to_f32() * 0.5
+    let r = std.f32.sqrt(dx * dx + dy * dy)
+    if r < 50.0 { return 0.0 }
+    let ux = dx / r
+    let uy = dy / r
+    let n: f64 = 0.0
+    let m: [f64; 3] = [0.0, 0.0, 0.0]
+    let q: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for j in 0..64u64 { for i in 0..64u64 {
+        let at = ((y0 + j) * s.w + x0 + i) * 4
+        let g = std.f32.max(s.px[at + 1].to_f32(), 0.002)
+        let other = std.f32.max(s.px[at + c].to_f32(), 0.002)
+        if g > 0.9 || other > 0.9 { return 0.0 }
+        let gx = (s.px[at + 4 + 1].to_f32() - s.px[at - 4 + 1].to_f32()) * 0.5
+        let gy = (s.px[at + s.w * 4 + 1].to_f32() - s.px[at - s.w * 4 + 1].to_f32()) * 0.5
+        let a = g.to_f64()
+        let slope = (gx * ux + gy * uy).to_f64()
+        let b = other.to_f64()
+        n += 1.0
+        m[0] += a; m[1] += slope; m[2] += b
+        q[0] += a * a; q[1] += a * slope; q[2] += slope * slope; q[3] += a * b; q[4] += slope * b; q[5] += b * b
+    } }
+    let aa = q[0] - m[0] * m[0] / n
+    let as_ = q[1] - m[0] * m[1] / n
+    let ss = q[2] - m[1] * m[1] / n
+    let ab = q[3] - m[0] * m[2] / n
+    let sb = q[4] - m[1] * m[2] / n
+    let bb = q[5] - m[2] * m[2] / n
+    let det = aa * ss - as_ * as_
+    if det <= 0.0 || aa < 0.00002 * n || ss < 0.0000004 * n { return 0.0 }
+    let k = (ab * ss - sb * as_) / det
+    let d = (sb * aa - ab * as_) / det
+    let left = bb - k * ab - d * sb
+    // Only trust patches where one colour really is the other, moved.
+    if k < 0.2 || left > bb * 0.04 { return 0.0 }
+    // The colour here is green from `d / k` further out, so it sits that much further in.
+    (- d / k).to_f32()
+}
+
+// ---- Cameras that straighten their JPEG and don't say how ----
+
+/// Work out the bend from the JPEG itself. None when the two pictures already agree, or when there
+/// isn't enough in them to be sure.
+pub fn glass_from_jpeg(s: Scene, pic: Pic) -> Option<Glass> needs { std.tasks.Tasks } {
+    let spots = gauge_patches(s, pic, .None)
+    if spots.len() < 90 { return .None }
+    // Fit ratio = a + b r^2 + c r^4 to how far each patch has moved, twice over with less and less say
+    // for those that disagree.
+    let a: [f64; 3] = [1.0, 0.0, 0.0]
+    let miss: f64 = 1.0
+    for pass in 0..8u64 {
+        let m: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let left: Vec<i64> = []
+        for p in spots {
+            let r2 = (p.0 * p.0 + p.1 * p.1).to_f64()
+            let r = std.f64.sqrt(r2)
+            let v: [f64; 3] = [r, r * r2, r * r2 * r2]
+            let want = r * p.2.to_f64()
+            let off = want - (a[0] * v[0] + a[1] * v[1] + a[2] * v[2])
+            left.push((std.f64.abs(off) * 10000000.0).to_i64())
+            let k = if pass == 0 { 1.0 } else { off / (miss * 2.5) }
+            let w = if pass == 0 { 1.0 } else { 1.0 / ((1.0 + k * k) * (1.0 + k * k)) }
+            for i in 0..3u64 { for j in 0..3u64 { m[i * 4 + j] += w * v[i] * v[j] }; m[i * 4 + 3] += w * v[i] * want }
+        }
+        left.sort()
+        if pass > 0 { miss = std.f64.max(left[left.len() / 2].to_f64() / 10000000.0, 0.0003) }
+        else { miss = 0.004 }
+        for i in 0..3u64 {
+            if std.f64.abs(m[i * 4 + i]) < 0.000000000001 { return .None }
+            for j in 0..3u64 { if j != i {
+                let f = m[j * 4 + i] / m[i * 4 + i]
+                for k in 0..4u64 { m[j * 4 + k] -= f * m[i * 4 + k] }
+            } }
+        }
+        for i in 0..3u64 { a[i] = m[i * 4 + 3] / m[i * 4 + i] }
+    }
+    // Within a pixel or so of a 900-pixel preview, and something worth correcting.
+    let bend = std.f64.abs(a[1] * 0.64 + a[2] * 0.41)
+    if miss > 0.0022 || bend < 0.004 { return .None }
+    .Some(Glass.fitted(a[0].to_f32(), a[1].to_f32(), a[2].to_f32()))
+}

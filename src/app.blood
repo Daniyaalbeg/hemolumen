@@ -45,6 +45,8 @@ pub enum Msg {
     Save
     Resized(ui.WindowInfo)
     Use(Decoder)
+    /// Which lens faults to correct.
+    Glass(Fix)
     CropOpen
     CropDone
     CropCancel
@@ -269,12 +271,13 @@ priv fn change(mut a: App, e: Edit) {
     let .Some(i) = a.current() else { return }
     if a.photos[i].work.edit == e { return }
     let turned = a.photos[i].work.edit.turns != e.turns
+    let relens = a.photos[i].work.edit.lens != e.lens
     a.photos[i].work.edit = e
     a.photos[i].touched = true
     a.before = false
     a.unsaved = true
     a.redraw = true
-    if turned { a.replan = true }
+    if turned || relens { a.replan = true }
 }
 
 pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -375,6 +378,7 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Export => a.want_export = true
         .Settled | .Woke => a.replan = true
         .Use(d) => { a.decoder = d; a.again = true }
+        .Glass(f) => { checkpoint(mut a); let e = a.edit(); e.lens = f; change(mut a, e); a.replan = true }
         .Save => ()
         .CropOpen => {
             if a.current() is .Some(i) && !a.photos[i].broken {

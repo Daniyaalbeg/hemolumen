@@ -205,7 +205,7 @@ pub fn lay(s: Scene, angle: f32, mx: f32, my: f32, k: f32, x0: f32, y0: f32, w: 
             lean_row(src, sw, sh, fx, fy, sx, sy, mut rows[r * w * 4..(r + 1) * w * 4])
         }
     }
-    Scene { w, h, px: move px, cam: s.cam, white: s.white }
+    Scene { w, h, px: move px, cam: s.cam, white: s.white, noise: s.noise }
 }
 
 /// One row, sampled along a slanted line with Catmull-Rom weights, which keep detail crisp.
@@ -244,7 +244,7 @@ priv fn lean_row(src: [f16], sw: u64, sh: u64, fx: f32, fy: f32, sx: f32, sy: f3
                 }
             }
         }
-        let v = std.simd.f32x4.from_array([std.f32.max(sum.lane(0), 0.0), std.f32.max(sum.lane(1), 0.0), std.f32.max(sum.lane(2), 0.0), std.f32.min(over, 1.0)])
+        let v = std.simd.f32x4.from_array([sum.lane(0), sum.lane(1), sum.lane(2), sum.lane(3) * std.f32.min(over, 1.0)])
         std.simd.f16x4.store_slice(v.to_f16(), mut out, x * 4)
     }
 }

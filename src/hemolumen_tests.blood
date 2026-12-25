@@ -1,7 +1,7 @@
 namespace hemolumen
 
 test "an edit survives being written and read back" {
-    let e = Edit { look: 5, turns: 3 }
+    let e = Edit { look: 5, turns: 3, lens: .Always }
     for p in PARAMS { set_param(mut e, p.id, if p.id == 10 { 40.0 } else if p.low < 0.0 { p.low * 0.5 } else { 30.0 }) }
     e.crop = Crop { x: 0.45, y: 0.52, w: 0.4, h: 0.6, angle: e.crop.angle, shape: 1.5 }
     e.wheels[1].hue = -120.0
@@ -341,4 +341,261 @@ test "picking a photo before its file is read doesn't give it another photo's ed
     // An edit made meanwhile stays, and so does this photo's own saved flag.
     let mine = settle_work(Work { edit: Edit { look: 7 }, ..old }, old, Work { id: 2, flag: .Reject })
     assert mine.edit.look == 7 && mine.flag is .Reject
+}
+
+test "shrinking a preview keeps everything in its place" {
+    provide { std.tasks.PoolTasks } {
+        // A ramp: every pixel says where it is.
+        let w: u64 = 1616
+        let px = Vec.filled<u8>(w * 8 * 4, 255)
+        for y in 0..8u64 { for x in 0..w { px[(y * w + x) * 4] = (x / 8).to_u8() } }
+        let p = settle(image.Image { w: w.to_u32(), h: 8, pixels: move px }, 1, 1201, 1200)
+        assert p.w == 1201
+        for x in [0u64, 300, 600, 900, 1200] {
+            let want = ((x.to_f32() + 0.5) * 1616.0 / 1201.0) / 8.0 - 0.5
+            assert std.f32.abs(p.px[(3 * p.w + x) * 4].to_f32() - want) < 1.0
+        }
+    }
+}
+
+test "edits saved before there was noise reduction or lens correction still load" {
+    let w = read_book("42\tp\texposure=0.5 sharpen=60 look=4 turns=1 cx=0.5 cy=0.5 cw=0.5 ch=0.5 cs=1.5 \t/old.arw\n").guess("/old.arw")
+    assert w.id == 42 && w.flag is .Pick
+    assert w.edit == Edit { exposure: 0.5, sharpen: 60.0, look: 4, turns: 1, crop: Crop { w: 0.5, h: 0.5, shape: 1.5 } }
+    assert w.edit.noise == Edit {}.noise && w.edit.lens is .Camera
+}
+
+test "noise and lens settings don't count as changing the colours, and go along when pasting" {
+    assert Edit { noise: 90.0, color_noise: 3.0, lens: .Never }.untouched()
+    assert Edit { lens: .Never }.as_shot().lens is .Never
+}
+
+// ---- CR3 ----
+
+test "a CR3 stream full of random numbers is decoded or refused, never a crash" (seed: u64, mut random: std.Tape) {
+    let b = Vec.with_capacity<u8>(400)
+    let bias = random.pick(3)
+    for _ in 0..random.pick(400) { b.push(match bias { 0 => random.pick(256).to_u8(), 1 => (random.pick(256) & random.pick(256)).to_u8(), _ => (random.pick(256) | random.pick(256)).to_u8() }) }
+    let w = 22 + random.pick(60)
+    let h = 1 + random.pick(30)
+    let got = crx_plane(b, w, h, 14)
+    assert got.is_empty() || got.len() == w * h
+    let band = crx_band(b, Stream { w, h, scale: 3 }, random.pick(10), Steps {})
+    assert band.is_empty() || band.len() == w * h
+    let s = read_steps(b, w, h) ?? Steps {}
+    assert s.w == 0 || s.level[2].len() == s.w * ((h + 1) / 2)
+}
+
+/// The lifting steps `merge` undoes, for one row or column: first the detail, then the rest.
+priv fn split_up(x: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+    let n = x.len()
+    let d: Vec<i32> = []
+    for i in 0..n / 2 { d.push(x[i * 2 + 1] - ((x[i * 2] + x[if i * 2 + 2 < n { i * 2 + 2 } else { i * 2 }]) >> 1)) }
+    let s: Vec<i32> = []
+    for i in 0..(n + 1) / 2 {
+        let l = if i > 0 { d[i - 1] } else { d[0] }
+        let r = if i < d.len() { d[i] } else { d[d.len() - 1] }
+        s.push(x[i * 2] + ((l + r + 2) >> 2))
+    }
+    (move s, move d)
+}
+
+test "putting a CR3's bands back together undoes taking them apart, for any size and any run of rows" (seed: u64, mut random: std.Tape) {
+    let w = 4 + random.pick(30)
+    let h = 4 + random.pick(30)
+    let x = Vec.with_capacity<i32>(w * h)
+    for _ in 0..w * h { x.push(random.pick(4000).to_i32() - 2000) }
+    // Down first, then across: the other way round from how it is put back.
+    let lows = Vec.filled<Vec<i32>>((h + 1) / 2, [])
+    let highs = Vec.filled<Vec<i32>>(h / 2, [])
+    for c in 0..w {
+        let col: Vec<i32> = []
+        for y in 0..h { col.push(x[y * w + c]) }
+        let (s, d) = split_up(col)
+        for y in 0..s.len() { lows[y].push(s[y]) }
+        for y in 0..d.len() { highs[y].push(d[y]) }
+    }
+    let bands: [Vec<i32>; 4] = [[], [], [], []]
+    for r in lows { let (s, d) = split_up(r); for v in s { bands[0].push(v) }; for v in d { bands[1].push(v) } }
+    for r in highs { let (s, d) = split_up(r); for v in s { bands[2].push(v) }; for v in d { bands[3].push(v) } }
+    let f = Fit { rest_w: (w + 1) / 2, fine_w: w / 2, w, h, left: 0, right: false }
+    let from = random.pick(h / 2) * 2
+    let n = 1 + random.pick(h - from)
+    let out = Vec.filled<i32>(n * w, 0)
+    merge(bands[0], bands[1], bands[2], bands[3], f, from, mut out.slice_mut(0, n * w))
+    for i in 0..n * w { assert out[i] == x[from * w + i] }
+}
+
+// ---- Lens ----
+
+priv fn glass_like(bend: f32, light: f32) -> Glass {
+    Glass { bend: Curve { at: [0.0, 1.0], v: [1.0, bend] }, light: Curve { at: [0.0, 1.0], v: [1.0, light] }, bend_on: true, light_on: true }
+}
+
+test "a lens with nothing wrong leaves the picture alone, and one that bends is bent back" {
+    provide { std.tasks.PoolTasks } {
+        let s = marked(121, 81)
+        let same = correct(s, glass_like(1.0, 1.0).fixing(.Camera, 1.0, 1.5))
+        for i in 0..s.px.len() { if i % 4 != 3 { assert std.f32.abs(same.px[i].to_f32() - s.px[i].to_f32()) < 0.001 } }
+        // At the corner, light is found 0.9 as far out as it belongs.
+        let g = glass_like(0.9, 0.5)
+        let t = correct(s, g.fixing(.Camera, 1.0, 1.5))
+        let mid = (40 * 121 + 60) * 4
+        assert std.f32.abs(t.px[mid].to_f32() - 60.0 / 256.0) < 0.002
+        let gain = t.px[3].to_f32()
+        assert std.f32.abs(gain - 1.0 / (1.0 - 0.5 * 0.9)) < 0.01
+        assert std.f32.abs(t.px[0].to_f32() / gain * 256.0 - 6.0) < 0.6
+        assert g.fixing(.Never, 1.0, 1.5).idle()
+        // Filling the frame means nothing from outside it is needed.
+        assert std.f32.abs(glass_like(1.1, 1.0).filling(1.5) * 1.1 - 1.0) < 0.001
+    }
+}
+
+test "lens tables full of random numbers never crash the reader" (seed: u64, mut random: std.Tape) {
+    let b = Vec.filled<u8>(1500, 0)
+    for _ in 0..random.pick(700) { b[random.pick(1500)] = random.pick(256).to_u8() }
+    // Something for it to find: a size, and the marks the curves start with.
+    let put: Vec<(u64, u64)> = [(16, 4400), (17, 8192), (18, 5464), (297, 16384), (320, 16384), (366, 16384), (390, 300), (391, 600)]
+    for p in put { if random.pick(6) > 0 { b[p.0 * 2] = (p.1 & 255).to_u8(); b[p.0 * 2 + 1] = (p.1 >> 8).to_u8() } }
+    let got = canon_glass(b, (random.pick(3), 100 + random.pick(1400)), random.pick(9000), random.pick(6000))
+    let l = if move got is .Some(g) { g.fixing(.Always, 1.0, 1.5) } else { Lens {} }
+    for v in l.gain { assert v >= 0.0 && v <= 6.0 }
+    let _ = timed_packet(b)
+    let _ = timed_block(b, 5000)
+    let _ = sony_glass(b, random.pick(1600))
+}
+
+// ---- Noise ----
+
+test "a photo's noise is measured about right, and taken out without changing its brightness" {
+    provide { std.tasks.PoolTasks } {
+        for full in [false, true] {
+            let s = grey_noise(400, 400, 0.2, 0.004, full)
+            // A spread of 0.004, squared. Green has a gain of 1.
+            assert std.f32.abs(s.noise.floor[1] + s.noise.slope[1] * 0.2 - 0.000016) < 0.0000024
+            let t = calm(s, s.noise, Calm { light: 60.0, color: 60.0, scale: if full { 1.0 } else { 2.0 } }, 0, 0, s.w, s.h)
+            let before: f32 = 0.0
+            let after: f32 = 0.0
+            let mean: f32 = 0.0
+            for i in 0..s.w * s.h {
+                let d = s.px[i * 4 + 1].to_f32() - 0.2
+                let e = t.px[i * 4 + 1].to_f32() - 0.2
+                before += d * d
+                after += e * e
+                mean += e
+            }
+            assert after * 9.0 < before
+            assert std.f32.abs(mean / (s.w * s.h).to_f32()) < 0.0003
+        }
+    }
+}
+
+test "taking out noise keeps edges, does nothing to a clean photo, and is the same in part as in whole" {
+    provide { std.tasks.PoolTasks } {
+        let s = grey_noise(700, 500, 0.1, 0.002, false)
+        for y in 0..s.h { for x in s.w / 2..s.w { for c in 0..3u64 { let i = (y * s.w + x) * 4 + c; s.px[i] = (s.px[i].to_f32() * 4.0).to_f16() } } }
+        let k = Calm { light: 50.0, color: 50.0, scale: 2.0 }
+        let all = calm(s, s.noise, k, 0, 0, s.w, s.h)
+        let row = 100 * s.w
+        assert all.px[(row + s.w / 2 - 1) * 4 + 1].to_f32() < 0.12 && all.px[(row + s.w / 2) * 4 + 1].to_f32() > 0.37
+        let some = calm(s, s.noise, k, 130, 90, 60, 50)
+        for y in 0..50u64 { for x in 0..240u64 { assert some.px[y * 240 + x].to_f32() == all.px[((y + 90) * s.w + 130) * 4 + x].to_f32() } }
+        let clean = calm(s, Noise {}, k, 0, 0, s.w, s.h)
+        for i in 0..s.px.len() { assert clean.px[i].to_f32() == s.px[i].to_f32() }
+        // Cut down to what it needs, with a margin, as the window does it.
+        let m = k.margin()
+        let near = calm(crop(s, 130 - m, 90 - m, 60 + m * 2, 50 + m * 2), s.noise, k, m, m, 60, 50)
+        for i in 0..near.px.len() { assert std.f32.abs(near.px[i].to_f32() - some.px[i].to_f32()) < 0.0001 }
+    }
+}
+
+test "moving about zoomed in shows the same as arriving there" {
+    provide { std.tasks.PoolTasks } {
+        let s = grey_noise(900, 700, 0.1, 0.002, false)
+        for i in 0..s.w * s.h { s.px[i * 4 + 1] = (s.px[i * 4 + 1].to_f32() * (1.0 + 0.5 * std.f32.sin(i.to_f32() * 0.05))).to_f16() }
+        let edge = Edge { amount: 60.0, radius: 1.0, masking: 25.0 }
+        let k = Calm { light: 40.0, color: 50.0, scale: 2.0 }
+        let e = Eye {}
+        let w = s.w
+        let h = s.h
+        e.half = Raw { photo: 0, scene: move s }
+        let at = Cut { photo: 0, x: 100, y: 80, w: 160, h: 120 }
+        zoom_in(mut e, at, edge, k, 1.0, w, h)
+        for step in [(30u64, 0u64), (30, 25), (12, 41), (0, 0), (290, 230)] {
+            at = Cut { x: 100 + step.0, y: 80 + step.1, ..at }
+            if at.x + 160 > w || at.y + 120 > h { continue }
+            zoom_in(mut e, at, edge, k, 1.0, w, h)
+            let fresh = finish_part(e, at, edge, k, 1.0, w, h, at.x, at.y, 160, 120)
+            for i in 0..fresh.px.len() { assert std.f32.abs(e.close.px[i].to_f32() - fresh.px[i].to_f32()) < 0.0005 }
+        }
+    }
+}
+
+test "white is where the sensor stops, not the largest number there is" {
+    let f = Facts { w: 300, h: 300, filters: 0x94949494, white: 16383.0 }
+    let px = Vec.with_capacity<u16>(90000)
+    for i in 0..90000u64 { px.push(if i / 300 > 150 { (13416 + std.hash.mix64(i) % 5).to_u16() } else { (600 + std.hash.mix64(i) % 9000).to_u16() }) }
+    assert std.f32.abs(clip_point(px, f) - 13416.0) < 24.0
+    // Nothing blown: leave it.
+    for i in 0..90000u64 { px[i] = (600 + std.hash.mix64(i) % 9000).to_u16() }
+    assert clip_point(px, f) == 16383.0
+}
+
+test "looking for the clipping point is safe on small sensors, odd levels and tiny photos" {
+    for white in [0.0f32, 255.0, 1023.0, 4095.0, 16383.0, 65535.0] {
+        for n in [2u64, 9, 40] {
+            let px = Vec.filled<u16>(n * n, std.f32.max(white - 1.0, 0.0).to_u16())
+            let got = clip_point(px, Facts { w: n, h: n, filters: 0x94949494, white })
+            assert got <= white && got >= white * 0.55
+        }
+    }
+}
+
+/// Blobs of every size, so that every part of it can be told from the rest.
+priv fn blotchy(w: u64, h: u64) -> Scene {
+    let px = Vec.with_capacity<f16>(w * h * 4)
+    for y in 0..h { for x in 0..w {
+        let v: f32 = 0.0
+        for k in 0..3u64 {
+            let size = 5 + k * 6
+            let (cx, cy) = (x / size, y / size)
+            let (tx, ty) = ((x % size).to_f32() / size.to_f32(), (y % size).to_f32() / size.to_f32())
+            for j in 0..2u64 { for i in 0..2u64 {
+                let r = (std.hash.mix64((cx + i) * 7919 + (cy + j) * 104729 + k * 31) & 1023).to_f32() / 1023.0
+                v += r * (if i == 0 { 1.0 - tx } else { tx }) * (if j == 0 { 1.0 - ty } else { ty })
+            } }
+        }
+        let l = (0.03 + 0.12 * v).to_f16()
+        px.push(l)
+        px.push(l)
+        px.push(l)
+        px.push(1.0f32.to_f16())
+    } }
+    Scene { w, h, px: move px }
+}
+
+test "how a camera bent and enlarged its JPEG can be read off the picture" {
+    provide { std.tasks.PoolTasks } {
+        let raw = blotchy(900, 600)
+        let bend = Glass { bend: Curve { at: [0.0, 0.25, 0.5, 0.75, 1.0], v: [1.0, 0.995, 0.98, 0.955, 0.92] }, bend_on: true }
+        let full = bend.filling(1.5)
+        assert full > 1.01
+        for zoom in [1.0f32, full] {
+            let shown = correct(raw, bend.fixing(.Camera, zoom, 1.5))
+            let pic = Pic { w: shown.w, h: shown.h }
+            render(shown, recipe(Edit {}, shown.cam, 1.0, 1.0), mut pic.px)
+            // Knowing the lens, tell whether the camera enlarged the result.
+            let seen = framing(.Some(bend.clone()), raw, pic)
+            assert std.f32.abs(seen.zoom - zoom) < 0.0001 && seen.kept == 1.0
+            // Not knowing it, work out the bend.
+            let found = glass_from_jpeg(raw, pic) ?? Glass {}
+            assert found.bend_on
+            for r in [0.3f32, 0.5, 0.7, 0.85] { assert std.f32.abs(found.bend_at(r) - bend.bend_at(r) * zoom) < 0.003 }
+        }
+        // And when the JPEG was left alone, so is the RAW.
+        let same = Pic { w: 900, h: 600 }
+        render(raw, recipe(Edit {}, raw.cam, 1.0, 1.0), mut same.px)
+        assert glass_from_jpeg(raw, same) is .None
+        assert framing(.None, raw, same).kept == 1.0
+    }
 }

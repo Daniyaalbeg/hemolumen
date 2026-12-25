@@ -1,0 +1,392 @@
+namespace hemolumen
+
+// Noise reduction. How noisy a photo is gets measured from the photo itself, for each brightness, so
+// a clean one is left alone whatever the sliders say. The picture is then split into layers from fine
+// to coarse, and in each layer whatever is no stronger than the noise there is taken out: brightness
+// and colour apart, because noise in colour is uglier and detail in it matters less.
+//
+// It looks at most `REACH` pixels away, so any part of a photo comes out as it would in the whole.
+
+/// Noise in balanced sensor light, for red, green and blue: its variance is `slope` times the light
+/// there, plus `floor`.
+@derive(Copy)
+pub struct Noise { pub slope: [f32; 3] = [0.0, 0.0, 0.0], pub floor: [f32; 3] = [0.0, 0.0, 0.0] }
+
+pub fn Noise.none(n: Noise) -> bool { n.floor[1] <= 0.0 && n.slope[1] <= 0.0 }
+
+/// What to take out, 0 to 100 each, and how large a pixel of the scene at hand is: 1 for a full-size
+/// photo, 2 for a half-size one, more for one that has been shrunk.
+@derive(Copy, Eq)
+pub struct Calm { pub light: f32 = 0.0, pub color: f32 = 0.0, pub scale: f32 = 1.0 }
+
+pub fn Edit.calm(e: Edit, scale: f32) -> Calm { Calm { light: e.noise, color: e.color_noise, scale } }
+
+pub fn Calm.idle(c: Calm) -> bool { c.light <= 0.0 && c.color <= 0.0 }
+
+priv const LAYERS: u64 = 5
+/// Two pixels a layer at spacings of 1, 2, 4, 8 and 16, and one for looking around.
+pub const REACH: u64 = 63
+
+pub fn Calm.margin(c: Calm) -> u64 { if c.idle() { 0 } else { REACH } }
+
+// ---- Measuring ----
+
+/// One colour's readings: where they start, how far apart they are across and down, and how they turn
+/// into balanced light.
+@derive(Copy)
+pub struct Grid { pub start: u64, pub across: u64, pub down: u64, pub w: u64, pub h: u64, pub black: f32, pub gain: f32 }
+
+/// Measure the noise of one colour. Small blocks are scored by how much each reading differs from the
+/// ones either side; the quietest blocks of each brightness are bare noise.
+pub fn measure(raw: [u16], g: Grid) -> (f32, f32) needs { std.tasks.Tasks } {
+    if g.w < 32 || g.h < 32 { return (0.0, 0.0) }
+    let rows: Vec<u64> = []
+    let hop = std.num.max(g.h / 160, 8)
+    let y: u64 = 0
+    while y + 8 <= g.h { rows.push(y); y += hop }
+    let found = std.tasks.par_map_dynamic(rows, 8, { y => measure_row(raw, g, y) })
+    // Brightness in half stops, from 2^-12 up to 0.7, where highlights begin to be repaired.
+    let bins = Vec.filled<Vec<i64>>(24, [])
+    for r in found { for b in r {
+        if b.0 > 0.7 { continue }
+        let k = std.f32.clamp((std.f32.log2(std.f32.max(b.0, 0.000245)) + 12.0) * 2.0, 0.0, 23.0).to_u64()
+        bins[k].push((b.1 * 1000000000000.0).to_i64())
+    } }
+    // Fit variance = slope * light + floor. Every bin counts by how many blocks it has, and relative to
+    // its own size, or the brightest would decide everything.
+    let s: [f64; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 0..24u64 {
+        let n = bins[k].len()
+        if n < 40 { continue }
+        bins[k].sort()
+        // A block of pure noise scores this much less than the truth at the 15% mark.
+        let v = bins[k][n * 15 / 100].to_f64() / 1000000000000.0 / 0.73
+        if v <= 0.0 { continue }
+        let x = std.f64.exp2((k.to_f64() + 0.5) / 2.0 - 12.0)
+        let w = std.f64.min(n.to_f64(), 2000.0) / (v * v)
+        s[0] += w; s[1] += w * x; s[2] += w * x * x; s[3] += w * v; s[4] += w * x * v
+    }
+    if s[0] <= 0.0 { return (0.0, 0.0) }
+    let det = s[0] * s[2] - s[1] * s[1]
+    let slope = if det > 0.0 { (s[0] * s[4] - s[1] * s[3]) / det } else { 0.0 }
+    let floor = (s[3] - slope * s[1]) / s[0]
+    if slope < 0.0 { slope = 0.0; floor = s[3] / s[0] }
+    if floor < 0.0 { floor = 0.0; slope = if s[2] > 0.0 { s[4] / s[2] } else { 0.0 } }
+    (slope.to_f32(), floor.to_f32())
+}
+
+/// Light and variance of the blocks in one row of them.
+@overflow(wrap)
+priv fn measure_row(raw: [u16], g: Grid, y: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let x: u64 = 0
+    while x + 8 <= g.w {
+        let sum: f32 = 0.0
+        let rough: f32 = 0.0
+        for j in 0..8u64 {
+            let at = g.start + (y + j) * g.down + x * g.across
+            let a = raw[at].to_f32()
+            let b = raw[at + g.across].to_f32()
+            sum += a + b
+            for i in 2..8u64 {
+                let c = raw[at + i * g.across].to_f32()
+                let d = a - 2.0 * b + c
+                rough += d * d
+                sum += c
+                a = b
+                b = c
+            }
+        }
+        out.push(((sum / 64.0 - g.black) * g.gain, rough / 288.0 * g.gain * g.gain))
+        x += 12
+    }
+    move out
+}
+
+// ---- Taking it out ----
+
+/// How strong unit noise is in each layer. For brightness and for colour, first in a full-size photo,
+/// where filling in the missing colours has smeared it, then in one where every pixel stands alone.
+priv const FULL_LIGHT: [f32; 5] = [1.268, 0.432, 0.177, 0.084, 0.0414]
+priv const FULL_COLOR: [f32; 5] = [0.319, 0.260, 0.154, 0.081, 0.0408]
+priv const ALONE: [f32; 5] = [0.889, 0.200, 0.0857, 0.0413, 0.0204]
+
+/// Calm the `w` by `h` part of `s` at (x0, y0).
+pub fn calm(s: Scene, n: Noise, c: Calm, x0: u64, y0: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    if c.idle() || n.none() || w == 0 || h == 0 || x0 + w > s.w || y0 + h > s.h { return crop(s, x0, y0, w, h) }
+    // In tiles, a job each, and a few rows of them at a time so that a large photo doesn't need all of
+    // its memory twice.
+    let across = (w + TILE - 1) / TILE
+    let sieve = sieve_of(n, c)
+    let px = Vec.filled<f16>(w * h * 4, 0.0)
+    let top: u64 = 0
+    while top < h {
+        let end = std.num.min(top + TILE * 6, h)
+        let which: Vec<u64> = []
+        for i in 0..across * ((end - top + TILE - 1) / TILE) { which.push(i) }
+        let done = std.tasks.par_map_dynamic(which, 1, { i =>
+            let tx = i % across * TILE
+            let ty = top + i / across * TILE
+            calm_tile(s, sieve, x0 + tx, y0 + ty, std.num.min(TILE, w - tx), std.num.min(TILE, h - ty))
+        })
+        std.tasks.par_for_chunks_mut(mut px.slice_mut(top * w * 4, end * w * 4), w * 4 * 32) { k, mut rows =>
+            for r in 0..rows.len() / (w * 4) {
+                let y = k * 32 + r
+                for t in 0..across {
+                    let tw = std.num.min(TILE, w - t * TILE)
+                    let from = (y % TILE) * tw * 4
+                    let _ = std.slice.copy_from(mut rows[(r * w + t * TILE) * 4..(r * w + t * TILE + tw) * 4], done[y / TILE * across + t].view_of()[from..from + tw * 4])
+                }
+            }
+        }
+        top = end
+    }
+    Scene { w, h, px: move px, cam: s.cam, white: s.white, noise: s.noise }
+}
+priv const TILE: u64 = 320
+
+/// Everything a tile needs: for brightness and the two colour differences, noise in one full-size
+/// pixel, and the threshold for each layer.
+@derive(Copy)
+pub struct Sieve { slope: [f32; 3], floor: [f32; 3], cut: [[f32; 3]; 5], keep: [f32; 3] }
+
+pub fn sieve_of(n: Noise, c: Calm) -> Sieve {
+    // Light is (red + 2 green + blue) / 4, and the colours are red and blue less green. A pixel of a
+    // half-size photo averages two greens.
+    let p = Sieve {
+        slope: [(n.slope[0] + 2.0 * n.slope[1] + n.slope[2]) / 16.0, n.slope[0] + n.slope[1] * 0.5, n.slope[2] + n.slope[1] * 0.5]
+        floor: [(n.floor[0] + 2.0 * n.floor[1] + n.floor[2]) / 16.0, n.floor[0] + n.floor[1] * 0.5, n.floor[2] + n.floor[1] * 0.5]
+        cut: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        keep: [0.0, 0.0, 0.0]
+    }
+    // Shrinking averages noise away; the numbers above are for a half-size photo.
+    let less = 2.0 / std.f32.max(c.scale, 2.0)
+    // Between full and half size, somewhere between the two tables.
+    let alone = std.f32.clamp(c.scale - 1.0, 0.0, 1.0)
+    let light = std.f32.min(c.light, 100.0) * 0.036
+    let color = std.f32.min(c.color, 100.0) * 0.06
+    for j in 0..LAYERS {
+        let a = (FULL_LIGHT[j] + (ALONE[j] - FULL_LIGHT[j]) * alone) * less
+        let b = (FULL_COLOR[j] + (ALONE[j] - FULL_COLOR[j]) * alone) * less
+        p.cut[j] = [a * light, b * color, b * color]
+    }
+    // Coarse unevenness in brightness is more often the subject than noise.
+    p.cut[4][0] = 0.0
+    // A little is always left in, because perfectly smooth looks like plastic.
+    p.keep = [std.f32.max(0.45 - c.light * 0.0045, 0.0), std.f32.max(0.10 - c.color * 0.001, 0.0), std.f32.max(0.10 - c.color * 0.001, 0.0)]
+    p
+}
+
+@overflow(wrap)
+priv fn calm_tile(s: Scene, p: Sieve, x0: u64, y0: u64, w: u64, h: u64) -> Vec<f16> {
+    // The tile with everything around it that matters, less at the edges of the photo.
+    let left = std.num.min(x0, REACH)
+    let up = std.num.min(y0, REACH)
+    let tw = std.num.min(x0 + w + REACH, s.w) - (x0 - left)
+    let th = std.num.min(y0 + h + REACH, s.h) - (y0 - up)
+    let size = tw * th * 4
+    let now = Vec.filled<f32>(size, 0.0)
+    let next = Vec.filled<f32>(size, 0.0)
+    let side = Vec.filled<f32>(tw * 4, 0.0)
+    let sum = Vec.filled<f32>(w * h * 4, 0.0)
+    let detail = Vec.filled<f32>(w * 12, 0.0)
+    let power = Vec.filled<f32>(w * 12, 0.0)
+    let src = s.px.view_of()
+    for y in 0..th {
+        let row = src[((y0 - up + y) * s.w + x0 - left) * 4..((y0 - up + y) * s.w + x0 - left + tw) * 4]
+        let out = now.slice_mut(y * tw * 4, (y + 1) * tw * 4)
+        for x in 0..tw {
+            let v = std.simd.f16x4.load_slice(row, x * 4).to_f32()
+            let (r, g, b) = (v.lane(0), v.lane(1), v.lane(2))
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([(r + g + g + b) * 0.25, r - g, b - g, v.lane(3)]), mut out, x * 4)
+        }
+    }
+    for j in 0..LAYERS {
+        let d = 1u64 << j
+        for y in 0..th {
+            smooth_down(now, tw, th, y, d, mut side.slice_mut(0, tw * 4))
+            smooth_across(side, d, mut next.slice_mut(y * tw * 4, (y + 1) * tw * 4))
+        }
+        thin(now, next, tw, th, up, left, w, h, p, j, mut detail, mut power, mut sum.slice_mut(0, w * h * 4))
+        std.mem.swap(mut now, mut next)
+    }
+    let px = Vec.filled<f16>(w * h * 4, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let v = std.simd.f32x4.load_slice(sum, (y * w + x) * 4) + std.simd.f32x4.load_slice(now, ((up + y) * tw + left + x) * 4)
+            let g = v.lane(0) - (v.lane(1) + v.lane(2)) * 0.25
+            std.simd.f16x4.store_slice(std.simd.f32x4.from_array([g + v.lane(1), g, g + v.lane(2), src[((y0 + y) * s.w + x0 + x) * 4 + 3].to_f32()]).to_f16(), mut px, (y * w + x) * 4)
+        }
+    }
+    move px
+}
+
+/// Smooth a row with the weights 1 4 6 4 1, spread `d` pixels apart. Past an end the last pixel repeats.
+@overflow(wrap)
+priv fn smooth_across(row: [f32], d: u64, mut out: [f32]) {
+    let n = row.len() / 4
+    let a = std.simd.f32x4.splat(0.0625)
+    let b = std.simd.f32x4.splat(0.25)
+    let c = std.simd.f32x4.splat(0.375)
+    let x: u64 = 0
+    while x < n {
+        if x >= d * 2 && x + d * 2 + 2 <= n {
+            // Two pixels at a time where all of them are there.
+            let q = x * 4
+            let e = d * 4
+            let v = (std.simd.f32x8.load_slice(row, q - e * 2) + std.simd.f32x8.load_slice(row, q + e * 2)) * std.simd.f32x8.splat(0.0625)
+                + (std.simd.f32x8.load_slice(row, q - e) + std.simd.f32x8.load_slice(row, q + e)) * std.simd.f32x8.splat(0.25)
+                + std.simd.f32x8.load_slice(row, q) * std.simd.f32x8.splat(0.375)
+            std.simd.f32x8.store_slice(v, mut out, q)
+            x += 2
+            continue
+        }
+        let l1 = if x >= d { x - d } else { 0 }
+        let l2 = if x >= d * 2 { x - d * 2 } else { 0 }
+        let r1 = std.num.min(x + d, n - 1)
+        let r2 = std.num.min(x + d * 2, n - 1)
+        let v = (std.simd.f32x4.load_slice(row, l2 * 4) + std.simd.f32x4.load_slice(row, r2 * 4)) * a
+            + (std.simd.f32x4.load_slice(row, l1 * 4) + std.simd.f32x4.load_slice(row, r1 * 4)) * b
+            + std.simd.f32x4.load_slice(row, x * 4) * c
+        std.simd.f32x4.store_slice(v, mut out, x * 4)
+        x += 1
+    }
+}
+
+@overflow(wrap)
+priv fn smooth_down(from: [f32], w: u64, h: u64, y: u64, d: u64, mut out: [f32]) {
+    let n = w * 4
+    let u2 = from[(if y >= d * 2 { y - d * 2 } else { 0 }) * n..][0..n]
+    let u1 = from[(if y >= d { y - d } else { 0 }) * n..][0..n]
+    let c0 = from[y * n..][0..n]
+    let d1 = from[std.num.min(y + d, h - 1) * n..][0..n]
+    let d2 = from[std.num.min(y + d * 2, h - 1) * n..][0..n]
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = (std.simd.f32x8.load_slice(u2, i) + std.simd.f32x8.load_slice(d2, i)) * std.simd.f32x8.splat(0.0625)
+            + (std.simd.f32x8.load_slice(u1, i) + std.simd.f32x8.load_slice(d1, i)) * std.simd.f32x8.splat(0.25)
+            + std.simd.f32x8.load_slice(c0, i) * std.simd.f32x8.splat(0.375)
+        std.simd.f32x8.store_slice(v, mut out, i)
+        i += 8
+    }
+    while i < n { out[i] = (u2[i] + d2[i]) * 0.0625 + (u1[i] + d1[i]) * 0.25 + c0[i] * 0.375; i += 1 }
+}
+
+/// Add one layer's detail to `sum`, less what the noise accounts for. How strong a detail is counts
+/// together with the eight around it, so that a line stays whole and a lone speck goes.
+@overflow(wrap)
+priv fn thin(fine: [f32], soft: [f32], tw: u64, th: u64, up: u64, left: u64, w: u64, h: u64, p: Sieve, j: u64, mut detail: Vec<f32>, mut power: Vec<f32>, mut sum: [f32]) {
+    let n = w * 4
+    let cut = std.simd.f32x4.from_array([p.cut[j][0] * p.cut[j][0], p.cut[j][1] * p.cut[j][1], p.cut[j][2] * p.cut[j][2], 0.0]) * std.simd.f32x4.splat(9.0)
+    let slope = std.simd.f32x4.from_array([p.slope[0], p.slope[1], p.slope[2], 0.0]) * cut
+    let floor = std.simd.f32x4.from_array([p.floor[0], p.floor[1], p.floor[2], 0.0]) * cut
+    let keep = std.simd.f32x4.from_array([p.keep[0], p.keep[1], p.keep[2], 0.0])
+    let zero = std.simd.f32x4.splat(0.0)
+    let tiny = std.simd.f32x4.splat(0.00000000001)
+    // Three rows at a time: the detail, and its square added up over three pixels across.
+    for y in 0..h + 2 {
+        let from = std.num.min(if up + y > 0 { up + y - 1 } else { 0 }, th - 1) * tw * 4
+        let row = (y % 3) * n
+        let a = fine[from..from + tw * 4]
+        let b = soft[from..from + tw * 4]
+        square_row(a, b, tw, left, mut detail.slice_mut(row, row + n), mut power.slice_mut(row, row + n))
+        if y < 2 { continue }
+        let mid = ((y - 1) % 3) * n
+        let q = power.view_of()
+        let (q0, q1, q2) = (q[0..n], q[n..n * 2], q[n * 2..n * 3])
+        let d = detail.view_of()[mid..mid + n]
+        let level = soft[((up + y - 2) * tw + left) * 4..((up + y - 2) * tw + left) * 4 + n]
+        let at = (y - 2) * n
+        let i: u64 = 0
+        while i < n {
+            let strong = std.simd.f32x4.load_slice(q0, i) + std.simd.f32x4.load_slice(q1, i) + std.simd.f32x4.load_slice(q2, i)
+            // The light here, and how much a lens correction has brightened it, noise and all.
+            let l = std.simd.f32x4.load_slice(level, i)
+            let more = l.lane(3)
+            let noise = slope * std.simd.f32x4.splat(std.f32.max(l.lane(0), 0.0) * more) + floor * std.simd.f32x4.splat(more * more)
+            let share = std.simd.f32x4.max(strong - noise, zero) / (strong + tiny)
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, at + i) + std.simd.f32x4.load_slice(d, i) * (share + (std.simd.f32x4.splat(1.0) - share) * keep), mut sum, at + i)
+            i += 4
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn square_row(a: [f32], b: [f32], tw: u64, left: u64, mut detail: [f32], mut power: [f32]) {
+    let n = detail.len()
+    let first = if left > 0 { left - 1 } else { 0 }
+    let before = std.simd.f32x4.load_slice(a, first * 4) - std.simd.f32x4.load_slice(b, first * 4)
+    let here = std.simd.f32x4.load_slice(a, left * 4) - std.simd.f32x4.load_slice(b, left * 4)
+    let p0 = before * before
+    let p1 = here * here
+    let i: u64 = 0
+    while i < n {
+        let next = std.num.min(left * 4 + i + 4, (tw - 1) * 4)
+        let after = std.simd.f32x4.load_slice(a, next) - std.simd.f32x4.load_slice(b, next)
+        let p2 = after * after
+        std.simd.f32x4.store_slice(here, mut detail, i)
+        std.simd.f32x4.store_slice(p0 + p1 + p2, mut power, i)
+        here = after
+        p0 = p1
+        p1 = p2
+        i += 4
+    }
+}
+
+// ---- Checking ----
+
+/// A flat grey photo with known noise, as a sensor with the usual colour balance would record it.
+pub fn grey_noise(w: u64, h: u64, level: f32, spread: f32, full: bool) -> Scene needs { std.tasks.Tasks } {
+    let f = Facts { w, h, filters: 0x94949494, white: 16383.0 + 512.0, black: [512.0, 512.0, 512.0, 512.0], wb: [2.0, 1.0, 1.6] }
+    let raw = Vec.with_capacity<u16>(w * h)
+    for i in 0..w * h {
+        let k = (i / w & 1) * 2 + (i % w & 1)
+        let gain = f.wb[site(f.filters, k & 1, k >> 1)]
+        raw.push(std.f32.clamp(512.0 + (level / gain + bell(i) * spread) * 16383.0 + 0.5, 0.0, 65535.0).to_u16())
+    }
+    let s = if full { full_scene(raw, f, 1) } else { half_scene(raw, f, 1) }
+    s.noise = noise_of(raw, f, tile_of(f))
+    move s
+}
+
+/// The `i`th of a list of random numbers with a spread of 1.
+priv fn bell(i: u64) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..12u64 { sum += (std.hash.mix64(i * 12 + k + 77) & 0xffffff).to_f32() / 16777216.0 }
+    sum - 6.0
+}
+
+/// How strong each layer of a flat photo is, against the noise it should have in one pixel.
+pub fn layers_of(s: Scene) -> [[f32; 3]; 5] {
+    let out: [[f32; 3]; 5] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    let p = sieve_of(s.noise, Calm { light: 1.0 })
+    let now: Vec<f32> = []
+    for i in 0..s.w * s.h {
+        let (r, g, b) = (s.px[i * 4].to_f32(), s.px[i * 4 + 1].to_f32(), s.px[i * 4 + 2].to_f32())
+        now.push((r + g + g + b) * 0.25)
+        now.push(r - g)
+        now.push(b - g)
+        now.push(1.0)
+    }
+    let side = Vec.filled<f32>(now.len(), 0.0)
+    let next = Vec.filled<f32>(now.len(), 0.0)
+    for j in 0..LAYERS {
+        for y in 0..s.h { smooth_across(now.view_of()[y * s.w * 4..(y + 1) * s.w * 4], 1u64 << j, mut side.slice_mut(y * s.w * 4, (y + 1) * s.w * 4)) }
+        for y in 0..s.h { smooth_down(side, s.w, s.h, y, 1u64 << j, mut next.slice_mut(y * s.w * 4, (y + 1) * s.w * 4)) }
+        for c in 0..3u64 {
+            let sum: f64 = 0.0
+            let n: f64 = 0.0
+            let light: f64 = 0.0
+            for y in 70..s.h - 70 { for x in 70..s.w - 70 {
+                let i = (y * s.w + x) * 4
+                let d = (now[i + c] - next[i + c]).to_f64()
+                sum += d * d
+                light += next[i].to_f64()
+                n += 1.0
+            } }
+            out[j][c] = std.f32.sqrt((sum / n).to_f32() / (p.slope[c] * (light / n).to_f32() + p.floor[c]))
+        }
+        std.mem.swap(mut now, mut next)
+    }
+    out
+}

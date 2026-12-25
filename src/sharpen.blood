@@ -53,7 +53,7 @@ pub fn sharpen(s: Scene, k: Edge, base: f32, x0: u64, y0: u64, w: u64, h: u64) -
         let soft = Vec.filled<f32>(w, 0.0)
         for r in 0..rows.len() / (w * 4) { sharp_row(src, lit, sw, sh, x0, y0 + i * 16 + r, y, k, g, reach, mut soft, mut rows[r * w * 4..(r + 1) * w * 4]) }
     }
-    Scene { w, h, px: move px, cam: s.cam, white: s.white }
+    Scene { w, h, px: move px, cam: s.cam, white: s.white, noise: s.noise }
 }
 
 /// Base 2 logarithm of a positive number, within 0.0001. The exact one takes most of the time here.

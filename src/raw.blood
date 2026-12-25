@@ -15,15 +15,15 @@ pub shareable extern service LibRaw {
 pub struct Reference { pub open_ns: u64, pub unpack_ns: u64, pub w: u64, pub h: u64, pub px: Vec<u16> }
 
 pub fn libraw_sensor(file: [u8]) -> Option<Reference> needs { LibRaw } {
-    let i = Vec.filled<i32>(18, 0)
+    let i = Vec.filled<i32>(20, 0)
     let f = Vec.filled<f32>(21, 0.0)
     let text = Vec.filled<u8>(256, 0)
     let t0 = std.perf.now_ns()
-    let h = LibRaw.open(file, mut i.slice_mut(0, 18), mut f.slice_mut(0, 21), mut text.slice_mut(0, 256))
+    let h = LibRaw.open(file, mut i.slice_mut(0, 20), mut f.slice_mut(0, 21), mut text.slice_mut(0, 256))
     if h == 0 { return .None }
     defer LibRaw.close(h)
     let t1 = std.perf.now_ns()
-    if LibRaw.unpack(h, mut i.slice_mut(0, 18)) != 0 { return .None }
+    if LibRaw.unpack(h, mut i.slice_mut(0, 20)) != 0 { return .None }
     let t2 = std.perf.now_ns()
     let w = i[10].to_u64()
     let rows = i[11].to_u64()
@@ -37,18 +37,29 @@ pub fn libraw_sensor(file: [u8]) -> Option<Reference> needs { LibRaw } {
 pub enum Decoder { LibRaw, Blood }
 
 /// Camera, lens and exposure, as shown beside a photo.
-pub struct Shot { pub camera: str = "", pub lens: str = "", pub iso: f32 = 0.0, pub shutter: f32 = 0.0, pub aperture: f32 = 0.0, pub focal: f32 = 0.0 }
+pub struct Shot { pub camera: str = "", pub lens: str = "", pub iso: f32 = 0.0, pub shutter: f32 = 0.0, pub aperture: f32 = 0.0, pub focal: f32 = 0.0, pub by: Decoder = .LibRaw, pub lens_data: str = "", pub zoom: f32 = 1.0, pub white: f32 = 0.0, pub stated_white: f32 = 0.0 }
 
 /// Fails when no decoder can read the file.
 @derive(Copy)
 pub struct Unreadable { pub code: i32 = 0 }
 
+/// A RAW, decoded. There is always a half-size scene, because whatever is decided by looking at the
+/// photo has to come out the same for both sizes.
+pub struct Loaded { pub half: Scene = Scene {}, pub full: Option<Scene> = .None, pub shot: Shot = Shot {} }
+
 /// Decode a RAW file into a scene. `full` keeps every pixel; otherwise it is half-size.
 pub fn load_scene(file: [u8], full: bool, decoder: Decoder) -> (Scene, Shot) needs { LibRaw, std.tasks.Tasks } fails { Unreadable } {
-    let i = Vec.filled<i32>(18, 0)
+    let got = load_scenes(file, full, decoder)?
+    let whole = std.mem.replace(mut got.full, Option<Scene>.None)
+    if move whole is .Some(s) { (move s, move got.shot) } else { (move got.half, move got.shot) }
+}
+
+/// Decode a RAW file at half size, and at full size too if asked.
+pub fn load_scenes(file: [u8], full: bool, decoder: Decoder) -> Loaded needs { LibRaw, std.tasks.Tasks } fails { Unreadable } {
+    let i = Vec.filled<i32>(20, 0)
     let f = Vec.filled<f32>(21, 0.0)
     let text = Vec.filled<u8>(256, 0)
-    let h = LibRaw.open(file, mut i.slice_mut(0, 18), mut f.slice_mut(0, 21), mut text.slice_mut(0, 256))
+    let h = LibRaw.open(file, mut i.slice_mut(0, 20), mut f.slice_mut(0, 21), mut text.slice_mut(0, 256))
     if h == 0 { fail Unreadable {} }
     defer LibRaw.close(h)
     let shot = Shot { iso: f[13], shutter: f[14], aperture: f[15], focal: f[16] }
@@ -57,8 +68,9 @@ pub fn load_scene(file: [u8], full: bool, decoder: Decoder) -> (Scene, Shot) nee
 
     // LibRaw supplies the facts either way. The Blood decoder only replaces its slow part.
     if decoder is .Blood && i[3] == 1 && blood_reads(file) {
-        let known = LibRaw.levels(h, mut i.slice_mut(0, 18))
+        let known = LibRaw.levels(h, mut i.slice_mut(0, 20))
         if known >= 0 && decode_sensor(file, true) is .Some(s) && s.w == i[10].to_u64() && s.h == i[11].to_u64() && (known == 0 || masked_black(s, mut i)) {
+            shot.by = .Blood
             let facts = facts_of(i, f)
             let left = i[12].to_u64()
             let top = i[13].to_u64()
@@ -67,23 +79,78 @@ pub fn load_scene(file: [u8], full: bool, decoder: Decoder) -> (Scene, Shot) nee
                 let at = (y + top) * s.w + left
                 let _ = std.slice.copy_from(mut px.slice_mut(y * facts.w, (y + 1) * facts.w), s.px.view_of()[at..at + facts.w])
             }
-            return (if full { full_scene(px, facts, turn) } else { half_scene(px, facts, turn) }, move shot)
+            return bayer_scenes(px, facts, turn, full, move shot)
         }
     }
-    let e = LibRaw.unpack(h, mut i.slice_mut(0, 18))
+    let e = LibRaw.unpack(h, mut i.slice_mut(0, 20))
     if e != 0 { fail Unreadable { code: e } }
     let facts = facts_of(i, f)
     if facts.bayer {
         let px = Vec.filled<u16>(facts.w * facts.h, 0)
         if LibRaw.rows(h, mut px.slice_mut(0, facts.w * facts.h), i[12], i[13], i[0], i[1]) != 0 { fail Unreadable {} }
-        return (if full { full_scene(px, facts, turn) } else { half_scene(px, facts, turn) }, move shot)
+        return bayer_scenes(px, facts, turn, full, move shot)
     }
-    let wh = Vec.filled<i32>(2, 0)
     let room = i[10].to_u64() * i[11].to_u64() * 3
+    let half = linear_scene(h, room, true, facts, turn)?
+    Loaded { half: move half, full: if full { .Some(linear_scene(h, room, false, facts, turn)?) } else { .None }, shot: move shot }
+}
+
+priv fn bayer_scenes(px: [u16], known: Facts, turn: u8, full: bool, move shot: Shot) -> Loaded needs { std.tasks.Tasks } {
+    let facts = known
+    facts.white = clip_point(px, facts)
+    shot.white = facts.white
+    shot.stated_white = known.white
+    let noise = noise_of(px, facts, tile_of(facts))
+    let half = half_scene(px, facts, turn)
+    half.noise = noise
+    if !full { return Loaded { half: move half, shot: move shot } }
+    let whole = full_scene(px, facts, turn)
+    whole.noise = noise
+    Loaded { half: move half, full: .Some(move whole), shot: move shot }
+}
+
+/// For sensors that aren't Bayer, LibRaw makes the picture.
+priv fn linear_scene(h: i64, room: u64, half: bool, facts: Facts, turn: u8) -> Scene needs { LibRaw, std.tasks.Tasks } fails { Unreadable } {
+    let wh = Vec.filled<i32>(2, 0)
     let rgb = Vec.filled<u16>(room, 0)
-    let n = LibRaw.linear(h, mut rgb.slice_mut(0, room), mut wh.slice_mut(0, 2), if full { 0 } else { 1 })
+    let n = LibRaw.linear(h, mut rgb.slice_mut(0, room), mut wh.slice_mut(0, 2), if half { 1 } else { 0 })
     if n < 0 || n.to_u64() > room * 2 { fail Unreadable { code: n.to_i32() } }
-    (rgb_scene(rgb, wh[0].to_u64(), wh[1].to_u64(), facts, turn), move shot)
+    let s = rgb_scene(rgb, wh[0].to_u64(), wh[1].to_u64(), facts, turn)
+    // Canon's reduced-size sRAW comes out whole either way.
+    if half && std.num.max(s.w, s.h) * 3 > std.num.max(facts.w, facts.h) * 2 { shrink(s, s.w / 2, s.h / 2) } else { move s }
+}
+
+/// Where the sensor really stops counting. Some models give up well before the largest number the file
+/// can hold, and treating that as white would turn blown highlights pink. It shows as a spike: many
+/// green readings of one value, few just below it, and hardly any above.
+@overflow(wrap)
+priv fn clip_point(px: [u16], f: Facts) -> f32 {
+    // Only 12 and 14 bit sensors. There's no room to look for a spike in less, and nothing here has more.
+    if f.white < 2048.0 || f.white > 16383.0 || f.w < 8 { return f.white }
+    let bins = Vec.filled<u32>(4096, 0)
+    let count = bins.slice_mut(0, 4096)
+    let n: u64 = 0
+    for y in 0..f.h / 7 {
+        let row = px[y * 7 * f.w..(y * 7 + 1) * f.w]
+        let x = if site(f.filters, 0, y * 7) == 1 { 0u64 } else { 1 }
+        while x < f.w { count[(row[x] >> 2).to_u64() & 4095] += 1; x += 4; n += 1 }
+    }
+    let top = std.f32.clamp(f.white, 0.0, 16383.0).to_u64() >> 2
+    let above: u64 = 0
+    let i = std.num.min(top + 8, 4090)
+    while i > top * 3 / 5 {
+        let here = (count[i] + count[i - 1] + count[i + 1]).to_u64()
+        if here > n / 2500 + 40 {
+            let below: u64 = 0
+            for k in 12..76u64 { below += count[i - k].to_u64() }
+            // The spike's own width is about four of these bins.
+            if here * 16 > below && here > above * 3 { return if i + 24 < top { ((i - 1) * 4).to_f32() } else { f.white } }
+            return f.white
+        }
+        above += count[i + 1].to_u64()
+        i -= 1
+    }
+    f.white
 }
 
 /// Measure black from the strips either side of the picture that light never reaches, one level for
@@ -92,8 +159,8 @@ pub fn load_scene(file: [u8], full: bool, decoder: Decoder) -> (Scene, Shot) nee
 priv fn masked_black(s: Sensor, mut i: Vec<i32>) -> bool {
     let top = i[15].to_u64()
     let end = top + i[17].to_u64()
-    let strips: [(u64, u64); 2] = [(2, i[14].to_u64()), (i[16].to_u64(), s.w)]
-    if end > s.h || strips[0].1 > s.w || strips[1].0 > s.w { return false }
+    let strips: [(u64, u64); 2] = [(i[18].to_u64(), i[14].to_u64()), (i[16].to_u64(), i[19].to_u64())]
+    if end > s.h || strips[0].1 > s.w || strips[1].1 > s.w { return false }
     let sum: [u64; 4] = [0, 0, 0, 0]
     let n: [u64; 4] = [0, 0, 0, 0]
     for y in top..end {

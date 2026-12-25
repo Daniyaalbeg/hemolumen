@@ -7,6 +7,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include "masked_border.h"
 
 // i[]: 0 width, 1 height, 2 flip, 3 kind (1 Bayer, 2 linear RGB), 4 filters, 5 white,
 //      6..9 black by position in the 2x2 tile, 10 raw width, 11 raw height,
@@ -33,6 +34,16 @@ int64_t lm_open(const uint8_t *file, uint64_t file_len, int32_t *i, float *f, ui
     return (int64_t)(intptr_t)r;
 }
 
+// LibRaw 0.22 looks for the black level in the wrong place in files from Canon's newest bodies (R6 Mark
+// III, PowerShot V1) and gets four unrelated numbers. Real ones are within a few units of each other.
+static int nonsense(const libraw_data_t *r) {
+    const libraw_colordata_t *c = &r->color;
+    if (strcmp(r->idata.make, "Canon")) return 0;
+    unsigned lo = c->cblack[0], hi = c->cblack[0];
+    for (int k = 1; k < 4; k++) { if (c->cblack[k] < lo) lo = c->cblack[k]; if (c->cblack[k] > hi) hi = c->cblack[k]; }
+    return c->black == 0 && c->cblack[4] == 0 && hi - lo > 24;
+}
+
 // Black and white levels, and where the picture starts: 12 left margin, 13 top margin.
 static void levels(libraw_data_t *r, int32_t *i) {
     const libraw_colordata_t *c = &r->color;
@@ -44,11 +55,23 @@ static void levels(libraw_data_t *r, int32_t *i) {
         if (rows && cols) b += c->cblack[6 + (y % rows) * cols + (x % cols)];
         i[6 + y * 2 + x] = (int32_t)b;
     }
+    if (nonsense(r) && r->sizes.left_margin >= 64 && r->rawdata.raw_image) {
+        // Measure it where no light falls: the outer half of the border left of the picture.
+        uint64_t sum[4] = {0}, n[4] = {0};
+        for (int y = r->sizes.top_margin; y < r->sizes.top_margin + r->sizes.height; y++)
+            for (int x = 2; x < r->sizes.left_margin / 2; x++) {
+                int k = ((y + r->sizes.top_margin) & 1) * 2 + ((x + r->sizes.left_margin) & 1);
+                sum[k] += r->rawdata.raw_image[(size_t)y * (r->sizes.raw_pitch / 2) + x]; n[k]++;
+            }
+        for (int k = 0; k < 4; k++) if (n[k]) i[6 + k] = (int32_t)(sum[k] / n[k]);
+    }
     i[12] = r->sizes.left_margin; i[13] = r->sizes.top_margin;
     // Trim to the camera's own crop when it is just a border, so that the RAW lines up with the
     // camera's JPEG. Offsets stay even to keep the colour pattern in step.
     const libraw_raw_inset_crop_t *c0 = &r->sizes.raw_inset_crops[0];
     int x = ((int)c0->cleft - i[12]) & ~1, y = ((int)c0->ctop - i[13]) & ~1;
+    // Some a7R IV files give a left edge of 0 for a crop that is in the middle.
+    if (c0->cleft == 0 && c0->ctop > 0 && i[0] > c0->cwidth) x = ((i[0] - c0->cwidth) / 2) & ~1;
     if (c0->cwidth && c0->cheight && c0->cleft != 0xffff && c0->ctop != 0xffff && x >= 0 && y >= 0 &&
         x + c0->cwidth <= i[0] && y + c0->cheight <= i[1] && c0->cwidth * 100 >= i[0] * 94 && c0->cheight * 100 >= i[1] * 94) {
         i[12] += x; i[13] += y; i[0] = c0->cwidth; i[1] = c0->cheight;
@@ -57,21 +80,20 @@ static void levels(libraw_data_t *r, int32_t *i) {
 
 // The levels as the file's tables give them, before unpacking. Returns 1 when the camera doesn't
 // record a black level, as Canon's older ones don't: it is then measured from the sensor's masked
-// border, for which 14 is where the strip left of the picture ends, 16 where the strip right of it
-// begins, 15 the first row and 17 the number of rows. Some models leak light into the cells beside
-// the picture, so LibRaw lists how far to stay away from it. Negative for a layout not handled here.
+// border, from the strips left of the picture (columns 18 to 14) and right of it (16 to 19), for 17
+// rows from row 15. Negative for a layout not handled here.
 int32_t lm_levels(int64_t h, int32_t *i) {
     libraw_data_t *r = (libraw_data_t *)(intptr_t)h;
     const libraw_image_sizes_t *s = &r->sizes;
     levels(r, i);
     if (i[5] <= 0) return -1;
-    if (i[6] > 0) return 0;
-    const int (*m)[4] = s->mask;
-    if (m[0][1] || m[0][3] > 0 || m[1][1] || m[1][3]) return -1;
-    i[14] = s->left_margin - 2 + m[0][3]; i[16] = s->left_margin + s->width + 2;
-    if (i[14] < 2) i[14] = 2;
-    if (i[16] > s->raw_width) i[16] = s->raw_width;
     i[15] = s->top_margin; i[17] = s->height;
+    if (nonsense(r) && s->left_margin >= 64) {
+        i[18] = 2; i[14] = s->left_margin / 2; i[16] = i[19] = s->raw_width;
+        return 1;
+    }
+    if (i[6] > 0) return 0;
+    if (!masked_border(s, i)) return -1;
     return s->top_margin + s->height > s->raw_height ? -1 : 1;
 }
 

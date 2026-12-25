@@ -7,7 +7,7 @@ namespace hemolumen
 priv const NOBODY: u64 = 0xffffffffffffffff
 
 /// A developed RAW held for editing.
-priv struct Raw { photo: u64 = NOBODY, turns: u64 = 0, scene: Scene = Scene {}, base: f32 = 1.0, shot: Shot = Shot {} }
+priv struct Raw { photo: u64 = NOBODY, turns: u64 = 0, lens: Fix = .Camera, scene: Scene = Scene {}, base: f32 = 1.0, shot: Shot = Shot {} }
 
 /// What a prepared scene was made from.
 @derive(Copy, Eq)
@@ -24,14 +24,22 @@ pub struct Eye {
     /// it was made from changes, which moving a colour slider doesn't.
     plain: Scene = Scene {}
     plain_for: Cut = Cut {}
+    /// That with its noise taken out.
+    quiet: Scene = Scene {}
+    quiet_for: Option<Calm> = .None
     fit: Scene = Scene {}
     fit_for: Option<Edge> = .None
     /// The photo leaning on its sheet, while you crop.
     sheet: Scene = Scene {}
-    /// The part on screen when zoomed in, sharpened, and what it was made from.
+    /// The part on screen when zoomed in, finished but for its colours, and what it was made from.
     close: Scene = Scene {}
     close_for: Cut = Cut {}
     close_edge: Edge = Edge {}
+    close_calm: Calm = Calm {}
+    /// The same before sharpening, with a margin around it, and where that starts.
+    near: Scene = Scene {}
+    near_for: Cut = Cut {}
+    near_calm: Calm = Calm {}
     /// A photo whose full-size RAW couldn't be read.
     no_full: u64 = NOBODY
     flips: Vec<Kept> = []
@@ -144,7 +152,7 @@ priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, move sent: Sent) needs
             if kind is .Quick { grow_cell(mut a, photo) }
             if a.current() is .Some(i) && i == photo && e.grade == 0 { a.redraw = true }
         }
-        .Developed { photo, id, turns, full, scene, base, shot, took } => {
+        .Developed { photo, id, turns, lens, full, scene, base, shot, took } => {
             a.took_ns = took
             if photo >= a.photos.len() { return }
             identify(mut a, mut e, photo, id)
@@ -152,9 +160,10 @@ priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, move sent: Sent) needs
             a.shot = shot.clone()
             e.plain_for = Cut {}
             e.close_for = Cut {}
-            if full { e.full = Raw { photo, turns, scene: move scene, base, shot: move shot } }
+            e.near_for = Cut {}
+            if full { e.full = Raw { photo, turns, lens, scene: move scene, base, shot: move shot } }
             else {
-                e.half = Raw { photo, turns, scene: move scene, base, shot: move shot }
+                e.half = Raw { photo, turns, lens, scene: move scene, base, shot: move shot }
             }
             a.redraw = true
         }
@@ -241,12 +250,12 @@ priv fn plan(a: App, e: Eye, now: u64) -> Vec<Job> {
     }
     let edit = a.photos[i].work.edit
     let still = now - a.moved_ns > 180000000
-    let raw = e.half.photo == i && e.half.turns == edit.turns
+    let raw = e.half.photo == i && e.half.turns == edit.turns && e.half.lens == edit.lens
     if !raw { want_flip(mut to, a, e, a.at) }
     for n in 1..5u64 { want_flip(mut to, a, e, beside(a, n, true)) }
     want_flip(mut to, a, e, beside(a, 1, false))
     if still && !raw { want(mut to, a, .Half, i, 0, 0) }
-    let full = e.full.photo == i && e.full.turns == edit.turns
+    let full = e.full.photo == i && e.full.turns == edit.turns && e.full.lens == edit.lens
     if !full && e.no_full != i && (a.zoomed || still && raw && !a.cropping && small(a, e.half.scene, edit.crop)) { want(mut to, a, .Full, i, 0, 0) }
     if still && raw && a.looks_for != i { want(mut to, a, .Looks, i, 0, 0) }
     let (from, end) = a.strip_view()
@@ -332,6 +341,7 @@ priv fn prepare(mut a: App, mut e: Eye, i: u64, c: Crop, full: bool) needs { std
     let now = Cut { photo: i, full, crop: c, w: sw, h: sh }
     if e.plain_for == now { return }
     e.plain_for = now
+    e.quiet_for = .None
     e.fit_for = .None
     let (rw, rh) = if full { (e.full.scene.w, e.full.scene.h) } else { (e.half.scene.w, e.half.scene.h) }
     let (kw, kh) = c.size(rw, rh)
@@ -350,20 +360,29 @@ priv fn prepare(mut a: App, mut e: Eye, i: u64, c: Crop, full: bool) needs { std
     e.plain = if kw == w && kh == h { move kept } else { shrink(kept, w, h) }
 }
 
+/// Take the noise out of the window-size picture, unless that has been done.
+priv fn settle_noise(mut e: Eye, c: Calm) needs { std.tasks.Tasks } {
+    if e.quiet_for is .Some(was) { if was == c { return } }
+    e.quiet = calm(e.plain, e.plain.noise, c, 0, 0, e.plain.w, e.plain.h)
+    e.quiet_for = .Some(c)
+    e.fit_for = .None
+}
+
 /// The whole photo, leaning as asked, for the frame to be drawn over.
 priv fn paint_sheet(mut a: App, mut e: Eye, mut sh: ui.Window, i: u64, edit: Edit) needs { ui.WindowHost, std.tasks.Tasks } {
     a.can_frame(e.half.scene.w.to_f32() / e.half.scene.h.to_f32())
     // `can_frame` may have been the first to know the photo's shape, but it never changes the edit.
     prepare(mut a, mut e, i, Crop {}, false)
+    settle_noise(mut e, edit.calm(e.half.scene.w.to_f32() * 2.0 / e.plain.w.to_f32()))
     let (uw, uh) = a.sheet()
     let k = a.sheet_scale() * a.scale
     let w = std.num.max(std.f32.round(uw * k).to_u64(), 1)
     let h = std.num.max(std.f32.round(uh * k).to_u64(), 1)
-    let r = recipe(edit, e.plain.cam, e.plain.white, e.half.base)
+    let r = recipe(edit, e.quiet.cam, e.quiet.white, e.half.base)
     let (l, t, fw, fh) = a.frame()
     r.part = .Some([w.to_f32() * -0.5 - l * a.scale, h.to_f32() * -0.5 - t * a.scale, fw * a.scale, fh * a.scale])
-    let ph = e.plain.h.to_f32()
-    e.sheet = lay(e.plain, edit.crop.angle, e.plain.w.to_f32() * 0.5, ph * 0.5, k / ph, w.to_f32() * -0.5, h.to_f32() * -0.5, w, h)
+    let ph = e.quiet.h.to_f32()
+    e.sheet = lay(e.quiet, edit.crop.angle, e.quiet.w.to_f32() * 0.5, ph * 0.5, k / ph, w.to_f32() * -0.5, h.to_f32() * -0.5, w, h)
     render(e.sheet, r, mut e.out)
     if edit.crop.angle != 0.0 { blank_outside(e.sheet, 0x16, mut e.out) }
     e.holds = .None
@@ -372,6 +391,73 @@ priv fn paint_sheet(mut a: App, mut e: Eye, mut sh: ui.Window, i: u64, edit: Edi
     a.image = e.screen
     a.image_w = w.to_f32() / a.scale
     a.image_h = h.to_f32() / a.scale
+}
+
+/// Finish the part of the photo that is on screen when zoomed in. Moving about reuses what was there
+/// and only works out the strips that have come into view.
+priv fn zoom_in(mut e: Eye, now: Cut, edge: Edge, calmer: Calm, base: f32, kw: u64, kh: u64) needs { std.tasks.Tasks } {
+    let was = e.close_for
+    let same = Cut { x: now.x, y: now.y, ..was } == now && e.close_edge == edge && e.close_calm == calmer
+    let dx = if now.x > was.x { now.x - was.x } else { was.x - now.x }
+    let dy = if now.y > was.y { now.y - was.y } else { was.y - now.y }
+    if same && dx < now.w / 2 && dy < now.h / 2 {
+        let out = Scene { w: now.w, h: now.h, px: Vec.filled<f16>(now.w * now.h * 4, 0.0), cam: e.close.cam, white: e.close.white, noise: e.close.noise }
+        let x0 = std.num.max(now.x, was.x) - now.x
+        let y0 = std.num.max(now.y, was.y) - now.y
+        put_part(mut out, x0, y0, e.close, std.num.max(now.x, was.x) - was.x, std.num.max(now.y, was.y) - was.y, now.w - dx, now.h - dy)
+        // A strip down one side, and one along the top or bottom.
+        if dx > 0 {
+            let at = if x0 > 0 { 0 } else { now.w - dx }
+            put_part(mut out, at, 0, finish_part(e, now, edge, calmer, base, kw, kh, now.x + at, now.y, dx, now.h), 0, 0, dx, now.h)
+        }
+        if dy > 0 {
+            let at = if y0 > 0 { 0 } else { now.h - dy }
+            put_part(mut out, 0, at, finish_part(e, now, edge, calmer, base, kw, kh, now.x, now.y + at, now.w, dy), 0, 0, now.w, dy)
+        }
+        e.close = move out
+    } else {
+        // Sharpening looks past the edges of what's on screen, and taking out noise further still.
+        let m = Edge { amount: 100.0, radius: 3.0 }.margin()
+        let (x0, y0, w, h) = widened(now.x, now.y, now.w, now.h, m, kw, kh)
+        if e.near_for != now || e.near_calm != calmer {
+            e.near = quiet_part(e, now, calmer, kw, kh, x0, y0, w, h)
+            e.near_for = now
+            e.near_calm = calmer
+        }
+        e.close = sharpen(e.near, edge, base, now.x - x0, now.y - y0, now.w, now.h)
+    }
+    e.close_for = now
+    e.close_edge = edge
+    e.close_calm = calmer
+}
+
+/// A rectangle with `m` pixels more on every side, as far as the photo goes.
+priv fn widened(x: u64, y: u64, w: u64, h: u64, m: u64, kw: u64, kh: u64) -> (u64, u64, u64, u64) {
+    let x0 = if x > m { x - m } else { 0 }
+    let y0 = if y > m { y - m } else { 0 }
+    (x0, y0, std.num.min(x + w + m, kw) - x0, std.num.min(y + h + m, kh) - y0)
+}
+
+/// A rectangle of the kept part, without its noise.
+priv fn quiet_part(e: Eye, now: Cut, calmer: Calm, kw: u64, kh: u64, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    let (x0, y0, cw, ch) = widened(x, y, w, h, calmer.margin(), kw, kh)
+    let raw = if now.full { cut(e.full.scene, now.crop, x0, y0, cw, ch) } else { cut(e.half.scene, now.crop, x0, y0, cw, ch) }
+    calm(raw, raw.noise, calmer, x - x0, y - y0, w, h)
+}
+
+/// And sharpened.
+priv fn finish_part(e: Eye, now: Cut, edge: Edge, calmer: Calm, base: f32, kw: u64, kh: u64, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    let (x0, y0, cw, ch) = widened(x, y, w, h, edge.margin(), kw, kh)
+    sharpen(quiet_part(e, now, calmer, kw, kh, x0, y0, cw, ch), edge, base, x - x0, y - y0, w, h)
+}
+
+/// Copy a rectangle of one picture into another.
+priv fn put_part(mut to: Scene, x: u64, y: u64, from: Scene, fx: u64, fy: u64, w: u64, h: u64) {
+    for r in 0..h {
+        let at = ((y + r) * to.w + x) * 4
+        let src = ((fy + r) * from.w + fx) * 4
+        let _ = std.slice.copy_from(mut to.px.slice_mut(at, at + w * 4), from.px.view_of()[src..src + w * 4])
+    }
 }
 
 priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { ui.WindowHost, std.tasks.Tasks } {
@@ -388,11 +474,13 @@ priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { ui.WindowHost, 
         e.full = Raw {}
         e.plain_for = Cut {}
         e.close_for = Cut {}
+        e.near_for = Cut {}
     }
     let c = edit.crop
     let (sw, shh) = a.stage_px()
     let half = e.half.photo == i && e.half.turns == real.turns
-    let full = e.full.photo == i && e.full.turns == real.turns
+    // With another lens setting, what's there stays up until the RAW has been read again.
+    let full = e.full.photo == i && e.full.turns == real.turns && e.full.lens == e.half.lens
 
     if a.cropping && half { paint_sheet(mut a, mut e, mut sh, i, edit); return }
     if a.zoomed && (full || half) {
@@ -409,19 +497,9 @@ priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { ui.WindowHost, 
         let y = std.num.min(((a.zy - hy) * kh.to_f32()).to_u64(), kh - vh)
         let base = if full { e.full.base } else { e.half.base }
         let edge = edit.edge(1.0 / times.to_f32())
+        let calmer = edit.calm(times.to_f32())
         let now = Cut { photo: i, full, crop: c, x, y, w: vw, h: vh }
-        if e.close_for != now || e.close_edge != edge {
-            // Sharpening looks past the edges of what's on screen.
-            let m = edge.margin()
-            let x0 = if x > m { x - m } else { 0 }
-            let y0 = if y > m { y - m } else { 0 }
-            let w = std.num.min(x + vw + m, kw) - x0
-            let h = std.num.min(y + vh + m, kh) - y0
-            let near = if full { cut(e.full.scene, c, x0, y0, w, h) } else { cut(e.half.scene, c, x0, y0, w, h) }
-            e.close = if edge.idle() { move near } else { sharpen(near, edge, base, x - x0, y - y0, vw, vh) }
-            e.close_for = now
-            e.close_edge = edge
-        }
+        if e.close_for != now || e.close_edge != edge || e.close_calm != calmer { zoom_in(mut e, now, edge, calmer, base, kw, kh) }
         let r = recipe(edit, e.close.cam, e.close.white, base)
         r.part = .Some([x.to_f32(), y.to_f32(), kw.to_f32(), kh.to_f32()])
         render(e.close, r, mut e.out)
@@ -440,12 +518,13 @@ priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { ui.WindowHost, 
         let base = if from_full { e.full.base } else { e.half.base }
         let (kw, _) = if from_full { c.size(e.full.scene.w, 1) } else { c.size(e.half.scene.w * 2, 1) }
         let edge = edit.edge(e.plain.w.to_f32() / kw.to_f32())
+        settle_noise(mut e, edit.calm(kw.to_f32() / e.plain.w.to_f32()))
         if !(e.fit_for is .Some(was) && was == edge) {
-            if !edge.idle() { e.fit = sharpen(e.plain, edge, base, 0, 0, e.plain.w, e.plain.h) }
+            if !edge.idle() { e.fit = sharpen(e.quiet, edge, base, 0, 0, e.quiet.w, e.quiet.h) }
             e.fit_for = .Some(edge)
         }
         let r = recipe(edit, e.plain.cam, e.plain.white, base)
-        if edge.idle() { render(e.plain, r, mut e.out) } else { render(e.fit, r, mut e.out) }
+        if edge.idle() { render(e.quiet, r, mut e.out) } else { render(e.fit, r, mut e.out) }
         let (w, h) = staged(a, e.plain.w.to_f32(), e.plain.h.to_f32())
         let fw = e.plain.w
         let fh = e.plain.h
@@ -546,11 +625,15 @@ priv fn open_folder(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Sh
     e.full = Raw {}
     e.plain = Scene {}
     e.plain_for = Cut {}
+    e.quiet = Scene {}
+    e.quiet_for = .None
     e.fit = Scene {}
     e.fit_for = .None
     e.sheet = Scene {}
     e.close = Scene {}
     e.close_for = Cut {}
+    e.near = Scene {}
+    e.near_for = Cut {}
     e.no_full = NOBODY
     e.holds = .None
     e.no_quick.clear()
@@ -673,10 +756,10 @@ pub fn window_loop(start: str, tour: Option<str>, desk: std.sync.Shared<std.sync
         let t1 = std.perf.now_ns()
         if a.redraw { let _ = r.with_window(WINDOW) { mut sh => paint(mut a, mut e, mut sh) }; if touring { e.took[1].push(std.perf.now_ns() - t1) } }
         let t2 = std.perf.now_ns()
-        if a.again { a.again = false; e.half = Raw {}; e.full = Raw {}; e.plain_for = Cut {}; e.close_for = Cut {}; a.replan = true }
+        if a.again { a.again = false; e.half = Raw {}; e.full = Raw {}; e.plain_for = Cut {}; e.close_for = Cut {}; e.near_for = Cut {}; a.replan = true }
         if a.replan {
             a.replan = false
-            a.sharp = a.current() is .Some(i) && (a.photos[i].broken || e.half.photo == i && a.looks_for == i)
+            a.sharp = a.current() is .Some(i) && (a.photos[i].broken || e.half.photo == i && e.half.lens == a.photos[i].work.edit.lens && a.looks_for == i)
             let _ = r.with_window(WINDOW) { mut sh => tidy(mut a, mut e, mut sh) }
             let jobs = plan(a, e, std.perf.now_ns())
             let some = jobs.len() > 0

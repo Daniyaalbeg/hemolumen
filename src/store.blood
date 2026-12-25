@@ -84,6 +84,7 @@ pub fn write_line(mut out: std.bytes.Bytes, at: str, w: Work) {
     for p in PARAMS { put(mut out, p.key, param(w.edit, p.id), param(usual, p.id)) }
     put(mut out, "look", w.edit.look.to_f32(), 0.0)
     put(mut out, "turns", w.edit.turns.to_f32(), 0.0)
+    put(mut out, "lens", match w.edit.lens { .Camera => 0.0, .Always => 1.0, .Never => 2.0 }, 0.0)
     for k in 0..3u64 {
         put(mut out, "wh$k", w.edit.wheels[k].hue, 0.0)
         put(mut out, "wa$k", w.edit.wheels[k].amount, 0.0)
@@ -117,6 +118,7 @@ pub fn read_line(line: str) -> Option<(str, Work)> {
         if name == "cs" { w.edit.crop.shape = v }
         if name == "look" { w.edit.look = std.num.min(v.to_u64(), LOOKS.len() - 1) }
         if name == "turns" { w.edit.turns = v.to_u64() % 4 }
+        if name == "lens" { w.edit.lens = if v == 1.0 { .Always } else if v == 2.0 { .Never } else { .Camera } }
     }
     // A frame that makes no sense is no frame.
     let c = w.edit.crop
@@ -142,7 +144,7 @@ pub struct Param { pub id: u64, pub key: str, pub name: str, pub low: f32 = -100
 /// The straightening slider.
 pub const ANGLE: u64 = 43
 
-pub const PARAMS: [Param; 44] = [
+pub const PARAMS: [Param; 46] = [
     Param { id: 0, key: "exposure", name: "Exposure", low: -5.0, high: 5.0, decimals: 2 }
     Param { id: 1, key: "contrast", name: "Contrast" }
     Param { id: 2, key: "highlights", name: "Highlights" }
@@ -187,6 +189,8 @@ pub const PARAMS: [Param; 44] = [
     Param { id: 41, key: "radius", name: "Radius", low: 0.5, high: 3.0, usual: 1.0, decimals: 1 }
     Param { id: 42, key: "masking", name: "Edges only", low: 0.0, usual: 25.0 }
     Param { id: 43, key: "angle", name: "Straighten", low: -20.0, high: 20.0, decimals: 1 }
+    Param { id: 44, key: "noise", name: "Noise", low: 0.0, usual: 40.0 }
+    Param { id: 45, key: "speckle", name: "Color noise", low: 0.0, usual: 50.0 }
 ]
 
 pub fn param(e: Edit, id: u64) -> f32 {
@@ -201,6 +205,8 @@ pub fn param(e: Edit, id: u64) -> f32 {
         41 => e.radius
         42 => e.masking
         43 => e.crop.angle
+        44 => e.noise
+        45 => e.color_noise
         _ => 0.0
     }
 }
@@ -230,6 +236,8 @@ pub fn set_param(mut e: Edit, id: u64, to: f32) {
         41 => e.radius = v
         42 => e.masking = v
         43 => e.crop.angle = v
+        44 => e.noise = v
+        45 => e.color_noise = v
         _ => ()
     }
 }

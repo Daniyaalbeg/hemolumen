@@ -27,6 +27,7 @@ pub struct Scene {
     pub cam: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
     /// The brightest neutral the file can hold, after highlight recovery.
     pub white: f32 = 1.0
+    pub noise: Noise = Noise {}
 }
 
 /// The colour (0 red, 1 green, 2 blue) at a sensor position.
@@ -65,6 +66,20 @@ priv fn recover(r: f32, g: f32, b: f32, limit: f32) -> simd<f32, 4> {
     let top = std.f32.max(r2, b2)
     let pull = if top > lo { k } else { 0.0 }
     std.simd.f32x4.from_array([r2 + (std.f32.min(r2, lo * 1.15) - r2) * pull, lo, b2 + (std.f32.min(b2, lo * 1.15) - b2) * pull, 1.0])
+}
+
+/// The noise in a photo, measured from its sensor values.
+priv fn noise_of(raw: [u16], f: Facts, t: Tile) -> Noise needs { std.tasks.Tasks } {
+    let out = Noise {}
+    for k in 0..4u64 {
+        let c = t.c[k]
+        let (slope, floor) = measure(raw, Grid { start: (k >> 1) * f.w + (k & 1), across: 2, down: f.w * 2, w: f.w / 2, h: f.h / 2, black: t.black[k], gain: t.gain[k] })
+        // Green is read twice in every tile.
+        let share: f32 = if c == 1 { 0.5 } else { 1.0 }
+        out.slope[c] += slope * share
+        out.floor[c] += floor * share
+    }
+    out
 }
 
 /// EXIF orientation from LibRaw's flip code.
@@ -113,6 +128,9 @@ priv fn half_rows(raw: [u16], rw: u64, sw: u64, sh: u64, t: Tile, turn: u8, w: u
         }
     }
 }
+
+// Noise takes dark pixels below zero as often as above. Those stay as they are until the end: cutting
+// one colour off at zero would brighten it, and tint the shadows.
 
 /// Full size, for 1:1 viewing and export. Malvar's 5x5 filters fill in the two colours each site
 /// didn't record, steered by the detail in the one it did.
@@ -176,7 +194,7 @@ priv fn full_rows(s: [f32], w: u64, h: u64, t: Tile, turn: u8, ow: u64, y0: u64,
                 rgb[1] = (c * 4.0 + (e1 + n1) * 2.0 - e2 - n2) * 0.125
                 rgb[2 - here] = (c * 6.0 + d * 2.0 - (e2 + n2) * 1.5) * 0.125
             }
-            std.simd.f16x4.store_slice(recover(rgb[0], std.f32.max(rgb[1], 0.0), rgb[2], t.limit).to_f16(), mut out, (r * ow + ox) * 4)
+            std.simd.f16x4.store_slice(recover(rgb[0], rgb[1], rgb[2], t.limit).to_f16(), mut out, (r * ow + ox) * 4)
         }
     }
 }
@@ -199,7 +217,15 @@ pub fn rgb_scene(rgb: [u16], w0: u64, h0: u64, f: Facts, turn: u8) -> Scene need
             }
         }
     }
-    Scene { w, h, px: move px, cam: f.cam, white: limit }
+    // Three separate pictures woven together, each with its own noise.
+    let noise = Noise {}
+    for c in 0..3u64 {
+        let (slope, floor) = measure(rgb, Grid { start: c, across: 3, down: w0 * 3, w: w0, h: h0, black: 0.0, gain: k[c] })
+        // Filling in the missing colours has smoothed it already.
+        noise.slope[c] = slope * 1.6
+        noise.floor[c] = floor * 1.6
+    }
+    Scene { w, h, px: move px, cam: f.cam, white: limit, noise }
 }
 
 /// Shrink a scene to `w` by `h`, averaging in linear light the way a lens would.
@@ -216,7 +242,7 @@ pub fn shrink(s: Scene, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
             shrink_row(src, sw, across.view_of(), down[i * 8 + r], mut line, mut rows[r * w * 4..(r + 1) * w * 4])
         }
     }
-    Scene { w, h, px: move px, cam: s.cam, white: s.white }
+    Scene { w, h, px: move px, cam: s.cam, white: s.white, noise: s.noise }
 }
 
 /// The source pixels one output pixel covers, with the share of the first and the last.

@@ -64,16 +64,17 @@ priv fn sample_rows(src: [u8], sw: u64, sh: u64, turn: u8, w: u64, h: u64, y0: u
     // Positions in 1/256ths of a source pixel.
     let side = turn == 6 || turn == 8
     let (uw, uh) = if side { (sh, sw) } else { (sw, sh) }
-    let kx = uw * 256 / w
-    let ky = uh * 256 / h
+    // The steps between them are kept finer than that, or the error would add up across the picture.
+    let kx = (uw << 24) / w
+    let ky = (uh << 24) / h
     for r in 0..out.len() / (w * 4) {
-        let fy = (y0 + r) * ky + ky / 2
+        let fy = ((y0 + r) * ky + ky / 2) >> 16
         let vy = if fy > 128 { fy - 128 } else { 0 }
         let ay = std.num.min(vy >> 8, uh - 1)
         let by = std.num.min(ay + 1, uh - 1)
         let ty = vy & 255
         for x in 0..w {
-            let fx = x * kx + kx / 2
+            let fx = (x * kx + kx / 2) >> 16
             let vx = if fx > 128 { fx - 128 } else { 0 }
             let ax = std.num.min(vx >> 8, uw - 1)
             let bx = std.num.min(ax + 1, uw - 1)
@@ -129,7 +130,7 @@ pub fn crop(s: Scene, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks
             let _ = std.slice.copy_from(mut rows[r * cw * 4..(r + 1) * cw * 4], src[at..at + cw * 4])
         }
     }
-    Scene { w: cw, h: ch, px: move out, cam: s.cam, white: s.white }
+    Scene { w: cw, h: ch, px: move out, cam: s.cam, white: s.white, noise: s.noise }
 }
 
 pub const HISTO_W: u64 = 512

@@ -45,7 +45,7 @@ pub struct Sent { pub round: u64, pub done: Done }
 pub enum Done {
     Found { photos: Vec<str>, last: bool }
     Pic { kind: Kind, photo: u64, id: u64, edit: Edit, pic: Pic }
-    Developed { photo: u64, id: u64, turns: u64, full: bool, scene: Scene, base: f32, shot: Shot, took: u64 }
+    Developed { photo: u64, id: u64, turns: u64, lens: Fix, full: bool, scene: Scene, base: f32, shot: Shot, took: u64 }
     Looks { photo: u64, edit: Edit, pics: Vec<Pic> }
     Exported { path: str, ok: bool }
     Failed { kind: Kind, photo: u64 }
@@ -210,7 +210,7 @@ priv fn camera_pic(fd: std.os.Fd, mut h: Head, edge: u32, least: u32, turns: u64
     if move got is .Some(img) { settle(move img, add_turns(h.tables.turn, turns), w, hh) } else { Pic {} }
 }
 
-priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, image.Error, Unreadable } {
+pub fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, image.Error, Unreadable } {
     let fd = std.sys.Fs.open(job.path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let head = read_head(fd)?
@@ -222,7 +222,7 @@ priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.
             let pic = if head.tables.pick(1) is .Some(j) && j.w > 0 && j.w <= 700 { camera_pic(fd, mut head, 1, 1, turns, job.w, job.h)? } else { Pic {} }
             if pic.w == 0 { fail Unreadable {} }
             trim_bars(mut pic)
-            if !job.edit.crop.whole() { pic = framed(pic, job.edit.as_shot()) }
+            if !job.edit.crop.whole() { pic = framed(pic, job.edit.as_shot(), Lens {}) }
             .Pic { kind: job.kind, photo, id, edit: job.edit, pic: move pic }
         }
         .Thumb | .Flip => {
@@ -243,14 +243,17 @@ priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.
                 let s = cut(shrink(scene, w, h), c, 0, 0, kw, kh)
                 pic = Pic { w: s.w, h: s.h }
                 render(s, recipe(job.edit, s.cam, s.white, base), mut pic.px)
-            } else if !job.edit.untouched() || !c.whole() { pic = framed(pic, job.edit) }
+            } else {
+                let lens = if job.edit.lens is .Always { preview_lens(fd, head, pic)? } else { Lens {} }
+                if !job.edit.untouched() || !c.whole() || !lens.idle() { pic = framed(pic, job.edit, lens) }
+            }
             .Pic { kind: job.kind, photo, id, edit: job.edit, pic: move pic }
         }
         .Half | .Full => {
             let full = job.kind is .Full
             let t0 = std.perf.now_ns()
             let (scene, base, shot) = develop_raw(fd, mut head, job.edit, full, decoder)?
-            .Developed { photo, id, turns, full, scene: move scene, base, shot: move shot, took: std.perf.now_ns() - t0 }
+            .Developed { photo, id, turns, lens: job.edit.lens, full, scene: move scene, base, shot: move shot, took: std.perf.now_ns() - t0 }
         }
         .Looks => {
             let pic = camera_pic(fd, mut head, 400, 400, turns, LOOK_W, LOOK_H)?
@@ -268,6 +271,7 @@ priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.
             let (scene, base, _) = develop_raw(fd, mut head, job.edit, true, decoder)?
             let c = job.edit.crop
             if !c.whole() { let (w, h) = c.size(scene.w, scene.h); scene = cut(scene, c, 0, 0, w, h) }
+            scene = calm(scene, scene.noise, job.edit.calm(1.0), 0, 0, scene.w, scene.h)
             let k = job.edit.edge(1.0)
             if !k.idle() { scene = sharpen(scene, k, base, 0, 0, scene.w, scene.h) }
             let px: Vec<u8> = []
@@ -280,27 +284,76 @@ priv fn act(job: Job, decoder: Decoder) -> Done needs { std.sys.Fs, LibRaw, std.
 }
 
 /// The camera's picture with an edit's crop and colours. It isn't sharpened: the camera has done that.
-priv fn framed(p: Pic, e: Edit) -> Pic needs { std.tasks.Tasks } {
+priv fn framed(p: Pic, e: Edit, lens: Lens) -> Pic needs { std.tasks.Tasks } {
     let c = e.crop.onto(p.w.to_f32() / std.num.max(p.h, 1).to_f32())
     let s = jpeg_scene(p)
+    if !lens.idle() { s = correct(s, lens) }
     if !c.whole() { let (w, h) = c.size(s.w, s.h); s = cut(s, c, 0, 0, w, h) }
     let out = Pic { w: s.w, h: s.h }
     render(s, recipe(e, s.cam, s.white, 1.0), mut out.px)
     out
 }
 
-/// Decode the RAW itself, turned as asked, with the exposure that matches the camera's JPEG.
+/// What the camera's JPEG lacks when you want the lens corrected and the camera didn't do it.
+priv fn preview_lens(fd: std.os.Fd, h: Head, pic: Pic) -> Lens needs { std.sys.Fs } fails { std.sys.IoError } {
+    // In a CR3 the numbers are near the end of the file. In the others they are among its first tables.
+    let (at, len) = if be32(h.bytes, 4) == 0x66747970 { timed_block(h.bytes, h.total) } else { (0u64, 0u64) }
+    let glass = if at != 0 && at < h.total && len <= h.total - at { read_timed_glass(std.sys.Fs.read_exact_at(fd, at, len)?) } else { read_glass(h.bytes, 0, 0) }
+    if move glass is .Some(g) { if g.jpeg_needs(.Always) { return g.fixing_jpeg(pic.w.to_f32() / std.num.max(pic.h, 1).to_f32()) } }
+    Lens {}
+}
+
+/// Decode the RAW itself, turned as asked, with its lens undone and the exposure that matches the
+/// camera's JPEG. All that is worked out from the half-size picture, whichever size is wanted, so that
+/// the two are framed and lit alike.
 priv fn develop_raw(fd: std.os.Fd, mut head: Head, e: Edit, full: bool, decoder: Decoder) -> (Scene, f32, Shot) needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
-    let (scene, shot) = load_scene(std.sys.Fs.read_exact_at(fd, 0, head.total)?, full, decoder)?
-    if e.turns != 0 { scene = turned(move scene, e.turns) }
-    // Compare small copies, so that the half-size and full versions agree.
+    let file = std.sys.Fs.read_exact_at(fd, 0, head.total)?
+    let got = load_scenes(file, full, decoder)?
+    let shot = move got.shot
+    let half = move got.half
+    let whole = move got.full
+    if e.turns != 0 { half = turned(move half, e.turns) }
     let base: f32 = 1.0
     let pic = camera_pic(fd, mut head, 400, 400, e.turns, 600, 600)?
-    if pic.w > 0 {
-        let (w, h) = fit_in(scene.w, scene.h, 600, 600)
-        base = match_exposure(shrink(scene, w, h), pic)
+    let glass = glass_of(file, half, fd, mut head, e.turns)?
+    let seen = framing(glass, half, pic)
+    if seen.kept < 1.0 { half = without_border(half, seen.kept) }
+    let (w, h) = fit_in(half.w, half.h, 600, 600)
+    let small = shrink(half, w, h)
+    let lens = Lens {}
+    if !(e.lens is .Never) {
+        if glass is .Some(g) {
+            shot.lens_data = g.words()
+            shot.zoom = seen.zoom
+            lens = g.fixing(e.lens, seen.zoom, half.w.to_f32() / half.h.to_f32())
+        }
     }
-    (move scene, base, move shot)
+    if !lens.idle() { small = correct(small, lens) }
+    if pic.w > 0 { base = match_exposure(small, pic) }
+    if move whole is .Some(big) {
+        half = Scene {}
+        let s = if e.turns != 0 { turned(move big, e.turns) } else { move big }
+        if seen.kept < 1.0 { s = without_border(s, seen.kept) }
+        return (if lens.idle() { move s } else { correct(s, lens) }, base, move shot)
+    }
+    (if lens.idle() { move half } else { correct(half, lens) }, base, move shot)
+}
+
+/// The middle of a scene. Leaving out the border that the camera leaves out of its JPEG makes the two
+/// line up.
+priv fn without_border(s: Scene, kept: f32) -> Scene needs { std.tasks.Tasks } {
+    let w = std.f32.round(s.w.to_f32() * kept).to_u64()
+    let h = std.f32.round(s.h.to_f32() * kept).to_u64()
+    crop(s, (s.w - w) / 2, (s.h - h) / 2, w, h)
+}
+
+/// What to correct a photo's lens by: its own numbers, or else what can be seen from the JPEG.
+priv fn glass_of(file: [u8], half: Scene, fd: std.os.Fd, mut head: Head, turns: u64) -> Option<Glass> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if read_glass(file, half.w * 2, half.h * 2) is .Some(g) { return .Some(g.clone()) }
+    if lens_unknown(file) { return .None }
+    let larger = camera_pic(fd, mut head, 900, 900, turns, 900, 900)?
+    if larger.w == 0 { return .None }
+    glass_from_jpeg(half, larger)
 }
 
 /// Turn a finished scene by quarter turns.
@@ -321,7 +374,7 @@ priv fn turned(move s: Scene, turns: u64) -> Scene needs { std.tasks.Tasks } {
             }
         }
     }
-    Scene { w, h, px: move out, cam: s.cam, white: s.white }
+    Scene { w, h, px: move out, cam: s.cam, white: s.white, noise: s.noise }
 }
 
 /// Whether a row (or column) of a picture is black all the way along.

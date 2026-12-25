@@ -7,7 +7,7 @@ LIBS := libraw/lib/libraw_r.25.dylib libomp/lib/libomp.dylib jpeg-turbo/lib/libj
 .PHONY: all app run check
 all: app
 
-build/hemolumen: src/*.blood native/*.c package.blood
+build/hemolumen: src/*.blood native/*.c native/*.h package.blood
 	mkdir -p build
 	blood build hemolumen.main -o $@
 
@@ -18,6 +18,7 @@ app: build/hemolumen packaging/Info.plist
 	for l in $(LIBS); do cp -fL $(BREW)/opt/$$l $(APP)/Frameworks/ && chmod u+w $(APP)/Frameworks/$$(basename $$l); done
 	cp -f $(BREW)/opt/libraw/LICENSE.LGPL $(APP)/Resources/LibRaw-LICENSE.LGPL
 	cp -f $(BREW)/opt/libraw/COPYRIGHT $(APP)/Resources/LibRaw-COPYRIGHT
+	cp -f LICENSE LICENSES/CDDL-1.0.txt $(APP)/Resources/
 	for f in $(APP)/MacOS/Hemolumen $(APP)/Frameworks/*.dylib; do \
 	  otool -L $$f | awk '/\/opt\/homebrew|\/usr\/local/{print $$1}' | while read d; do \
 	    install_name_tool -change $$d @executable_path/../Frameworks/$$(basename $$d) $$f 2>/dev/null; done; done

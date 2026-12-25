@@ -1,0 +1,805 @@
+// SPDX-License-Identifier: CDDL-1.0
+//
+// Copyright (C) 2018-2019 Alexey Danilchenko
+// Copyright (C) 2019 Alex Tutubalin, LibRaw LLC
+// Modifications copyright (C) 2026 Daniyaal Beg
+//
+// This file is a rewrite in Blood of LibRaw's CR3 decoder, src/decoders/crx.cpp in LibRaw 0.22.0, which
+// is offered under LGPL 2.1 or CDDL 1.0. It is used and shared here under the Common Development and
+// Distribution License (CDDL) 1.0, in LICENSES/CDDL-1.0.txt. Most of Hemolumen is under the MIT license
+// instead: see the README.
+
+namespace hemolumen
+
+// Canon's CR3 sensor data ("crx"). The four colours of the 2x2 tile are coded as four separate
+// pictures, and wide sensors are cut into tiles side by side. Every one of those is a stream of its
+// own, so each is a job for one core, and the results are woven together at the end.
+//
+// Within a stream a value is guessed from its neighbours to the left and above, and the error is
+// written as an adaptive Rice code. Flat stretches are written as run lengths. C-RAW first splits each
+// picture into ten bands, from coarse to fine, and codes each as a stream: `crx_lossy` puts them
+// back together.
+//
+// Canon hasn't published this format. Alexey Danilchenko worked it out, and what is here was written
+// from his decoder in LibRaw and Laurent Clevy's notes on CR3.
+
+/// What a CR3's tables say about its main picture.
+@derive(Copy)
+priv struct Crx {
+    at: u64 = 0
+    len: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    tile_w: u64 = 0
+    tile_h: u64 = 0
+    bits: u64 = 0
+    planes: u64 = 0
+    /// Which corner of the 2x2 tile the first plane is at.
+    order: u64 = 0
+    coding: u64 = 0
+    levels: u64 = 0
+    /// The length of the tables in front of the streams.
+    lead: u64 = 0
+}
+
+/// Find the largest picture with crx data in a CR3 file.
+priv fn find_crx(b: [u8]) -> Option<Crx> {
+    if b.len() < 64 || be32(b, 4) != 0x66747970 { return .None }
+    let best = Crx {}
+    let now = Crx {}
+    crx_boxes(b, 0, b.len(), 0, mut now, mut best)
+    if best.w == 0 || best.at > b.len() || best.len > b.len() - best.at || best.lead > best.len { return .None }
+    .Some(best)
+}
+
+priv fn crx_boxes(b: [u8], from: u64, to: u64, depth: u64, mut now: Crx, mut best: Crx) {
+    let p = from
+    while p + 8 <= to && depth < 9 {
+        let n = be32(b, p)
+        let head: u64 = 8
+        if n == 1 { n = be64(b, p + 8); head = 16 }
+        if n < head { return }
+        n = std.num.min(n, to - p)
+        let body = p + head
+        match be32(b, p + 4) {
+            // moov, mdia, minf, stbl
+            0x6d6f6f76 | 0x6d646961 | 0x6d696e66 | 0x7374626c => crx_boxes(b, body, p + n, depth + 1, mut now, mut best)
+            0x7472616b => {
+                now = Crx {}
+                crx_boxes(b, body, p + n, depth + 1, mut now, mut best)
+                if now.at != 0 && now.len != 0 && now.w * now.h > best.w * best.h { best = now }
+            }
+            // stsd holds CRAW, whose own boxes start 82 bytes in.
+            0x73747364 => crx_boxes(b, body + 8, p + n, depth + 1, mut now, mut best)
+            0x43524157 => crx_boxes(b, body + 82, p + n, depth + 1, mut now, mut best)
+            // CMP1
+            0x434d5031 if n >= head + 32 && body + 32 <= b.len() => {
+                now.w = be32(b, body + 8)
+                now.h = be32(b, body + 12)
+                now.tile_w = be32(b, body + 16)
+                now.tile_h = be32(b, body + 20)
+                now.bits = b[body + 24].to_u64()
+                now.planes = (b[body + 25] >> 4).to_u64()
+                now.order = (b[body + 25] & 15).to_u64()
+                now.coding = (b[body + 26] >> 4).to_u64()
+                now.levels = (b[body + 26] & 15).to_u64()
+                now.lead = be32(b, body + 28)
+            }
+            // stsz gives the length either once for every sample or in a list.
+            0x7374737a => now.len = if be32(b, body + 4) != 0 { be32(b, body + 4) } else { be32(b, body + 12) }
+            0x636f3634 => now.at = be64(b, body + 8)
+            _ => ()
+        }
+        p += n
+    }
+}
+
+/// Whether this is a CR3 whose main picture `decode_crx` may be able to read.
+pub fn crx_reads(b: [u8]) -> bool { find_crx(b) is .Some(_) }
+
+/// Where the tables in front of the streams are, for the checks that damage them.
+pub fn crx_tables(b: [u8]) -> (u64, u64) { if find_crx(b) is .Some(c) { (c.at, c.lead) } else { (0, 0) } }
+
+/// One stream: a band of a plane of a tile. Lossless pictures have a single band, the plane itself.
+@derive(Copy)
+priv struct Stream {
+    at: u64 = 0
+    len: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    /// What every value is multiplied by, for files with one step size a band.
+    scale: i32 = 1
+    /// The newer kind varies the step over the picture: `base` + map * `mult` / 8.
+    base: i32 = 0
+    mult: i32 = 0
+}
+
+/// A plane of a tile, in plane pixels.
+@derive(Copy)
+priv struct Patch { plane: u64, x: u64, y: u64, w: u64, h: u64, left: bool, right: bool }
+
+/// Everything the tables in front of the streams say.
+priv struct Plan { patches: Vec<Patch> = [], bands: Vec<Stream> = [], map_at: u64 = 0, map_len: u64 = 0 }
+
+pub fn decode_crx(b: [u8], cores: bool) -> Option<Sensor> needs { std.tasks.Tasks } {
+    let .Some(c) = find_crx(b) else { return .None }
+    if c.planes != 4 || c.coding != 0 || !(c.levels == 0 || c.levels == 3) || c.order > 3 || c.bits < 10 || c.bits > 14 { return .None }
+    if c.w > 65534 || c.h > 65534 || (c.w | c.h | c.tile_w | c.tile_h) & 1 != 0 || c.tile_w < 44 || c.tile_h < 44 { return .None }
+    let .Some(plan) = crx_plan(b, c) else { return .None }
+    let data = b[c.at + c.lead..c.at + c.len]
+    if c.levels == 3 { return crx_lossy(data, c, plan, cores) }
+    let bits = c.bits
+    let parts = if cores { std.tasks.par_map_dynamic(plan.bands, 1, { s => crx_plane(data[s.at..s.at + s.len], s.w, s.h, bits) }) }
+        else {
+            let all: Vec<Vec<u16>> = []
+            for s in plan.bands { all.push(crx_plane(data[s.at..s.at + s.len], s.w, s.h, bits)) }
+            move all
+        }
+    for p in parts { if p.is_empty() { return .None } }
+    // Weave: planes 0 to 3 are the corners of the 2x2 tile, starting from the corner red is at.
+    let w = c.w
+    let px = Vec.filled<u16>(w * c.h, 0)
+    let order = c.order
+    let patches = plan.patches.view_of()
+    std.tasks.par_for_chunks_mut(mut px, w * 32) { i, mut rows =>
+        for k in 0..patches.len() {
+            let s = patches[k]
+            let corner = s.plane ^ order
+            let from = s.x * 2 + (corner & 1)
+            let src = parts[k].view_of()
+            for y in 0..rows.len() / (w * 2) {
+                let py = i * 16 + y
+                if py < s.y || py >= s.y + s.h { continue }
+                let at = (y * 2 + (corner >> 1)) * w
+                weave(src[(py - s.y) * s.w..(py - s.y + 1) * s.w], mut rows[at + from..at + s.x * 2 + s.w * 2])
+            }
+        }
+    }
+    .Some(Sensor { w, h: c.h, px: move px })
+}
+
+@overflow(wrap)
+priv fn weave(src: [u16], mut out: [u16]) { for x in 0..src.len() { out[x * 2] = src[x] } }
+
+/// How many values each band repeats from the tile to its right, by tile width modulo 8. In pairs, for
+/// the finest level first: fine detail across, then the rest.
+priv const OVERLAP: [[u8; 6]; 8] = [[1, 1, 1, 1, 1, 1], [1, 0, 1, 0, 1, 0], [1, 2, 2, 2, 2, 1], [1, 1, 1, 2, 2, 1], [1, 1, 1, 2, 2, 1], [1, 0, 1, 1, 1, 1], [1, 2, 2, 1, 1, 1], [1, 1, 1, 1, 1, 1]]
+
+/// The ten band sizes of a tile's plane, coarsest first: what is left of the picture, then for each
+/// level the detail across, the detail down, and both.
+priv fn band_sizes(p: Patch) -> [(u64, u64); 10] {
+    let out: [(u64, u64); 10] = [(0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]
+    let over = OVERLAP[p.w & 7]
+    let w = p.w
+    let h = p.h
+    for level in 0..3u64 {
+        let odd_w = w & 1
+        let odd_h = h & 1
+        w = (w + 1) >> 1
+        h = (h + 1) >> 1
+        let fine = (if p.right { over[level * 2].to_u64() } else { 0 }) + (if p.left { 1u64 } else { 0 })
+        let rest = if p.right { over[level * 2 + 1].to_u64() } else { 0 }
+        let k = 9 - level * 3
+        out[k] = (w + fine - odd_w, h - odd_h)
+        out[k - 1] = (w + rest, h - odd_h)
+        out[k - 2] = (w + fine - odd_w, h)
+    }
+    out[0] = (w + (if p.right { over[5].to_u64() } else { 0 }), h)
+    out
+}
+
+/// The step sizes: six to a doubling.
+priv const STEP: [i32; 6] = [40, 45, 51, 57, 64, 72]
+priv fn step_of(q: u64) -> i32 { if q >= 36 { STEP[q % 6] << (q / 6 - 6).to_i32() } else { STEP[q % 6] >> (6 - q / 6).to_i32() } }
+
+/// Read the tables: for each tile, for each plane, for each band, how long it is. Anything not seen in
+/// a real file is refused, and left to LibRaw.
+priv fn crx_plan(b: [u8], c: Crx) -> Option<Plan> {
+    let across = (c.w + c.tile_w - 1) / c.tile_w
+    let down = (c.h + c.tile_h - 1) / c.tile_h
+    if across == 0 || down != 1 || across > 16 { return .None }
+    let out = Plan {}
+    let p = c.at
+    let end = c.at + c.lead
+    let room = c.len - c.lead
+    let tile_at: u64 = 0
+    let bands = if c.levels == 0 { 1u64 } else { 10 }
+    for t in 0..across {
+        let mark = be16(b, p)
+        let size = be16(b, p + 2)
+        if p + 4 + size > end || !(mark == 0xff01 && size == 8 || mark == 0xff11 && size == 16) || be16(b, p + 8) != t { return .None }
+        let tile_len = be32(b, p + 4)
+        let skip: u64 = 0
+        if size == 16 {
+            if across != 1 || c.levels == 0 || be16(b, p + 10) != 0x4000 { return .None }
+            out.map_at = tile_at
+            out.map_len = be32(b, p + 12)
+            skip = out.map_len + be16(b, p + 16)
+            if skip > room { return .None }
+        }
+        p += size + 4
+        let x = t * c.tile_w
+        let w = std.num.min(c.tile_w, c.w - x) / 2
+        let h = c.h / 2
+        if w < 22 || h < 22 { return .None }
+        let plane_at: u64 = 0
+        for k in 0..4u64 {
+            // 0x08 is "guessed from its neighbours, nothing rounded".
+            if p + 12 > end || be16(b, p) & 0xffef != 0xff02 || be16(b, p + 2) != 8 || b[p + 8].to_u64() != (k << 4 | 8) { return .None }
+            let plane_len = be32(b, p + 4)
+            p += 12
+            let patch = Patch { plane: k, x: x / 2, y: 0, w, h, left: t > 0, right: t + 1 < across }
+            let sizes = band_sizes(patch)
+            out.patches.push(patch)
+            let band_at: u64 = 0
+            for i in 0..bands {
+                let newer = be16(b, p) == 0xff13
+                let n = be16(b, p + 2)
+                if p + 4 + n > end || !(newer && n == 16 || be16(b, p) == 0xff03 && n == 8) || newer != (out.map_len > 0) { return .None }
+                let len = be32(b, p + 4)
+                let word = be32(b, p + 8)
+                let band = Stream { w, h }
+                if c.levels > 0 { let (bw, bh) = sizes[i]; band.w = bw; band.h = bh }
+                let spare: u64 = 0
+                if newer {
+                    if word >> 16 != i << 12 { return .None }
+                    band.mult = (word & 0xffff).to_i32()
+                    let base = be32(b, p + 12)
+                    if base > 0x168000 { return .None }
+                    band.base = base.to_i32()
+                    spare = be16(b, p + 16)
+                } else {
+                    let q = (word >> 19) & 0xff
+                    if word >> 28 != i || word >> 27 & 1 != 0 || q >= 72 || c.levels == 0 && q != 4 { return .None }
+                    band.scale = step_of(q)
+                    spare = word & 0x7ffff
+                }
+                p += n + 4
+                band.at = tile_at + skip + plane_at + band_at
+                if spare > len || band.at > room || len > room - band.at { return .None }
+                band.len = len - spare
+                out.bands.push(band)
+                band_at += len
+            }
+            plane_at += plane_len
+        }
+        tile_at += tile_len
+    }
+    if out.map_at + out.map_len > room { return .None }
+    .Some(move out)
+}
+
+// ---- One stream ----
+
+/// How a run length grows: the step for each state, as a power of two.
+priv const RUN: [u8; 32] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// Bits of a stream, first bit at the top. Past the end it reads zeros.
+@derive(Copy)
+priv struct Tap { word: u64 = 0, n: u64 = 0, at: u64 = 0 }
+
+/// Top up to at least 56 bits.
+@inline(always)
+@overflow(wrap)
+priv fn fill(mut t: Tap, b: [u8]) {
+    if t.at + 8 <= b.len() {
+        t.word = t.word | (std.bytes.load_u64_be(b, t.at) >> t.n)
+        t.at += (63 - t.n) >> 3
+        t.n = t.n | 56
+    } else { t = fill_slow(t.word, t.n, t.at, b) }
+}
+
+// The rare cases take plain numbers and give the bits back. A reference to them would keep them in
+// memory, and everything here waits on them.
+@inline(never)
+@overflow(wrap)
+priv fn fill_slow(word: u64, n: u64, at: u64, b: [u8]) -> Tap {
+    let t = Tap { word, n, at }
+    while t.n <= 56 {
+        if t.at < b.len() { t.word = t.word | (b[t.at].to_u64() << (56 - t.n)) }
+        t.at += 1
+        t.n += 8
+    }
+    t
+}
+
+/// `n` bits, 1 to 32. There have to be that many.
+@inline(always)
+@overflow(wrap)
+priv fn take(mut t: Tap, n: u64) -> u64 {
+    let v = t.word >> (64 - n)
+    t.word = t.word << n
+    t.n -= n
+    v
+}
+
+/// One Rice code: a count of zeros, a one, then `k` bits. 41 zeros or more mean a plain 21-bit number.
+@inline(always)
+@overflow(wrap)
+priv fn rice(mut t: Tap, b: [u8], k: u64) -> u64 {
+    fill(mut t, b)
+    let zeros = t.word.leading_zeros()
+    if zeros < 41 {
+        // The one and the bits after it, read together: 1 << k more than the bits alone.
+        let v = (t.word << zeros) >> (63 ^ k)
+        t.word = t.word << (zeros + 1 + k)
+        t.n -= zeros + 1 + k
+        return v + ((zeros - 1) << k)
+    }
+    let (after, v) = rice_far(t.word, t.n, t.at, b, zeros)
+    t = after
+    v
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rice_far(word: u64, n: u64, at: u64, b: [u8], zeros: u64) -> (Tap, u64) {
+    // No encoder writes 56 zeros in a row: this is damage, or the end.
+    if zeros >= 56 { return (Tap { at: std.num.max(at, b.len()) }, 0) }
+    let t = Tap { word, n, at }
+    let _ = take(mut t, zeros + 1)
+    fill(mut t, b)
+    let v = take(mut t, 21)
+    (t, v)
+}
+
+/// The code length for the next value, given twice the size of this one. Every value waits for the
+/// one before it here, so the steps are as few as they can be.
+@inline(always)
+@overflow(wrap)
+priv fn next_k(k: u64, twice: u64) -> u64 {
+    let q = twice >> k
+    let a = if q >= 6 { k + 1 } else { k }
+    let c = if q >= 12 { a + 1 } else { a }
+    let d = if q == 0 && k != 0 { k - 1 } else { c }
+    if d > 15 { 15 } else { d }
+}
+
+/// Codes alternate between positive and negative.
+@inline(always)
+@overflow(wrap)
+priv fn unfold(code: u64) -> i32 { ((code >> 1).to_u32() ^ (0 - (code & 1).to_u32())).to_i32() }
+
+/// Guess a value from the ones to its left, above and above left, following whichever edge is there.
+@inline(always)
+@overflow(wrap)
+priv fn guess(left: i32, up: i32, corner: i32) -> i32 {
+    let lo = std.num.min(left, up)
+    let hi = std.num.max(left, up)
+    std.num.min(std.num.max(left + up - corner, lo), hi)
+}
+
+/// The length of a run whose first bit has been seen to be set, at most `most`, and the state after it.
+/// A longer one means the stream is damaged.
+@inline(never)
+@overflow(wrap)
+priv fn run_length(word: u64, left: u64, at: u64, b: [u8], from: u64, most: u64) -> (Tap, u64, u64) {
+    let t = Tap { word, n: left, at }
+    let state = from
+    let n: u64 = 1
+    loop {
+        fill(mut t, b)
+        if take(mut t, 1) == 0 { break }
+        n += 1u64 << RUN[state].to_u64()
+        if n > most { return (t, most, state) }
+        if state < 31 { state += 1 }
+        if n == most { return (t, most, state) }
+    }
+    if n < most {
+        let more = RUN[state].to_u64()
+        fill(mut t, b)
+        if more > 0 { n += take(mut t, more) }
+        if state > 0 { state -= 1 }
+    }
+    (t, n, state)
+}
+
+/// Decode a `w` by `h` plane. Empty when the stream is damaged.
+@overflow(wrap)
+priv fn crx_plane(b: [u8], w: u64, h: u64, bits: u64) -> Vec<u16> {
+    let out = Vec.filled<u16>(w * h, 0)
+    // The line above and this one, each with the value left of its start in front.
+    let above = Vec.filled<i32>(w + 2, 0)
+    let line = Vec.filled<i32>(w + 2, 0)
+    let t = Tap {}
+    let k: u64 = 0
+    let state: u64 = 0
+    let middle: i32 = 1i32 << (bits.to_i32() - 1)
+    let top: i32 = (1i32 << bits.to_i32()) - 1
+    for y in 0..h {
+        let good = if y == 0 { crx_first(mut t, b, mut k, mut state, mut line.slice_mut(0, w + 2), w) }
+            else { crx_line(mut t, b, mut k, mut state, above.view_of(), mut line.slice_mut(0, w + 2), w) }
+        if !good { return [] }
+        level_line(line.view_of()[1..w + 1], middle, top, mut out.slice_mut(y * w, (y + 1) * w))
+        std.mem.swap(mut above, mut line)
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn level_line(line: [i32], middle: i32, top: i32, mut out: [u16]) {
+    for x in 0..out.len() { out[x] = std.num.clamp(line[x] + middle, 0, top).to_u16() }
+}
+
+/// The first line has nothing above it: guess from the left, with runs wherever that is zero.
+@overflow(wrap)
+priv fn crx_first(mut tap: Tap, b: [u8], mut k0: u64, mut state0: u64, mut line: [i32], w: u64) -> bool {
+    let t = tap
+    let k = k0
+    let state = state0
+    line[0] = 0
+    let left: i32 = 0
+    let x: u64 = 0
+    while x < w {
+        if left == 0 && x + 1 < w {
+            fill(mut t, b)
+            if take(mut t, 1) == 1 {
+                let (after, n, then) = run_length(t.word, t.n, t.at, b, state, w - x)
+                t = after
+                state = then
+                if n > w - x { return false }
+                for i in x..x + n { line[i + 1] = 0 }
+                x += n
+                if x >= w { break }
+            }
+        }
+        let code = rice(mut t, b, k)
+        left += unfold(code)
+        line[x + 1] = left
+        k = next_k(k, code * 2)
+        x += 1
+    }
+    tap = t
+    k0 = k
+    state0 = state
+    true
+}
+
+@overflow(wrap)
+priv fn crx_line(mut tap: Tap, b: [u8], mut k0: u64, mut state0: u64, above: [i32], mut line: [i32], w: u64) -> bool {
+    if above.len() < w + 2 || line.len() < w + 2 { return false }
+    let t = tap
+    let k = k0
+    let state = state0
+    let left = above[1]
+    line[0] = left
+    let corner = above[0]
+    let up = above[1]
+    let x: u64 = 0
+    while x + 1 < w {
+        let next = above[x + 2]
+        let want = up
+        if left == up && left == next {
+            fill(mut t, b)
+            if take(mut t, 1) == 1 {
+                let (after, n, then) = run_length(t.word, t.n, t.at, b, state, w - x)
+                t = after
+                state = then
+                if n > w - x { return false }
+                for i in x..x + n { line[i + 1] = left }
+                x += n
+                if x >= w { break }
+                up = above[x + 1]
+                next = above[x + 2]
+                want = up
+                if x + 1 == w {
+                    // The run ended one short of the edge, where there is no value further on.
+                    let code = rice(mut t, b, k)
+                    line[x + 1] = want + unfold(code)
+                    k = next_k(k, code * 2)
+                    x += 1
+                    break
+                }
+            }
+        } else { want = guess(left, up, corner) }
+        let code = rice(mut t, b, k)
+        left = want + unfold(code)
+        line[x + 1] = left
+        // How fast the line above is changing just ahead counts as much as this value did.
+        k = next_k(k, code + (std.num.max(next, up) - std.num.min(next, up)).to_u32().to_u64() * 2)
+        corner = up
+        up = next
+        x += 1
+    }
+    if x < w {
+        let code = rice(mut t, b, k)
+        line[x + 1] = guess(left, up, corner) + unfold(code)
+        k = next_k(k, code * 2)
+    }
+    tap = t
+    k0 = k
+    state0 = state
+    true
+}
+
+// ---- C-RAW ----
+
+/// The step map of newer files, one for each level, coarsest first.
+priv struct Steps { w: u64 = 0, level: [Vec<i32>; 3] = [[], [], []] }
+
+/// How one level's four bands fit together: the widths of their rows, and the size they make.
+@derive(Copy)
+priv struct Fit { rest_w: u64, fine_w: u64, w: u64, h: u64, left: u64, right: bool }
+
+/// Coarsest level first.
+priv fn fit_of(p: Patch, level: u64) -> Fit {
+    let s = band_sizes(p)
+    let k = level * 3
+    let (w, h) = if level == 2 { (p.w, p.h) } else { (s[k + 5].0, s[k + 4].1) }
+    Fit { rest_w: s[k + 2].0, fine_w: s[k + 1].0, w, h, left: if p.left { 1 } else { 0 }, right: p.right }
+}
+
+priv fn crx_lossy(data: [u8], c: Crx, plan: Plan, cores: bool) -> Option<Sensor> needs { std.tasks.Tasks } {
+    let steps = Steps {}
+    if plan.map_len > 0 {
+        let .Some(s) = read_steps(data[plan.map_at..plan.map_at + plan.map_len], plan.patches[0].w, plan.patches[0].h) else { return .None }
+        steps = move s
+    }
+    // Decode every band. Long streams go first, so that no core is left with one at the end.
+    let order: Vec<u64> = []
+    for i in 0..plan.bands.len() { order.push(i) }
+    order.sort_by { a, b => std.Ord.cmp(plan.bands[b].len, plan.bands[a].len) }
+    let bands = Vec.filled<Vec<i32>>(plan.bands.len(), [])
+    if cores {
+        let got = std.tasks.par_map_dynamic(order, 1, { i => crx_band(data[plan.bands[i].at..plan.bands[i].at + plan.bands[i].len], plan.bands[i], i % 10, steps) })
+        let k: u64 = 0
+        for g in move got { bands[order[k]] = move g; k += 1 }
+    } else {
+        for i in order { let s = plan.bands[i]; bands[i] = crx_band(data[s.at..s.at + s.len], s, i % 10, steps) }
+    }
+    for i in 0..bands.len() { if bands[i].is_empty() { return .None } }
+    // Put the two coarser levels together, a plane to a core.
+    let patches = plan.patches.view_of()
+    let which: Vec<u64> = []
+    for i in 0..patches.len() { which.push(i) }
+    let all = bands.view_of()
+    let rough = if cores { std.tasks.par_map_dynamic(which, 1, { i => coarse(patches[i], all[i * 10..i * 10 + 10]) }) }
+        else { let done: Vec<Vec<i32>> = []; for i in which { done.push(coarse(patches[i], all[i * 10..i * 10 + 10])) }; move done }
+    // The finest level goes straight to where its values belong, 32 rows of every plane at a time.
+    let w = c.w
+    let px = Vec.filled<u16>(w * c.h, 0)
+    let flip = c.order
+    let middle: i32 = 1i32 << (c.bits.to_i32() - 1)
+    let top: i32 = (1i32 << c.bits.to_i32()) - 1
+    std.tasks.par_for_chunks_mut(mut px, w * 64) { i, mut rows =>
+        let n = rows.len() / (w * 2)
+        let part: Vec<i32> = []
+        for k in 0..patches.len() {
+            let s = patches[k]
+            let corner = s.plane ^ flip
+            if part.len() < n * s.w { part = Vec.filled<i32>(n * s.w, 0) }
+            merge(rough[k], all[k * 10 + 7], all[k * 10 + 8], all[k * 10 + 9], fit_of(s, 2), i * 32, mut part.slice_mut(0, n * s.w))
+            for y in 0..n {
+                let at = (y * 2 + (corner >> 1)) * w
+                settle_row(part.view_of()[y * s.w..(y + 1) * s.w], middle, top, mut rows[at + s.x * 2 + (corner & 1)..at + s.x * 2 + s.w * 2])
+            }
+        }
+    }
+    .Some(Sensor { w, h: c.h, px: move px })
+}
+
+@overflow(wrap)
+priv fn settle_row(row: [i32], middle: i32, top: i32, mut out: [u16]) {
+    for x in 0..row.len() { out[x * 2] = std.num.clamp(row[x] + middle, 0, top).to_u16() }
+}
+
+/// Merge the two coarser levels, giving the picture that the finest one adds its detail to.
+priv fn coarse(p: Patch, bands: [Vec<i32>]) -> Vec<i32> {
+    let a = fit_of(p, 0)
+    let first = Vec.filled<i32>(a.w * a.h, 0)
+    merge(bands[0], bands[1], bands[2], bands[3], a, 0, mut first.slice_mut(0, a.w * a.h))
+    let b = fit_of(p, 1)
+    let out = Vec.filled<i32>(b.w * b.h, 0)
+    merge(first, bands[4], bands[5], bands[6], b, 0, mut out.slice_mut(0, b.w * b.h))
+    move out
+}
+
+/// Put four bands back together by undoing the "5/3" lifting steps, across and then down, for the
+/// rows from `y0`, which has to be even. `side` is the detail across, `down` the detail down.
+priv fn merge(rest: [i32], side: [i32], down: [i32], both: [i32], f: Fit, y0: u64, mut out: [i32]) {
+    let w = f.w
+    if w == 0 { return }
+    let n = out.len() / w
+    let evens = (f.h + 1) / 2
+    let odds = f.h / 2
+    let m = y0 / 2
+    // Detail from the row before and the row after each even row; at the ends, the one there is twice.
+    let before = Vec.filled<i32>(w, 0)
+    let after = Vec.filled<i32>(w, 0)
+    let low = Vec.filled<i32>(w, 0)
+    let now = Vec.filled<i32>(w, 0)
+    let next = Vec.filled<i32>(w, 0)
+    if odds > 0 {
+        across_row(down, both, f, if m > 0 { m - 1 } else { 0 }, mut before)
+        if m < odds { across_row(down, both, f, m, mut after) } else { let _ = std.slice.copy_from(mut after.slice_mut(0, w), before.view_of()) }
+    }
+    across_row(rest, side, f, m, mut low)
+    lift_even(low, before, after, mut now)
+    let y: u64 = 0
+    while y < n {
+        let _ = std.slice.copy_from(mut out[y * w..(y + 1) * w], now.view_of())
+        let k = m + y / 2
+        if y + 1 >= n { break }
+        if k + 1 < evens {
+            std.mem.swap(mut before, mut after)
+            if k + 1 < odds { across_row(down, both, f, k + 1, mut after) } else { let _ = std.slice.copy_from(mut after.slice_mut(0, w), before.view_of()) }
+            across_row(rest, side, f, k + 1, mut low)
+            lift_even(low, before, after, mut next)
+            lift_odd(before, now, next, mut out[(y + 1) * w..(y + 2) * w])
+            std.mem.swap(mut now, mut next)
+        } else { lift_odd(after, now, now, mut out[(y + 1) * w..(y + 2) * w]) }
+        y += 2
+    }
+}
+
+@overflow(wrap)
+priv fn lift_even(low: [i32], before: [i32], after: [i32], mut out: [i32]) {
+    for x in 0..out.len() { out[x] = low[x] - ((before[x] + after[x] + 2) >> 2) }
+}
+
+@overflow(wrap)
+priv fn lift_odd(high: [i32], above: [i32], below: [i32], mut out: [i32]) {
+    for x in 0..out.len() { out[x] = high[x] + ((above[x] + below[x]) >> 1) }
+}
+
+/// Undo the step across for row `y` of two bands: `low` holds the even columns and `high` the detail.
+/// A tile with a neighbour carries a value or two of the neighbour's, so that the join doesn't show.
+@overflow(wrap)
+priv fn across_row(low: [i32], high: [i32], f: Fit, y: u64, mut out: Vec<i32>) {
+    let s = low[y * f.rest_w..(y + 1) * f.rest_w]
+    let d = high[y * f.fine_w..(y + 1) * f.fine_w]
+    let w = f.w
+    let evens = (w + 1) / 2
+    let odds = w / 2
+    let o = f.left
+    if w <= 1 || d.is_empty() { if w == 1 { out[0] = s[0] }; return }
+    // Even columns.
+    out[0] = if o == 1 { s[0] - ((d[0] + d[1] + 2) >> 2) } else { s[0] - ((d[0] + 1) >> 1) }
+    let inner = if w & 1 == 0 || f.right { evens } else { evens - 1 }
+    for i in 1..inner { out[i * 2] = s[i] - ((d[i + o - 1] + d[i + o] + 2) >> 2) }
+    if inner < evens { out[w - 1] = s[evens - 1] - ((d[evens - 2 + o] + 1) >> 1) }
+    // Odd columns, between two even ones.
+    let whole = if w & 1 == 0 { odds - 1 } else { odds }
+    for i in 0..whole { out[i * 2 + 1] = d[i + o] + ((out[i * 2] + out[i * 2 + 2]) >> 1) }
+    if whole < odds {
+        let i = odds - 1
+        // The even column after the last belongs to the neighbour, or mirrors the one before.
+        let past = if f.right { s[odds] - ((d[i + o] + d[i + o + 1] + 2) >> 2) } else { out[i * 2] }
+        out[w - 1] = d[i + o] + ((out[i * 2] + past) >> 1)
+    }
+}
+
+/// Decode one band and multiply it back up to size. Empty when the stream is damaged.
+@overflow(wrap)
+priv fn crx_band(b: [u8], s: Stream, index: u64, steps: Steps) -> Vec<i32> {
+    let w = s.w
+    let out = Vec.filled<i32>(w * s.h, 0)
+    if b.is_empty() || w < 2 { return move out }
+    let t = Tap {}
+    let k: u64 = 0
+    let state: u64 = 0
+    let above = Vec.filled<i32>(w + 2, 0)
+    let line = Vec.filled<i32>(w + 2, 0)
+    let was = Vec.filled<u8>(w + 1, 0)
+    let level = if index == 0 { 0u64 } else { (index - 1) / 3 }
+    for y in 0..s.h {
+        // The coarsest band is coded like a lossless picture. The others hold detail, mostly zero, which
+        // is written as it is.
+        let good = if index != 0 { detail_line(mut t, b, mut k, mut state, above.view_of(), mut line.slice_mut(0, w + 2), mut was.slice_mut(0, w + 1), w, y == 0) }
+            else if y == 0 { crx_first(mut t, b, mut k, mut state, mut line.slice_mut(0, w + 2), w) }
+            else { crx_line(mut t, b, mut k, mut state, above.view_of(), mut line.slice_mut(0, w + 2), w) }
+        if !good { return [] }
+        let row = line.view_of()[1..w + 1]
+        if steps.w > 0 { scale_by_map(row, s, steps.level[level].view_of()[std.num.min(y, steps.level[level].len() / steps.w - 1) * steps.w..], level, mut out.slice_mut(y * w, (y + 1) * w)) }
+        else { scale_line(row, s.scale, mut out.slice_mut(y * w, (y + 1) * w)) }
+        std.mem.swap(mut above, mut line)
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn scale_line(line: [i32], k: i32, mut out: [i32]) { for x in 0..out.len() { out[x] = line[x] * k } }
+
+/// One step of the map covers `1 << shift` values.
+@overflow(wrap)
+priv fn scale_by_map(line: [i32], s: Stream, map: [i32], shift: u64, mut out: [i32]) {
+    let n = out.len()
+    let x: u64 = 0
+    while x < n {
+        let k = std.num.clamp(s.base + ((map[x >> shift] * s.mult) >> 3), 1, 0x168000)
+        let end = std.num.min(((x >> shift) + 1) << shift, n)
+        while x < end { out[x] = line[x] * k; x += 1 }
+    }
+}
+
+/// A line of detail. Runs of zeros are tried for wherever the values around are all zero. `was` holds
+/// the code length used at each column of the line above, which this one leans towards.
+@overflow(wrap)
+priv fn detail_line(mut tap: Tap, b: [u8], mut k0: u64, mut state0: u64, above: [i32], mut line: [i32], mut was: [u8], w: u64, first: bool) -> bool {
+    if above.len() < w + 2 || line.len() < w + 2 || was.len() < w + 1 { return false }
+    let t = tap
+    let k = k0
+    let state = state0
+    let left: i32 = 0
+    let x: u64 = 0
+    while x + 1 < w {
+        let still = if first { left == 0 } else { above[x + 2] | above[x + 1] | left == 0 }
+        let more: u64 = 0
+        if still {
+            fill(mut t, b)
+            if take(mut t, 1) == 1 {
+                let (after, n, then) = run_length(t.word, t.n, t.at, b, state, w - x)
+                t = after
+                state = then
+                if n > w - x { return false }
+                for i in x..x + n { line[i + 1] = 0; was[i] = 0 }
+                x += n
+                if x >= w { break }
+            }
+            // A run has just ended or not begun, so this value isn't zero, and is written less one.
+            more = 1
+        }
+        let code = rice(mut t, b, k)
+        left = unfold(code + more)
+        line[x + 1] = left
+        k = next_k(k, code * 2)
+        if !first && x + 1 < w && was[x + 1].to_u64() > k + 1 { k += 1 }
+        was[x] = k.to_u8()
+        x += 1
+    }
+    if x + 1 == w {
+        let code = rice(mut t, b, k)
+        line[x + 1] = unfold(code)
+        k = next_k(k, code * 2)
+        was[x] = k.to_u8()
+    }
+    tap = t
+    k0 = k
+    state0 = state
+    true
+}
+
+/// Read the map of step sizes: one for every 8 by 2 values of a plane, guessed from its neighbours and
+/// written like the picture is, then averaged down for the coarser levels.
+@overflow(wrap)
+priv fn read_steps(b: [u8], w: u64, h: u64) -> Option<Steps> {
+    let n = (w + 7) / 8
+    let rows = (h + 1) / 2
+    let map = Vec.with_capacity<i32>(n * rows)
+    let above = Vec.filled<i32>(n + 2, 0)
+    let line = Vec.filled<i32>(n + 2, 0)
+    let t = Tap {}
+    let k: u64 = 0
+    for y in 0..rows {
+        line[0] = if y == 0 { 0 } else { above[1] }
+        for x in 0..n {
+            let want = if y == 0 { line[x] } else { guess(line[x], above[x + 1], above[x]) }
+            fill(mut t, b)
+            let zeros = t.word.leading_zeros()
+            let code: u64 = 0
+            if zeros > 40 { return .None }
+            let _ = take(mut t, zeros + 1)
+            code = if zeros >= 23 { take(mut t, 8) } else { zeros << k | (if k > 0 { take(mut t, k) } else { 0 }) }
+            let v = want + unfold(code)
+            if v < -4 || v > 100 { return .None }
+            line[x + 1] = v
+            map.push(v + 4)
+            let ahead = if y > 0 && x + 1 < n { std.i32.abs(above[x + 2] - above[x + 1]).to_u32().to_u64() } else { 0 }
+            k = std.num.min(next_k(k, if y > 0 && x + 1 < n { code + ahead * 2 } else { code * 2 }), 7)
+        }
+        std.mem.swap(mut above, mut line)
+    }
+    let out = Steps { w: n }
+    for y in 0..(h + 7) / 8 {
+        for x in 0..n {
+            let sum: i32 = 0
+            for i in 0..4u64 { sum += map[std.num.min(y * 4 + i, rows - 1) * n + x] }
+            out.level[0].push(step_of((sum >> 2).to_u32().to_u64()))
+        }
+    }
+    for y in 0..(h + 3) / 4 {
+        for x in 0..n { out.level[1].push(step_of(((map[std.num.min(y * 2, rows - 1) * n + x] + map[std.num.min(y * 2 + 1, rows - 1) * n + x]) >> 1).to_u32().to_u64())) }
+    }
+    for v in map { out.level[2].push(step_of(v.to_u32().to_u64())) }
+    .Some(move out)
+}

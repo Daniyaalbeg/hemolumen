@@ -69,6 +69,9 @@ priv const KEY: u32 = 7
 /// Where the crop panel's shapes and its slider are in a 1440 by 900 window.
 priv const SHAPES_Y: f32 = 283.0
 priv const LEVEL_Y: f32 = 438.0
+/// And, with the edit panel scrolled to its end, the lens buttons and the noise slider.
+priv const LENS_Y: f32 = 746.0
+priv const NOISE_Y: f32 = 613.0
 
 /// A corner or side of the crop frame, in window points. -1, 0 and 1 are the near side, middle and far side.
 priv fn corner(a: App, x: f32, y: f32) -> (f32, f32) {
@@ -111,6 +114,9 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
         2 | 3 | 4 | 14 | 21 | 29 | 32 => raw && t.wait > 4
         22 | 30 => a.framing && t.wait > 4
         33 => a.zoomed && a.sharp && e.full.photo == a.shown[a.at] && t.wait > 4
+        37 => raw && e.half.lens is .Never && t.wait > 4
+        38 => raw && e.half.lens is .Always && t.wait > 4
+        39 => raw && e.half.lens is .Camera && t.wait > 4
         16 | 35 => a.exporting == 0 && t.wait > 4
         _ => t.wait > 6
     }
@@ -200,6 +206,13 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
             let (w, h) = ed.crop.size(e.full.scene.w, e.full.scene.h)
             t.check("the exported JPEG is the cropped size, ${w}x${h}", img is .Some(j) && j.w.to_u64() == w && j.h.to_u64() == h)
         }
+        36 => click(sh, 1280.0, LENS_Y)
+        37 => { t.check("Off shows the photo as the lens drew it", ed.lens is .Never && a.shot.lens_data == ""); click(sh, 1234.0, LENS_Y) }
+        38 => { t.check("Full corrects everything the file knows about (${a.shot.lens_data})", ed.lens is .Always && a.shot.lens_data != ""); click(sh, 1176.0, LENS_Y) }
+        39 => { t.check("As shot goes back to what the camera did", ed.lens is .Camera && a.shot.lens_data != ""); press(sh, 1350.0, NOISE_Y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1360.0), at16(NOISE_Y)) }
+        40 => { t.check("the Noise slider moves (${ed.noise}), and the picture follows", ed.noise > 55.0 && e.quiet_for is .Some(c) && c.light == ed.noise); lift(sh, 1360.0, NOISE_Y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1100.0), at16(NOISE_Y)) }
+        41 => { click(sh, 1350.0, NOISE_Y); click(sh, 1350.0, NOISE_Y) }
+        42 => t.check("double-clicking puts it back", ed.noise == PARAMS[44].usual)
         _ => { t.over = true }
     }
     t.step += 1

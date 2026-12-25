@@ -188,10 +188,34 @@ pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys
             t.sent = now
             if t.count <= 40 { return .Some(.Slide { id: 40, to: 40.0 + t.count.to_f32() }) }
             t.log("dragging Sharpening at 1:1: ${hemolumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${hemolumen.spike.ms(at_share(t.slides, 95))} ms (95%)")
-            t.stage = 11
+            t.stage = 17
             t.count = 0
             t.slides.clear()
             .Some(.Usual(40))
+        }
+        17 => {
+            // The first two get ready what the rest reuse.
+            if t.count > 2 { t.slides.push(now - t.sent) }
+            t.count += 1
+            t.sent = now
+            if t.count <= 30 { return .Some(if t.count == 1 { .Grab { id: 44, to: 41.0 } } else { .Slide { id: 44, to: 40.0 + t.count.to_f32() } }) }
+            t.log("dragging Noise at 1:1: ${hemolumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${hemolumen.spike.ms(at_share(t.slides, 95))} ms (95%)")
+            t.stage = 18
+            t.count = 0
+            t.slides.clear()
+            .Some(.Usual(44))
+        }
+        18 => {
+            if t.count > 2 { t.slides.push(now - t.sent) }
+            t.count += 1
+            t.sent = now
+            if t.count == 1 { return .Some(.PanStart { x: 0.5, y: 0.5 }) }
+            if t.count <= 42 { let k = t.count.to_f32() - 1.0; return .Some(.Pan { x: 0.5 + k * 0.004, y: 0.5 + k * 0.002 }) }
+            t.log("moving about at 1:1: ${hemolumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${hemolumen.spike.ms(at_share(t.slides, 95))} ms (95%)")
+            t.stage = 11
+            t.count = 0
+            t.slides.clear()
+            .Some(.Drop)
         }
         11 => { t.stage = 12; .Some(.CropOpen) }
         12 => { if !a.framing { return .None }; t.stage = 13; t.sent = now; .Some(.Grab { id: ANGLE, to: 0.5 }) }

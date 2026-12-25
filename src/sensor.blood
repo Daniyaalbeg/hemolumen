@@ -47,12 +47,14 @@ priv fn read_strip(b: [u8], at: u64) -> (Strip, u64, u64) {
     (s, u32_at(b, at + 2 + n * 12, true), sub)
 }
 
-/// Whether the file's outer tables look like one the Blood decoder reads: Sony ARW or Canon CR2.
-pub fn blood_reads(b: [u8]) -> bool { b.len() >= 64 && be32(b, 0) == 0x49492a00 }
+/// Whether the file's outer tables look like one the Blood decoder reads: Sony ARW, Canon CR2 or CR3.
+pub fn blood_reads(b: [u8]) -> bool { b.len() >= 64 && (be32(b, 0) == 0x49492a00 || crx_reads(b)) }
 
 /// Decode the sensor data of a file Blood can read on its own, or none for any other file.
 pub fn decode_sensor(b: [u8], cores: bool) -> Option<Sensor> needs { std.tasks.Tasks } {
-    if b.len() < 64 || be32(b, 0) != 0x49492a00 { return .None }
+    if b.len() < 64 { return .None }
+    if be32(b, 4) == 0x66747970 { return decode_crx(b, cores) }
+    if be32(b, 0) != 0x49492a00 { return .None }
     let at = u32_at(b, 4, true)
     if be16(b, 8) == 0x4352 {
         // CR2: the fourth directory describes the sensor data.
