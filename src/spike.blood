@@ -152,6 +152,36 @@ priv fn develop(path: str, to: str, look: u64, side: u64) needs { std.sys.Fs, he
     std.sys.Fs.write(to, image.png_encode(image.Image { w: (s.w * 4).to_u32(), h: (s.h * 4).to_u32(), pixels: move sheet })?)?
 }
 
+/// One part of a photo at full size, side by side: not sharpened, the default, strong, strong on edges
+/// only, and the camera's own JPEG when it stores a full-size one.
+priv fn detail(path: str, to: str, x: f64, y: f64) needs { std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, hemolumen.Unreadable, image.Error } {
+    let file = std.sys.Fs.read(path)?
+    let (full, _) = hemolumen.load_scene(file, true, .Blood)?
+    let base = if small_jpeg(file) is .Some(j) { let (w, h) = hemolumen.fit_in(full.w, full.h, 600, 600); hemolumen.match_exposure(hemolumen.shrink(full, w, h), j) } else { 1.0 }
+    let w: u64 = 460
+    let h: u64 = 620
+    let x0 = (x * full.w.to_f64()).to_u64()
+    let y0 = (y * full.h.to_f64()).to_u64()
+    let sheet = Vec.filled<u8>(w * 5 * h * 4, 255)
+    let kinds: [hemolumen.Edge; 4] = [hemolumen.Edge {}, hemolumen.Edit {}.edge(1.0), hemolumen.Edge { amount: 80.0 }, hemolumen.Edge { amount: 80.0, masking: 50.0 }]
+    let out: Vec<u8> = []
+    for i in 0..5u64 {
+        if i < 4 {
+            let s = hemolumen.sharpen(full, kinds[i], base, x0, y0, w, h)
+            hemolumen.render(s, hemolumen.recipe(hemolumen.Edit {}, s.cam, s.white, base), mut out)
+        } else {
+            let p = hemolumen.peek(file, file.len())
+            let .Some(j) = p.pick(full.w.to_u32()) else { break }
+            let img = image.jpeg_decode(file.view_of()[j.at..j.at + j.len], image.Caps { max_pixels: 80000000 }, 8)?
+            if img.w.to_u64() < x0 + w || img.h.to_u64() < y0 + h || img.w.to_u64() + 200 < full.w { break }
+            out = Vec.filled<u8>(w * h * 4, 255)
+            for r in 0..h { let at = ((y0 + r) * img.w.to_u64() + x0) * 4; let _ = std.slice.copy_from(mut out.slice_mut(r * w * 4, (r + 1) * w * 4), img.pixels.view_of()[at..at + w * 4]) }
+        }
+        for r in 0..h { let at = (r * w * 5 + i * w) * 4; let _ = std.slice.copy_from(mut sheet.slice_mut(at, at + w * 4), out.view_of()[r * w * 4..(r + 1) * w * 4]) }
+    }
+    std.sys.Fs.write(to, image.png_encode(image.Image { w: (w * 5).to_u32(), h: h.to_u32(), pixels: move sheet })?)?
+}
+
 /// The camera's JPEG on its own, to compare with.
 priv fn camera(path: str, to: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, image.Error } {
     let file = std.sys.Fs.read(path)?
@@ -168,6 +198,14 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, hemolumen.LibRaw, 
                 "--same" => same(args[i])?
                 "--chew" => chew(args[i], 14)?
                 "--develop" if i == 1 && args.len() == 5 => { develop(args[1], args[2], std.num.parse_u64(args[3]) ?? 1, std.num.parse_u64(args[4]) ?? 1600)?; "done" }
+                "--crop" => {
+                    let c = hemolumen.Crop { x: 0.42, y: 0.55, w: 0.4, h: 0.4, shape: 1.5 }
+                    let flat = hemolumen.crop_lines_up(args[i], c, 0)?
+                    let lean = hemolumen.crop_lines_up(args[i], hemolumen.Crop { angle: 6.0, ..c }, 0)?
+                    let turned = hemolumen.crop_lines_up(args[i], hemolumen.Crop { angle: -6.0, shape: 0.6666667, ..c }, 1)?
+                    "level: $flat | leaning: $lean | turned: $turned"
+                }
+                "--detail" if i == 1 && args.len() == 5 => { detail(args[1], args[2], std.num.parse_f64(args[3]) ?? 0.5, std.num.parse_f64(args[4]) ?? 0.5)?; "done" }
                 "--camera" if i == 1 && args.len() == 3 => { camera(args[1], args[2])?; "done" }
                 _ => ""
             }

@@ -151,7 +151,7 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
             let img = try { Option<image.Image>.Some(image.decode(std.sys.Fs.read(out)?, image.Caps { max_pixels: 80000000 })?) } catch { std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
             t.check("export writes a full-size, turned JPEG${if img is .Some(j) { " (${j.w}x${j.h})" } else { "" }}", img is .Some(j) && j.h > j.w && j.h > 5000)
             let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1284.0), at16(600.0))
-            let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-900.0))
+            let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-1900.0))
         }
         17 => ()
         18 => { let _ = sh.screenshot("${t.to}/5-panel.png"); key(sh, 27, 0) }
@@ -205,4 +205,41 @@ pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.Window
     t.step += 1
     t.wait = 0
     t.since = now
+}
+
+/// Whether a crop shows the same part of a photo on the camera's preview, which you flip through, as
+/// on the RAW: the shift, in preview pixels, at which the two pictures agree best.
+pub fn crop_lines_up(path: str, crop: Crop, turns: u64) -> str needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, image.Error, Unreadable } {
+    let edit = Edit { crop, turns }
+    let .Pic { pic, .. } = act(Job { kind: .Flip, photo: 0, path: path.clone(), edit, w: 900, h: 900 }, .Blood)? else { return "no preview" }
+    let .Developed { scene, base, .. } = act(Job { kind: .Half, photo: 0, path: path.clone(), edit }, .Blood)? else { return "no RAW" }
+    let c = Crop { shape: scene.w.to_f32() / scene.h.to_f32(), ..crop }.within(scene.w.to_f32() / scene.h.to_f32())
+    let (w, h) = c.size(scene.w, scene.h)
+    let s = shrink(cut(scene, c, 0, 0, w, h), pic.w, pic.h)
+    let px: Vec<u8> = []
+    render(s, recipe(edit, s.cam, s.white, base), mut px)
+    let best: f64 = 0.0
+    let at: (i64, i64) = (99, 99)
+    for dy in -8..9i64 { for dx in -8..9i64 {
+        let n: f64 = 0.0
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        let aa: f64 = 0.0
+        let bb: f64 = 0.0
+        let ab: f64 = 0.0
+        let y: i64 = 10
+        while y + 10 < pic.h.to_i64() {
+            let x: i64 = 10
+            while x + 10 < pic.w.to_i64() {
+                let p = pic.px[(y.to_u64() * pic.w + x.to_u64()) * 4 + 1].to_f64()
+                let q = px[((y + dy).to_u64() * pic.w + (x + dx).to_u64()) * 4 + 1].to_f64()
+                n += 1.0; a += p; b += q; aa += p * p; bb += q * q; ab += p * q
+                x += 3
+            }
+            y += 3
+        }
+        let r = (ab - a * b / n) / std.f64.sqrt(std.f64.max((aa - a * a / n) * (bb - b * b / n), 1.0))
+        if r > best { best = r; at = (dx, dy) }
+    } }
+    "${pic.w}x${pic.h}, best match ${best} at shift ${at.0}, ${at.1}"
 }

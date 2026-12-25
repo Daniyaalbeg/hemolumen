@@ -49,6 +49,34 @@ priv fn grid_ready(a: App) -> bool {
     to > from
 }
 
+/// Take the pictures in the README: the library, a photo with a film look, and the crop tool. The
+/// photo is the first whose name starts with an underscore, or the first there is.
+pub fn Tour.pictures(mut t: Tour, a: App, e: Eye) -> Option<Msg> needs { std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if t.began == 0 { t.began = now }
+    if now - t.began > 60000000000 { t.log("gave up at picture ${t.stage}"); t.over = true; return .None }
+    t.count += 1
+    let still = e.grade == 3 && settled(a) && t.count > 30
+    let next: Option<Msg> = match t.stage {
+        0 => if !a.scanning && grid_ready(a) && t.count > 30 { t.shots.push("library"); .Some(.Settled) } else { .None }
+        1 => { let k: u64 = 0; for i in 0..a.shown.len() { if a.photos[a.shown[i]].name.starts_with("_") { k = i; break } }; .Some(.Enter(k)) }
+        2 => if still { .Some(.Look(4)) } else { .None }
+        3 => .Some(.Grab { id: 1, to: 14.0 })
+        4 => .Some(.Slide { id: 1, to: 14.0 })
+        5 => .Some(.Drop)
+        6 => .Some(.Grab { id: 6, to: 12.0 })
+        7 => .Some(.Drop)
+        8 => if still { t.shots.push("edit"); .Some(.Settled) } else { .None }
+        9 => .Some(.CropOpen)
+        10 => if a.framing { .Some(.Shape(.Wide)) } else { .None }
+        11 => .Some(.Grab { id: ANGLE, to: -2.5 })
+        12 => if t.count > 10 { t.shots.push("crop"); .Some(.Settled) } else { .None }
+        _ => { t.over = true; .None }
+    }
+    if next is .Some(_) { t.stage += 1; t.count = 0 }
+    next
+}
+
 /// The next thing to do, given what's on screen now.
 pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys.Stdio } {
     let now = std.perf.now_ns()
@@ -152,7 +180,41 @@ pub fn Tour.next(mut t: Tour, a: App, mut e: Eye) -> Option<Msg> needs { std.sys
             t.count += 1
             if t.count == 1 { t.log("zoom to 1:1 from RAW ${hemolumen.spike.ms(now - t.sent)} ms") }
             if t.count == 4 { t.shots.push("3-zoom") }
-            if t.count < 8 { .None } else { t.stage = 10; .Some(.Usual(0)) }
+            if t.count < 8 { .None } else { t.stage = 10; t.count = 0; t.slides.clear(); e.took[1].clear(); t.sent = now; .Some(.Grab { id: 40, to: 40.0 }) }
+        }
+        10 => {
+            if t.count > 0 { t.slides.push(now - t.sent) }
+            t.count += 1
+            t.sent = now
+            if t.count <= 40 { return .Some(.Slide { id: 40, to: 40.0 + t.count.to_f32() }) }
+            t.log("dragging Sharpening at 1:1: ${hemolumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${hemolumen.spike.ms(at_share(t.slides, 95))} ms (95%)")
+            t.stage = 11
+            t.count = 0
+            t.slides.clear()
+            .Some(.Usual(40))
+        }
+        11 => { t.stage = 12; .Some(.CropOpen) }
+        12 => { if !a.framing { return .None }; t.stage = 13; t.sent = now; .Some(.Grab { id: ANGLE, to: 0.5 }) }
+        13 => {
+            if t.count > 0 { t.slides.push(now - t.sent) }
+            t.count += 1
+            t.sent = now
+            if t.count <= 40 { return .Some(.Slide { id: ANGLE, to: 0.5 + t.count.to_f32() * 0.1 }) }
+            t.log("dragging Straighten: ${hemolumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${hemolumen.spike.ms(at_share(t.slides, 95))} ms (95%)")
+            t.stage = 14
+            t.count = 0
+            t.slides.clear()
+            .Some(.Drop)
+        }
+        14 => { t.stage = 15; .Some(.Hold { x: 0.0, y: 0.0 }) }
+        15 => {
+            if t.count > 0 { t.slides.push(now - t.sent) }
+            t.count += 1
+            t.sent = now
+            if t.count <= 40 { return .Some(.Pull { x: t.count.to_f32(), y: 0.0 }) }
+            t.log("dragging the crop frame: ${hemolumen.spike.ms(at_share(t.slides, 50))} ms a frame (middle), ${hemolumen.spike.ms(at_share(t.slides, 95))} ms (95%)")
+            t.stage = 16
+            .Some(.CropCancel)
         }
         _ => { t.over = true; .None }
     }

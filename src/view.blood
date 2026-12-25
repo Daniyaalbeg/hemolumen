@@ -262,7 +262,7 @@ priv fn framed_photo(a: App, mut v: ui.View<Msg>) {
     let t = t0 + ih * 0.5
     v.stack("crop", ui.Box { w: .Fixed(iw), h: .Fixed(ih) }) { mut v =>
         v.image("photo", ui.Size { w: iw, h: ih }, a.image)
-        let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0c0c0c, 0.66)) })
+        let dim = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(BACK, 0.72)) })
         box_at(mut v, "above", 0.0, 0.0, iw, t, dim)
         box_at(mut v, "below", 0.0, t + h, iw, ih - t - h, dim)
         box_at(mut v, "left", 0.0, t, l, h, dim)

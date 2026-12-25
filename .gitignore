@@ -8,3 +8,5 @@
 *.obj
 /hemolumen
 /build/
+
+.DS_Store

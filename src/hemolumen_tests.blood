@@ -319,3 +319,16 @@ test "what you see zoomed in is what gets exported" {
         for y in 0..24u64 { for x in 0..160u64 { assert std.f32.abs(seen.px[y * 160 + x].to_f32() - exported.px[((y + 20) * w + 30) * 4 + x].to_f32()) < 0.002 } }
     }
 }
+
+test "the quick logarithm and power are close enough" {
+    for i in 0..4000u64 {
+        let x = std.f32.exp2(i.to_f32() / 200.0 - 10.0)
+        assert std.f32.abs(quick_log2(x) - std.f32.log2(x)) < 0.0002
+        let p = i.to_f32() / 2000.0 - 1.0
+        assert std.f32.abs(quick_exp2(p) - std.f32.exp2(p)) < 0.0002
+    }
+}
+
+test "every slider starts where an untouched edit has it" {
+    for p in PARAMS { assert param(Edit {}, p.id) == p.usual }
+}

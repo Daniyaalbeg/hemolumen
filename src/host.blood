@@ -694,7 +694,7 @@ pub fn window_loop(start: str, tour: Option<str>, desk: std.sync.Shared<std.sync
             e.took[2].push(std.perf.now_ns() - t2)
             r.wake_now()
             let _ = r.with_window(WINDOW) { mut sh => guide.watch(a, e, sh) }
-            if guide.next(a, mut e) is .Some(m) { let _ = r.send(mut a, WINDOW, m, { mut s, move m, mut c => on(mut s, m, mut c) }) }
+            if (if guide.to.ends_with("/pictures") { guide.pictures(a, e) } else { guide.next(a, mut e) }) is .Some(m) { let _ = r.send(mut a, WINDOW, m, { mut s, move m, mut c => on(mut s, m, mut c) }) }
             if guide.over { report_jobs(desk); break }
             left_ns = std.perf.now_ns()
         }

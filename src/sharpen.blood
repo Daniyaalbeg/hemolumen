@@ -51,16 +51,30 @@ pub fn sharpen(s: Scene, k: Edge, base: f32, x0: u64, y0: u64, w: u64, h: u64) -
     let lit = stops.view_of()
     std.tasks.par_for_chunks_mut(mut px, w * 4 * 16) { i, mut rows =>
         let soft = Vec.filled<f32>(w, 0.0)
-        for r in 0..rows.len() / (w * 4) { sharp_row(src, lit, sw, sh, x0, y0 + i * 16 + r, k, g, reach, mut soft, mut rows[r * w * 4..(r + 1) * w * 4]) }
+        for r in 0..rows.len() / (w * 4) { sharp_row(src, lit, sw, sh, x0, y0 + i * 16 + r, y, k, g, reach, mut soft, mut rows[r * w * 4..(r + 1) * w * 4]) }
     }
     Scene { w, h, px: move px, cam: s.cam, white: s.white }
 }
+
+/// Base 2 logarithm of a positive number, within 0.0001. The exact one takes most of the time here.
+@inline(always)
+@overflow(wrap)
+priv fn quick_log2(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let m = std.f32.from_bits((bits & 0x7fffff) | 0x3f800000) - 1.0
+    let whole = (bits >> 23).to_f32() - 127.0
+    whole + m * (1.4425449 + m * (-0.7181452 + m * (0.4575485 + m * (-0.2777423 + m * (0.1217970 + m * -0.0260027)))))
+}
+
+/// 2 to the power `x`, for `x` between -1 and 1, within 0.0001.
+@inline(always)
+priv fn quick_exp2(x: f32) -> f32 { 1.0 + x * (0.6931472 + x * (0.2402265 + x * (0.0555041 + x * (0.0096181 + x * 0.0013333)))) }
 
 @overflow(wrap)
 priv fn stops_row(src: [f16], at: u64, w: u64, y: [f32; 3], g: [f32; 9], reach: u64, mut row: [f32]) {
     for x in 0..w {
         let v = src[at + x * 4].to_f32() * y[0] + src[at + x * 4 + 1].to_f32() * y[1] + src[at + x * 4 + 2].to_f32() * y[2]
-        row[x] = std.f32.log2(std.f32.max(v, 0.0) + DEEP)
+        row[x] = quick_log2(std.f32.max(v, 0.0) + DEEP)
     }
     let x: u64 = 0
     while x < w {
@@ -79,7 +93,7 @@ priv fn stops_row(src: [f16], at: u64, w: u64, y: [f32; 3], g: [f32; 9], reach: 
 }
 
 @overflow(wrap)
-priv fn sharp_row(src: [f16], lit: [f32], sw: u64, sh: u64, x0: u64, y: u64, k: Edge, g: [f32; 9], reach: u64, mut soft: Vec<f32>, mut out: [f16]) {
+priv fn sharp_row(src: [f16], lit: [f32], sw: u64, sh: u64, x0: u64, y: u64, tint: [f32; 3], k: Edge, g: [f32; 9], reach: u64, mut soft: Vec<f32>, mut out: [f16]) {
     let w = out.len() / 4
     let acc = soft.slice_mut(0, w)
     // Blur downwards.
@@ -114,9 +128,9 @@ priv fn sharp_row(src: [f16], lit: [f32], sw: u64, sh: u64, x0: u64, y: u64, k: 
         }
         // Hold back what would become a halo, and fade out into the noise of deep shadows.
         d = d / (1.0 + std.f32.abs(d) * 1.1)
-        let light = std.f32.exp2(p)
-        let gain = std.f32.exp2(d * std.f32.max(1.0 - DEEP / light, 0.0))
         let v = std.simd.f16x4.load_slice(src, (y * sw + x0 + x) * 4).to_f32()
+        let light = std.f32.max(v.lane(0) * tint[0] + v.lane(1) * tint[1] + v.lane(2) * tint[2], 0.0)
+        let gain = quick_exp2(d * light / (light + DEEP))
         std.simd.f16x4.store_slice((v * std.simd.f32x4.from_array([gain, gain, gain, 1.0])).to_f16(), mut out, x * 4)
     }
 }

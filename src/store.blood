@@ -183,9 +183,9 @@ pub const PARAMS: [Param; 44] = [
     Param { id: 37, key: "b5", name: "Blue" }
     Param { id: 38, key: "b6", name: "Purple" }
     Param { id: 39, key: "b7", name: "Magenta" }
-    Param { id: 40, key: "sharpen", name: "Sharpening", low: 0.0, usual: 30.0 }
+    Param { id: 40, key: "sharpen", name: "Sharpening", low: 0.0, usual: 40.0 }
     Param { id: 41, key: "radius", name: "Radius", low: 0.5, high: 3.0, usual: 1.0, decimals: 1 }
-    Param { id: 42, key: "masking", name: "Edges only", low: 0.0 }
+    Param { id: 42, key: "masking", name: "Edges only", low: 0.0, usual: 25.0 }
     Param { id: 43, key: "angle", name: "Straighten", low: -20.0, high: 20.0, decimals: 1 }
 ]
 
