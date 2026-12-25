@@ -1,0 +1,100 @@
+namespace lumen
+
+// Uses the app the way a person does: real pointer and key events, sent to a hidden window, with a
+// check after each. Run with `lumen --try FOLDER OUTPUT-FOLDER`, twice to check that edits persist.
+
+pub struct Trial {
+    pub to: str = ""
+    pub over: bool = false
+    pub failed: u64 = 0
+    step: u64 = 0
+    wait: u64 = 0
+    since: u64 = 0
+    kept: f32 = 0.0
+    pub export_to: Option<u64> = .None
+}
+
+priv const KEY: u32 = 7
+priv const RIGHT_KEY: i32 = 63235
+priv const LEFT_KEY: i32 = 63234
+
+priv fn at16(x: f32) -> i32 { (x * 16.0).to_i32() }
+priv fn press(sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } {
+    let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(x), at16(y))
+    let _ = sh.post_event(ui.engine.EV_DOWN, 0, at16(x), at16(y))
+}
+priv fn lift(sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } { let _ = sh.post_event(ui.engine.EV_UP, 0, at16(x), at16(y)) }
+priv fn click(sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } { press(sh, x, y); lift(sh, x, y) }
+priv fn key(sh: ui.Window, code: i32, mods: u32) needs { ui.WindowHost } { let _ = sh.post_event(KEY, mods, code, 0) }
+
+priv fn Trial.check(mut t: Trial, what: str, ok: bool) needs { std.sys.Stdio } {
+    if !ok { t.failed += 1 }
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what")
+}
+
+/// Do the next thing once the last has had time to land.
+pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs } {
+    let now = std.perf.now_ns()
+    if t.since == 0 { t.since = now }
+    if now - t.since > 20000000000 { t.check("step ${t.step} finished in time", false); t.over = true; return }
+    t.wait += 1
+    let ed = a.edit()
+    let raw = e.grade == 3
+    // Started with a single file rather than a folder.
+    if t.step == 0 && a.mode is .Photo && !a.scanning {
+        t.check("opening one file shows it, among ${a.photos.len()} in its folder (${a.photos[a.shown[a.at]].name})", a.at > 0 && a.land_on == "")
+        t.over = true
+        return
+    }
+    let ready = match t.step {
+        0 => !a.scanning && a.photos.len() > 0 && grid_ready(a)
+        2 | 3 | 4 | 14 => raw && t.wait > 4
+        16 => a.exporting == 0 && t.wait > 4
+        _ => t.wait > 6
+    }
+    if !ready { return }
+    match t.step {
+        0 => {
+            if a.photos[2].work.flag is .Pick {
+                // Second run: what the first one did should be back.
+                t.check("the film look survived a restart", a.photos[2].work.edit.look == 4)
+                t.check("the rotation survived a restart", a.photos[2].work.edit.turns == 1)
+                t.over = true
+                return
+            }
+            click(sh, 530.0, 125.0)
+            click(sh, 530.0, 125.0)
+        }
+        1 => { t.check("double-click opens a photo", a.mode is .Photo && a.at == 2); key(sh, RIGHT_KEY, 0) }
+        2 => { t.check("right arrow goes on one", a.at == 3); key(sh, LEFT_KEY, 0) }
+        3 => { t.check("left arrow goes back one", a.at == 2) }
+        4 => { press(sh, 1284.0, 630.0); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1330.0), at16(630.0)) }
+        5 => { t.check("dragging the exposure slider brightens (${shown_value(0, ed.exposure)})", ed.exposure > 1.0 && ed.exposure < 2.4); t.kept = ed.exposure; lift(sh, 1330.0, 630.0); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1200.0), at16(630.0)) }
+        6 => { t.check("letting go leaves it there", ed.exposure == t.kept && a.drag is .None); click(sh, 1330.0, 630.0); click(sh, 1330.0, 630.0) }
+        7 => { t.check("double-clicking a slider resets it", ed.exposure == 0.0); click(sh, 1177.0, 363.0) }
+        8 => { t.check("clicking a film look applies it (${LOOK_NAMES[ed.look]})", ed.look == 4); key(sh, 122, 1) }
+        9 => { t.check("undo takes it off", ed.look == 0); key(sh, 122, 3) }
+        10 => { t.check("redo puts it back", ed.look == 4); key(sh, 112, 0) }
+        11 => { t.check("P picks the photo", a.photos[a.shown[a.at]].work.flag is .Pick); click(sh, 1321.0, 24.0) }
+        12 => { t.check("Picks shows only picks", a.shown.len() == 1); click(sh, 1270.0, 24.0) }
+        13 => { t.check("All shows everything, on the same photo", a.shown.len() == a.photos.len() && a.at == 2); t.kept = a.image_w / a.image_h; key(sh, 114, 0) }
+        14 => { t.check("R turns the photo upright", ed.turns == 1 && std.f32.abs(a.image_w / a.image_h * t.kept - 1.0) < 0.01); let _ = sh.screenshot("${t.to}/4-turned.png") }
+        15 => t.export_to = .Some(a.shown[a.at])
+        16 => {
+            let name = a.photos[a.shown[a.at]].name
+            let out = std.path.join(t.to, "${name[0..name.len() - 4]}.jpg")
+            let img = try { Option<image.Image>.Some(image.decode(std.sys.Fs.read(out)?, image.Caps { max_pixels: 80000000 })?) } catch { std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+            t.check("export writes a full-size, turned JPEG${if img is .Some(j) { " (${j.w}x${j.h})" } else { "" }}", img is .Some(j) && j.h > j.w && j.h > 5000)
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1284.0), at16(600.0))
+            let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-900.0))
+        }
+        17 => ()
+        18 => { let _ = sh.screenshot("${t.to}/5-panel.png"); key(sh, 27, 0) }
+        19 => { t.check("Escape goes back to the library", a.mode is .Grid); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(700.0), at16(500.0)); let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-3000.0)) }
+        20 => { t.check("scrolling moves the library", a.top > 1000.0) }
+        _ => { t.over = true }
+    }
+    t.step += 1
+    t.wait = 0
+    t.since = now
+}

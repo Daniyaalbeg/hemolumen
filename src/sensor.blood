@@ -1,0 +1,341 @@
+namespace lumen
+
+// Sensor decoders written in Blood. Each gives exactly the values LibRaw does, margins included.
+
+/// The whole sensor as it was read out, before any crop.
+pub struct Sensor { pub w: u64, pub h: u64, pub px: Vec<u16> }
+
+/// Where a TIFF-based RAW keeps its sensor data.
+@derive(Copy)
+priv struct Strip {
+    at: u64 = 0
+    len: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    packed: u64 = 0
+    bits: u64 = 0
+    /// Canon's slice layout: `n` slices of `a`, then one of `b`.
+    slices: [u64; 3] = [0, 0, 0]
+    /// The four knees of Sony's tone curve.
+    knees: [u64; 4] = [0, 0, 0, 0]
+}
+
+priv fn read_strip(b: [u8], at: u64) -> (Strip, u64, u64) {
+    let s = Strip {}
+    let sub: u64 = 0
+    let n = u16_at(b, at, true)
+    if n > 1024 { return (s, 0, 0) }
+    for i in 0..n {
+        let e = at + 2 + i * 12
+        let short = u16_at(b, e + 2, true) == 3
+        let count = u32_at(b, e + 4, true)
+        let v = if short { u16_at(b, e + 8, true) } else { u32_at(b, e + 8, true) }
+        let far = u32_at(b, e + 8, true)
+        match u16_at(b, e, true) {
+            0x0100 => s.w = v
+            0x0101 => s.h = v
+            0x0102 => s.bits = v
+            0x0103 => s.packed = v
+            0x0111 => s.at = v
+            0x0117 => s.len = v
+            0x014a if count == 1 => sub = v
+            0x7010 if count == 4 => { for k in 0..4u64 { s.knees[k] = u16_at(b, far + k * 2, true) } }
+            0xc640 if count == 3 => { for k in 0..3u64 { s.slices[k] = u16_at(b, far + k * 2, true) } }
+            _ => ()
+        }
+    }
+    (s, u32_at(b, at + 2 + n * 12, true), sub)
+}
+
+/// Whether the file's outer tables look like one the Blood decoder reads: Sony ARW or Canon CR2.
+pub fn blood_reads(b: [u8]) -> bool { b.len() >= 64 && be32(b, 0) == 0x49492a00 }
+
+/// Decode the sensor data of a file Blood can read on its own, or none for any other file.
+pub fn decode_sensor(b: [u8], cores: bool) -> Option<Sensor> needs { std.tasks.Tasks } {
+    if b.len() < 64 || be32(b, 0) != 0x49492a00 { return .None }
+    let at = u32_at(b, 4, true)
+    if be16(b, 8) == 0x4352 {
+        // CR2: the fourth directory describes the sensor data.
+        for _ in 0..3u64 { at = read_strip(b, at).1 }
+        let s = read_strip(b, at).0
+        return if s.at != 0 && s.at + s.len <= b.len() { cr2(b[s.at..s.at + s.len], s) } else { .None }
+    }
+    let sub = read_strip(b, at).2
+    if sub == 0 { return .None }
+    let s = read_strip(b, sub).0
+    // Sony's lossy format always spends 16 bytes on 16 pixels.
+    if s.packed == 32767 && s.at != 0 && s.w % 32 == 0 && s.len == s.w * s.h && s.at + s.len <= b.len() {
+        return .Some(arw(b[s.at..s.at + s.len], s, cores))
+    }
+    .None
+}
+
+priv fn sony_curve(knees: [u64; 4]) -> Vec<u16> {
+    let stops: [u64; 6] = [0, (knees[0] >> 2) & 0xfff, (knees[1] >> 2) & 0xfff, (knees[2] >> 2) & 0xfff, (knees[3] >> 2) & 0xfff, 4095]
+    let curve = Vec.filled<u16>(4096, 0)
+    for i in 0..5u64 {
+        for j in stops[i] + 1..stops[i + 1] + 1 { curve[j] = (curve[j - 1].to_u64() + (1u64 << i)).to_u16() }
+    }
+    move curve
+}
+
+/// Sony compressed ARW. Each 16-byte block holds a maximum, a minimum and fourteen 7-bit steps for
+/// every other pixel, so rows are independent and split across the cores.
+priv fn arw(data: [u8], s: Strip, cores: bool) -> Sensor needs { std.tasks.Tasks } {
+    let curve = sony_curve(s.knees)
+    let px = Vec.filled<u16>(s.w * s.h, 0)
+    let w = s.w
+    if cores {
+        std.tasks.par_for_chunks_mut(mut px, w * 16) { i, mut rows =>
+            let n = rows.len() / w
+            for y in 0..n { arw_row(data[(i * 16 + y) * w..(i * 16 + y + 1) * w], curve.view_of(), mut rows[y * w..(y + 1) * w]) }
+        }
+    } else {
+        for y in 0..s.h { arw_row(data[y * w..(y + 1) * w], curve.view_of(), mut px.slice_mut(y * w, (y + 1) * w)) }
+    }
+    Sensor { w: s.w, h: s.h, px: move px }
+}
+
+@overflow(wrap)
+priv fn arw_row(src: [u8], curve: [u16], mut dst: [u16]) {
+    let n = dst.len()
+    for block in 0..n / 16 {
+        let col = (block / 2) * 32 + (block & 1)
+        let lo = std.bytes.load_u64_le(src, block * 16)
+        let hi = std.bytes.load_u64_le(src, block * 16 + 8)
+        let max = lo & 0x7ff
+        let min = (lo >> 11) & 0x7ff
+        let at_max = (lo >> 22) & 15
+        let at_min = (lo >> 26) & 15
+        let shift: u64 = 0
+        while shift < 4 && max >= min && (0x80u64 << shift) <= max - min { shift += 1 }
+        let bits = (lo >> 30) | (hi << 34)
+        let used: u64 = 0
+        for i in 0..16u64 {
+            let v = if i == at_max { max } else if i == at_min { min } else {
+                let step = bits & 0x7f
+                bits = bits >> 7
+                used += 1
+                if used == 9 { bits = hi >> 29 }
+                std.num.min((step << shift) + min, 0x7ff)
+            }
+            dst[col + i * 2] = curve[v << 1]
+        }
+    }
+}
+
+// Lossless JPEG, as Canon stores CR2 sensor data: Huffman-coded differences from the pixel to the left.
+
+priv const PEEK: u64 = 14
+
+/// One Huffman table, indexed by the next 14 bits. The low byte of an entry is how many bits the
+/// code takes, the next is how many bits of difference follow. When both fit in the 14 bits, the
+/// difference itself is in the top half and the second byte is 0.
+priv fn huffman(counts: [u8], symbols: [u8]) -> Vec<u32> {
+    let table = Vec.filled<u32>(1u64 << PEEK, 0)
+    let code: u64 = 0
+    let k: u64 = 0
+    for n in 1..17u64 {
+        for _ in 0..counts[n - 1].to_u64() {
+            if k >= symbols.len() || n > PEEK { return move table }
+            let extra = symbols[k].to_u64()
+            let first = code << (PEEK - n)
+            for i in 0..1u64 << (PEEK - n) {
+                if first + i >= table.len() { return move table }
+                let whole = n + extra
+                table[first + i] = if extra <= 16 && whole <= PEEK {
+                    let raw = if extra == 0 { 0 } else { (i >> (PEEK - whole)) & ((1u64 << extra) - 1) }
+                    let d = signed_step(raw, extra)
+                    ((d.to_u64() & 0xffff) << 16 | whole).to_u32()
+                } else { (extra << 8 | n).to_u32() }
+            }
+            code += 1
+            k += 1
+        }
+        code = code << 1
+    }
+    move table
+}
+
+/// JPEG's way of writing a signed difference in `n` bits.
+@inline(always)
+@overflow(wrap)
+priv fn signed_step(raw: u64, n: u64) -> i64 {
+    if n == 0 { 0 } else if raw >> (n - 1) == 0 { raw.to_i64() - ((1i64 << n.to_i64()) - 1) } else { raw.to_i64() }
+}
+
+/// Bits waiting to be read, first bit at the top.
+@derive(Copy)
+priv struct Bits { word: u64 = 0, n: u64 = 0, at: u64 = 0 }
+
+/// Top up to at least 32 bits. A 0xff in the data is followed by a stuffed zero byte.
+@inline(always)
+@overflow(wrap)
+priv fn refill(mut r: Bits, b: [u8]) {
+    if r.n >= 32 { return }
+    if r.at + 4 <= b.len() {
+        let w = std.bytes.load_u32_be(b, r.at)
+        // True when no byte of `w` is 0xff.
+        if ((w & 0x7f7f7f7f) + 0x01010101) & w & 0x80808080 == 0 {
+            r.word = r.word | (w.to_u64() << (32 - r.n))
+            r.n += 32
+            r.at += 4
+            return
+        }
+    }
+    refill_slow(mut r, b)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn refill_slow(mut r: Bits, b: [u8]) {
+    while r.n <= 56 {
+        let v: u64 = 0
+        if r.at < b.len() {
+            v = b[r.at].to_u64()
+            r.at += 1
+            if v == 0xff {
+                if r.at < b.len() && b[r.at] == 0 { r.at += 1 } else { v = 0; r.at = b.len() }
+            }
+        }
+        r.word = r.word | (v << (56 - r.n))
+        r.n += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn next_step(mut r: Bits, b: [u8], table: [u32]) -> i64 {
+    refill(mut r, b)
+    let e = table[r.word >> (64 - PEEK)].to_u64()
+    let used = e & 0xff
+    r.word = r.word << used
+    r.n -= used
+    let extra = (e >> 8) & 0xff
+    if extra == 0 { return (e.to_u32().to_i32() >> 16).to_i64() }
+    let raw = r.word >> (64 - extra)
+    r.word = r.word << extra
+    r.n -= extra
+    signed_step(raw, extra)
+}
+
+priv fn cr2(b: [u8], s: Strip) -> Option<Sensor> {
+    if be16(b, 0) != 0xffd8 { return .None }
+    let tables = Vec.filled<Vec<u32>>(4, [])
+    let p: u64 = 2
+    let w: u64 = 0
+    let h: u64 = 0
+    let parts: u64 = 0
+    let bits_each: u64 = 14
+    let pick: [u64; 4] = [0, 0, 0, 0]
+    loop {
+        if p + 4 > b.len() || b[p] != 0xff { return .None }
+        let kind = b[p + 1]
+        let n = be16(b, p + 2)
+        let body = p + 4
+        if n < 2 || p + 2 + n > b.len() { return .None }
+        match kind {
+            0xc4 => {
+                let q = body
+                while q + 17 <= p + 2 + n {
+                    let slot = (b[q] & 3).to_u64()
+                    let total: u64 = 0
+                    for i in 0..16u64 { total += b[q + 1 + i].to_u64() }
+                    if q + 17 + total > b.len() { return .None }
+                    tables[slot] = huffman(b[q + 1..q + 17], b[q + 17..q + 17 + total])
+                    q += 17 + total
+                }
+            }
+            0xc3 => {
+                if n < 8 || b[body] < 2 || b[body] > 16 || n < 8 + b[body + 5].to_u64() * 3 { return .None }
+                bits_each = b[body].to_u64()
+                h = be16(b, body + 1)
+                parts = b[body + 5].to_u64()
+                w = be16(b, body + 3) * parts
+                if parts == 0 || parts > 4 { return .None }
+                // Canon's reduced-size sRAW samples colour at half rate; LibRaw reads those.
+                for c in 0..parts { if b[body + 7 + c * 3] != 0x11 { return .None } }
+            }
+            0xda => {
+                if parts == 0 || n < 6 + parts * 2 { return .None }
+                for c in 0..parts { pick[c] = (b[body + 2 + c * 2] >> 4).to_u64() & 3 }
+                // Only "predict from the left" is used by Canon.
+                if b[body + 1 + parts * 2] != 1 { return .None }
+                p += 2 + n
+                break
+            }
+            _ => ()
+        }
+        p += 2 + n
+    }
+    if w == 0 || h == 0 || w * h > 400000000 { return .None }
+    for c in 0..parts { if tables[pick[c]].is_empty() { return .None } }
+    let px = Vec.filled<u16>(w * h, 0)
+    let (count, a, z) = if s.slices[0] == 0 { (0u64, w, w) } else { (s.slices[0], s.slices[1], s.slices[2]) }
+    if count * a + z != w || (parts == 2 && (a % 2 != 0 || z % 2 != 0)) { return .None }
+    let bits = Bits { at: p }
+    let start: i64 = 1i64 << (bits_each.to_i64() - 1)
+    if parts == 2 { cr2_two(b, mut bits, tables[pick[0]].view_of(), tables[pick[1]].view_of(), start, w, h, count, a, z, mut px.slice_mut(0, w * h)) }
+    else { cr2_any(b, mut bits, tables, pick, parts, start, w, h, count, a, z, mut px.slice_mut(0, w * h)) }
+    .Some(Sensor { w, h, px: move px })
+}
+
+/// Two interleaved components, which is what most Canon bodies write. Kept apart from `cr2_any` so
+/// the two predictors stay in registers.
+@overflow(wrap)
+priv fn cr2_two(b: [u8], mut bits: Bits, t0: [u32], t1: [u32], start: i64, w: u64, h: u64, count: u64, a: u64, z: u64, mut out: [u16]) {
+    let r = bits
+    let top0 = start
+    let top1 = start
+    let p0: i64 = 0
+    let p1: i64 = 0
+    // `col` counts along the coded line, which wraps through the slices at its own pace.
+    let col: u64 = 0
+    for slice in 0..count + 1 {
+        let sw = if slice < count { a } else { z }
+        for y in 0..h {
+            let row = y * w + slice * a
+            let x: u64 = 0
+            while x + 1 < sw {
+                if col == 0 {
+                    top0 += next_step(mut r, b, t0)
+                    top1 += next_step(mut r, b, t1)
+                    p0 = top0
+                    p1 = top1
+                } else {
+                    p0 += next_step(mut r, b, t0)
+                    p1 += next_step(mut r, b, t1)
+                }
+                out[row + x] = p0.to_u16()
+                out[row + x + 1] = p1.to_u16()
+                x += 2
+                col += 2
+                if col >= w { col = 0 }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn cr2_any(b: [u8], mut bits: Bits, tables: Vec<Vec<u32>>, pick: [u64; 4], parts: u64, start: i64, w: u64, h: u64, count: u64, a: u64, z: u64, mut out: [u16]) {
+    let r = bits
+    let top: [i64; 4] = [start, start, start, start]
+    let left: [i64; 4] = [0, 0, 0, 0]
+    let col: u64 = 0
+    let c: u64 = 0
+    for slice in 0..count + 1 {
+        let sw = if slice < count { a } else { z }
+        for y in 0..h {
+            let row = y * w + slice * a
+            for x in 0..sw {
+                let d = next_step(mut r, b, tables[pick[c]].view_of())
+                if col < parts { top[c] += d; left[c] = top[c] } else { left[c] += d }
+                out[row + x] = left[c].to_u16()
+                col += 1
+                c += 1
+                if c == parts { c = 0 }
+                if col >= w { col = 0; c = 0 }
+            }
+        }
+    }
+}

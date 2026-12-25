@@ -1,0 +1,266 @@
+namespace lumen
+
+// From sensor values to an upright picture in linear light, ready to be developed.
+
+/// What the shim reports about a file. `lm_open` in `native/libraw_shim.c` names each slot.
+@derive(Copy)
+pub struct Facts {
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub flip: i32 = 0
+    pub bayer: bool = true
+    pub filters: u32 = 0
+    pub white: f32 = 16383.0
+    pub black: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// As-shot white balance, with green at 1.
+    pub wb: [f32; 3] = [1.0, 1.0, 1.0]
+    /// Balanced camera RGB to linear sRGB, row by row.
+    pub cam: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+/// An upright picture in balanced, linear camera RGB, where 1 is the brightest value green can
+/// record. Four `f16` per pixel.
+pub struct Scene {
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub px: Vec<f16> = []
+    pub cam: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    /// The brightest neutral the file can hold, after highlight recovery.
+    pub white: f32 = 1.0
+}
+
+/// The colour (0 red, 1 green, 2 blue) at a sensor position.
+@inline(always)
+@overflow(wrap)
+priv fn site(filters: u32, x: u64, y: u64) -> u64 {
+    let c = (filters >> ((((y << 1) & 14) | (x & 1)) << 1).to_u32()) & 3
+    if c == 3 { 1 } else { c.to_u64() }
+}
+
+/// How each step of the 2x2 tile contributes: which channel it is, its black level and its gain.
+@derive(Copy)
+priv struct Tile { c: [u64; 4], black: [f32; 4], gain: [f32; 4], limit: f32 }
+
+priv fn tile_of(f: Facts) -> Tile {
+    let t = Tile { c: [0, 1, 1, 2], black: f.black, gain: [1.0, 1.0, 1.0, 1.0], limit: 1.0 }
+    for i in 0..4u64 {
+        t.c[i] = site(f.filters, i & 1, i >> 1)
+        t.gain[i] = f.wb[t.c[i]] / std.f32.max(f.white - f.black[i], 1.0)
+    }
+    t.limit = std.f32.max(1.0, std.f32.min(f.wb[0], f.wb[2]))
+    t
+}
+
+/// Green clips first. Where it has, red and blue often still hold detail, so follow them up to the
+/// point where they clip too. That keeps blown areas neutral instead of pink.
+@inline(always)
+priv fn recover(r: f32, g: f32, b: f32, limit: f32) -> simd<f32, 4> {
+    let r2 = std.f32.min(r, limit)
+    let b2 = std.f32.min(b, limit)
+    if g < 0.92 { return std.simd.f32x4.from_array([r2, g, b2, 1.0]) }
+    let k = std.f32.min((g - 0.92) * 14.0, 1.0)
+    let g2 = std.f32.max(g, std.f32.min(r2, b2))
+    let lo = g + (g2 - g) * k
+    // A clipped green under dimmer red and blue is a real colour. A clipped everything is white.
+    let top = std.f32.max(r2, b2)
+    let pull = if top > lo { k } else { 0.0 }
+    std.simd.f32x4.from_array([r2 + (std.f32.min(r2, lo * 1.15) - r2) * pull, lo, b2 + (std.f32.min(b2, lo * 1.15) - b2) * pull, 1.0])
+}
+
+/// EXIF orientation from LibRaw's flip code.
+pub fn turn_of(flip: i32) -> u8 { match flip { 3 => 3, 5 => 8, 6 => 6, _ => 1 } }
+
+/// Where output pixel (x, y) comes from in a `w` by `h` source, for orientation `turn`.
+@inline(always)
+@overflow(wrap)
+pub fn unturn(turn: u8, x: u64, y: u64, w: u64, h: u64) -> (u64, u64) {
+    match turn {
+        3 => (w - 1 - x, h - 1 - y)
+        6 => (y, h - 1 - x)
+        8 => (w - 1 - y, x)
+        _ => (x, y)
+    }
+}
+
+/// Half-size: every 2x2 tile becomes one pixel with no interpolation, so it is quick and has no
+/// demosaic artefacts. A 24 MP file gives 6 MP, which is more than most windows show.
+pub fn half_scene(raw: [u16], f: Facts, turn: u8) -> Scene needs { std.tasks.Tasks } {
+    let sw = f.w / 2
+    let sh = f.h / 2
+    let side = turn == 6 || turn == 8
+    let w = if side { sh } else { sw }
+    let h = if side { sw } else { sh }
+    let t = tile_of(f)
+    let px = Vec.filled<f16>(w * h * 4, 0.0)
+    let rw = f.w
+    std.tasks.par_for_chunks_mut(mut px, w * 4 * 32) { i, mut rows => half_rows(raw, rw, sw, sh, t, turn, w, i * 32, mut rows) }
+    Scene { w, h, px: move px, cam: f.cam, white: t.limit }
+}
+
+@overflow(wrap)
+priv fn half_rows(raw: [u16], rw: u64, sw: u64, sh: u64, t: Tile, turn: u8, w: u64, y0: u64, mut out: [f16]) {
+    let n = out.len() / (w * 4)
+    for r in 0..n {
+        for x in 0..w {
+            let (sx, sy) = unturn(turn, x, y0 + r, sw, sh)
+            let at = sy * 2 * rw + sx * 2
+            let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            v[t.c[0]] += (raw[at].to_f32() - t.black[0]) * t.gain[0]
+            v[t.c[1]] += (raw[at + 1].to_f32() - t.black[1]) * t.gain[1]
+            v[t.c[2]] += (raw[at + rw].to_f32() - t.black[2]) * t.gain[2]
+            v[t.c[3]] += (raw[at + rw + 1].to_f32() - t.black[3]) * t.gain[3]
+            std.simd.f16x4.store_slice(recover(v[0], v[1] * 0.5, v[2], t.limit).to_f16(), mut out, (r * w + x) * 4)
+        }
+    }
+}
+
+/// Full size, for 1:1 viewing and export. Malvar's 5x5 filters fill in the two colours each site
+/// didn't record, steered by the detail in the one it did.
+pub fn full_scene(raw: [u16], f: Facts, turn: u8) -> Scene needs { std.tasks.Tasks } {
+    let side = turn == 6 || turn == 8
+    let w = if side { f.h } else { f.w }
+    let h = if side { f.w } else { f.h }
+    let t = tile_of(f)
+    // Balance first, so the filters compare like with like.
+    let flat = Vec.filled<f32>(f.w * f.h, 0.0)
+    let rw = f.w
+    let rh = f.h
+    std.tasks.par_for_chunks_mut(mut flat, rw * 32) { i, mut rows => level_rows(raw[i * 32 * rw..i * 32 * rw + rows.len()], rw, t, mut rows) }
+    let px = Vec.filled<f16>(w * h * 4, 0.0)
+    let src = flat.view_of()
+    std.tasks.par_for_chunks_mut(mut px, w * 4 * 16) { i, mut rows => full_rows(src, rw, rh, t, turn, w, i * 16, mut rows) }
+    Scene { w, h, px: move px, cam: f.cam, white: t.limit }
+}
+
+@overflow(wrap)
+priv fn level_rows(raw: [u16], w: u64, t: Tile, mut out: [f32]) {
+    for y in 0..out.len() / w {
+        let k = (y & 1) * 2
+        for x in 0..w { out[y * w + x] = (raw[y * w + x].to_f32() - t.black[k + (x & 1)]) * t.gain[k + (x & 1)] }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn near(s: [f32], w: u64, h: u64, x: i64, y: i64) -> f32 {
+    // Reflect at the edges, which keeps the colour pattern in step.
+    let x2 = if x < 0 { - x } else if x >= w.to_i64() { 2 * w.to_i64() - 2 - x } else { x }
+    let y2 = if y < 0 { - y } else if y >= h.to_i64() { 2 * h.to_i64() - 2 - y } else { y }
+    s[y2.to_u64() * w + x2.to_u64()]
+}
+
+@overflow(wrap)
+priv fn full_rows(s: [f32], w: u64, h: u64, t: Tile, turn: u8, ow: u64, y0: u64, mut out: [f16]) {
+    let n = out.len() / (ow * 4)
+    for r in 0..n {
+        for ox in 0..ow {
+            let (ux, uy) = unturn(turn, ox, y0 + r, w, h)
+            let x = ux.to_i64()
+            let y = uy.to_i64()
+            let c = near(s, w, h, x, y)
+            let e1 = near(s, w, h, x - 1, y) + near(s, w, h, x + 1, y)
+            let n1 = near(s, w, h, x, y - 1) + near(s, w, h, x, y + 1)
+            let e2 = near(s, w, h, x - 2, y) + near(s, w, h, x + 2, y)
+            let n2 = near(s, w, h, x, y - 2) + near(s, w, h, x, y + 2)
+            let d = near(s, w, h, x - 1, y - 1) + near(s, w, h, x + 1, y - 1) + near(s, w, h, x - 1, y + 1) + near(s, w, h, x + 1, y + 1)
+            let here = t.c[(uy & 1) * 2 + (ux & 1)]
+            let rgb: [f32; 3] = [0.0, 0.0, 0.0]
+            if here == 1 {
+                // Red or blue sits to the sides; the other sits above and below.
+                let row = t.c[(uy & 1) * 2 + (1 - (ux & 1))]
+                rgb[1] = c
+                rgb[row] = (c * 5.0 + e1 * 4.0 - d - e2 + n2 * 0.5) * 0.125
+                rgb[2 - row] = (c * 5.0 + n1 * 4.0 - d - n2 + e2 * 0.5) * 0.125
+            } else {
+                rgb[here] = c
+                rgb[1] = (c * 4.0 + (e1 + n1) * 2.0 - e2 - n2) * 0.125
+                rgb[2 - here] = (c * 6.0 + d * 2.0 - (e2 + n2) * 1.5) * 0.125
+            }
+            std.simd.f16x4.store_slice(recover(rgb[0], std.f32.max(rgb[1], 0.0), rgb[2], t.limit).to_f16(), mut out, (r * ow + ox) * 4)
+        }
+    }
+}
+
+/// For sensors that aren't Bayer: LibRaw has already made linear RGB, so balance and turn it.
+pub fn rgb_scene(rgb: [u16], w0: u64, h0: u64, f: Facts, turn: u8) -> Scene needs { std.tasks.Tasks } {
+    let side = turn == 6 || turn == 8
+    let w = if side { h0 } else { w0 }
+    let h = if side { w0 } else { h0 }
+    let limit = std.f32.max(1.0, std.f32.min(f.wb[0], f.wb[2]))
+    let k: [f32; 3] = [f.wb[0] / 65535.0, f.wb[1] / 65535.0, f.wb[2] / 65535.0]
+    let px = Vec.filled<f16>(w * h * 4, 0.0)
+    std.tasks.par_for_chunks_mut(mut px, w * 4 * 32) { i, mut rows =>
+        for r in 0..rows.len() / (w * 4) {
+            for x in 0..w {
+                let (sx, sy) = unturn(turn, x, i * 32 + r, w0, h0)
+                let at = (sy * w0 + sx) * 3
+                let v = recover(rgb[at].to_f32() * k[0], rgb[at + 1].to_f32() * k[1], rgb[at + 2].to_f32() * k[2], limit)
+                std.simd.f16x4.store_slice(v.to_f16(), mut rows, (r * w + x) * 4)
+            }
+        }
+    }
+    Scene { w, h, px: move px, cam: f.cam, white: limit }
+}
+
+/// Shrink a scene to `w` by `h`, averaging in linear light the way a lens would.
+pub fn shrink(s: Scene, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    if w == 0 || h == 0 || s.w == 0 || s.h == 0 { return Scene {} }
+    let across = spans(s.w, w)
+    let down = spans(s.h, h)
+    let px = Vec.filled<f16>(w * h * 4, 0.0)
+    let src = s.px.view_of()
+    let sw = s.w
+    std.tasks.par_for_chunks_mut(mut px, w * 4 * 8) { i, mut rows =>
+        let line = Vec.filled<f32>(sw * 4, 0.0)
+        for r in 0..rows.len() / (w * 4) {
+            shrink_row(src, sw, across.view_of(), down[i * 8 + r], mut line, mut rows[r * w * 4..(r + 1) * w * 4])
+        }
+    }
+    Scene { w, h, px: move px, cam: s.cam, white: s.white }
+}
+
+/// The source pixels one output pixel covers, with the share of the first and the last.
+@derive(Copy)
+priv struct Span { from: u64, to: u64, first: f32, last: f32, scale: f32 }
+
+priv fn spans(n: u64, m: u64) -> Vec<Span> {
+    let step = n.to_f64() / m.to_f64()
+    let out = Vec.with_capacity<Span>(m)
+    for i in 0..m {
+        let a = i.to_f64() * step
+        let b = std.f64.min((i + 1).to_f64() * step, n.to_f64())
+        let from = std.num.min(a.to_u64(), n - 1)
+        let to = std.num.min(std.f64.ceil(b).to_u64(), n)
+        if to <= from + 1 { out.push(Span { from, to: from + 1, first: 1.0, last: 1.0, scale: 1.0 }) }
+        else { out.push(Span { from, to, first: (from.to_f64() + 1.0 - a).to_f32(), last: (b - to.to_f64() + 1.0).to_f32(), scale: (1.0 / (b - a)).to_f32() }) }
+    }
+    move out
+}
+
+@inline(always)
+priv fn share(s: Span, i: u64) -> f32 {
+    if s.to == s.from + 1 { 1.0 } else if i == s.from { s.first } else if i + 1 == s.to { s.last } else { 1.0 }
+}
+
+@overflow(wrap)
+priv fn shrink_row(src: [f16], sw: u64, across: [Span], down: Span, mut line: Vec<f32>, mut out: [f16]) {
+    let n = sw * 4
+    let acc = line.slice_mut(0, n)
+    for y in down.from..down.to {
+        let k = std.simd.f32x8.splat(share(down, y) * down.scale)
+        let row = src[y * n..(y + 1) * n]
+        let x: u64 = 0
+        while x + 8 <= n {
+            let v = std.simd.f16x8.load_slice(row, x).to_f32() * k
+            std.simd.f32x8.store_slice(if y == down.from { v } else { v + std.simd.f32x8.load_slice(acc, x) }, mut acc, x)
+            x += 8
+        }
+        while x < n { acc[x] = (if y == down.from { 0.0 } else { acc[x] }) + row[x].to_f32() * share(down, y) * down.scale; x += 1 }
+    }
+    for i in 0..across.len() {
+        let s = across[i]
+        let v = std.simd.f32x4.splat(0.0)
+        for x in s.from..s.to { v = v + std.simd.f32x4.load_slice(acc, x * 4) * std.simd.f32x4.splat(share(s, x)) }
+        std.simd.f16x4.store_slice((v * std.simd.f32x4.splat(s.scale)).to_f16(), mut out, i * 4)
+    }
+}

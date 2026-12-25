@@ -1,0 +1,52 @@
+namespace lumen
+
+// Matching an untouched photo to the brightness of the camera's own JPEG.
+
+/// Scene light that the default curve shows as linear display light `y`.
+priv fn unfilm(y: f32, white: f32) -> f32 {
+    let top = 1.0 / (1.0 + 4.5555556 * std.f32.pow(0.18 / std.f32.max(white, 0.36), SLOPE))
+    let at = std.f32.clamp(y * top, 0.0001, 0.985)
+    0.18 / std.f32.pow((1.0 / at - 1.0) / 4.5555556, 1.0 / SLOPE)
+}
+
+/// The exposure that brings `s` to the brightness of the camera's `jpeg`, compared at five points
+/// of their brightness ranges. 1 when there is nothing to compare.
+pub fn match_exposure(s: Scene, jpeg: Pic) -> f32 {
+    let theirs: Vec<f32> = []
+    let ours: Vec<f32> = []
+    let n = jpeg.w * jpeg.h
+    let hop = std.num.max(n / 6000, 1)
+    let i: u64 = 0
+    while i < n {
+        let p = jpeg.px.view_of()[i * 4..i * 4 + 4]
+        theirs.push(0.2126 * decode(p[0].to_f32() / 255.0) + 0.7152 * decode(p[1].to_f32() / 255.0) + 0.0722 * decode(p[2].to_f32() / 255.0))
+        i += hop
+    }
+    let m = s.w * s.h
+    let c = s.cam
+    let step = std.num.max(m / 6000, 1)
+    let j: u64 = 0
+    while j < m {
+        let r = s.px[j * 4].to_f32()
+        let g = s.px[j * 4 + 1].to_f32()
+        let b = s.px[j * 4 + 2].to_f32()
+        ours.push(0.2126 * (c[0] * r + c[1] * g + c[2] * b) + 0.7152 * (c[3] * r + c[4] * g + c[5] * b) + 0.0722 * (c[6] * r + c[7] * g + c[8] * b))
+        j += step
+    }
+    if theirs.len() < 64 || ours.len() < 64 { return 1.0 }
+    theirs.sort_by { a, b => std.Ord.cmp((a * 1000000.0).to_i64(), (b * 1000000.0).to_i64()) }
+    ours.sort_by { a, b => std.Ord.cmp((a * 1000000.0).to_i64(), (b * 1000000.0).to_i64()) }
+    let sum: f32 = 0.0
+    let weight: f32 = 0.0
+    for q in [0.30f32, 0.45, 0.55, 0.65, 0.78] {
+        let y = theirs[(theirs.len().to_f32() * q).to_u64()]
+        let x = ours[(ours.len().to_f32() * q).to_u64()]
+        // Skip points that are near black or blown, which say little about exposure.
+        if y > 0.004 && y < 0.9 && x > 0.0002 {
+            sum += std.f32.log2(unfilm(y, s.white) / x)
+            weight += 1.0
+        }
+    }
+    if weight == 0.0 { return 1.0 }
+    std.f32.exp2(std.f32.clamp(sum / weight, -1.5, 3.0))
+}
