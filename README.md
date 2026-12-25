@@ -54,11 +54,11 @@ Double-click a slider or color wheel to reset it.
 Anything LibRaw can read. Blood decodes the most common Sony and Canon files itself, with exactly the
 same sensor values and in a fraction of the time:
 
-| | LibRaw | Blood |
-|---|---|---|
-| Sony A7 III, compressed ARW | 62 ms | 5 ms |
-| Canon 5D Mark III, CR2 | 244 ms | 90 ms |
-| Canon 5DS, CR2 | 559 ms | 269 ms |
+| | LibRaw | Blood, one core | Blood, all cores |
+|---|---|---|---|
+| Sony A7 III, compressed ARW | 62 ms | 30 ms | 5 ms |
+| Canon 5D Mark III, CR2 | 244 ms | 89 ms | 90 ms |
+| Canon 5DS, CR2 | 559 ms | 268 ms | 269 ms |
 
 That covers Sony's lossy compressed ARW and full-size Canon CR2. Lossless and uncompressed ARW, the
 oldest Sony DSLRs, reduced-size sRAW, a few PowerShots, CR3 and every other brand go through LibRaw.
@@ -86,8 +86,11 @@ copies of six files, so a cold external drive will be slower the first time.
 ## Not yet
 
 Lens corrections, noise reduction, masks, `.cube` files, export formats other than JPEG, and camera
-details in exported files. Cameras that correct lens distortion in their own JPEGs show a small shift
-when the RAW replaces the preview.
+details in exported files.
+
+Some cameras correct lens distortion in their own JPEGs, such as Sony's RX series and Nikon's Z. As
+Hemolumen doesn't yet, the framing visibly changes when the RAW replaces the preview, most of all on
+tight crops.
 
 ## The code
 

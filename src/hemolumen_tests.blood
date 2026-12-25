@@ -332,3 +332,13 @@ test "the quick logarithm and power are close enough" {
 test "every slider starts where an untouched edit has it" {
     for p in PARAMS { assert param(Edit {}, p.id) == p.usual }
 }
+
+test "picking a photo before its file is read doesn't give it another photo's edits" {
+    let old = Work { id: 1, edit: Edit { look: 4 } }
+    // Listed with the old photo's work, then only picked.
+    let got = settle_work(Work { flag: .Pick, ..old }, old, Work {})
+    assert got.edit == Edit {} && got.flag is .Pick
+    // An edit made meanwhile stays, and so does this photo's own saved flag.
+    let mine = settle_work(Work { edit: Edit { look: 7 }, ..old }, old, Work { id: 2, flag: .Reject })
+    assert mine.edit.look == 7 && mine.flag is .Reject
+}

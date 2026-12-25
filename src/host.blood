@@ -73,6 +73,15 @@ priv fn finished(d: Done) -> Option<(Kind, u64)> {
     }
 }
 
+/// A photo is listed with a guess, the work last saved for its place. Once it turns out to be another
+/// photo, its own work replaces the guess, except for what you changed in the meantime.
+priv fn settle_work(now: Work, guess: Work, own: Work) -> Work {
+    let out = own
+    if now.edit != guess.edit { out.edit = now.edit }
+    if now.flag != guess.flag { out.flag = now.flag }
+    out
+}
+
 /// Settle which saved work belongs to a photo, now that its file has been read.
 priv fn identify(mut a: App, mut e: Eye, i: u64, id: u64) {
     if a.photos[i].sure { return }
@@ -83,8 +92,7 @@ priv fn identify(mut a: App, mut e: Eye, i: u64, id: u64) {
     let saved: Option<Work> = .None
     if e.book.exactly(id, place(a.photos[i].path)) is .Some(w) { saved = .Some(w) }
     else if e.book.of_photo.get_view(id) is .Some(at) { if !e.here.contains(std.hash.fnv1a(at)) { saved = e.book.exactly(id, at) } }
-    // Anything you did while it was still loading was meant for the photo you were looking at.
-    a.photos[i].work = if a.photos[i].touched { had } else { saved ?? Work {} }
+    a.photos[i].work = settle_work(had, e.book.guess(place(a.photos[i].path)), saved ?? Work {})
     a.photos[i].work.id = id
     a.fresh = true
     if a.photos[i].work.edit != had.edit { a.redraw = true; a.replan = true }
@@ -310,8 +318,9 @@ priv fn staged(a: App, w: f32, h: f32) -> (f32, f32) {
     (w * k, h * k)
 }
 
-/// Whether the kept part of a half-size RAW has fewer pixels than the window can show.
+/// Whether a crop is so tight that the half-size RAW has fewer pixels than the window can show.
 priv fn small(a: App, s: Scene, c: Crop) -> bool {
+    if c.whole() { return false }
     let (sw, sh) = a.stage_px()
     let (w, h) = c.size(s.w, s.h)
     w < sw && h < sh
@@ -327,6 +336,15 @@ priv fn prepare(mut a: App, mut e: Eye, i: u64, c: Crop, full: bool) needs { std
     let (rw, rh) = if full { (e.full.scene.w, e.full.scene.h) } else { (e.half.scene.w, e.half.scene.h) }
     let (kw, kh) = c.size(rw, rh)
     let (w, h) = fit_in(kw, kh, sw, sh)
+    if full {
+        // Never more pixels than the half-size RAW has, so that sliders stay quick on large displays.
+        let k = std.f64.sqrt((e.half.scene.w * e.half.scene.h).to_f64() / (w * h).to_f64())
+        if k < 1.0 {
+            let less = fit_in(kw, kh, (w.to_f64() * k).to_u64(), (h.to_f64() * k).to_u64())
+            w = less.0
+            h = less.1
+        }
+    }
     if c.whole() { e.plain = if full { shrink(e.full.scene, w, h) } else { shrink(e.half.scene, w, h) }; return }
     let kept = if full { cut(e.full.scene, c, 0, 0, kw, kh) } else { cut(e.half.scene, c, 0, 0, kw, kh) }
     e.plain = if kw == w && kh == h { move kept } else { shrink(kept, w, h) }
