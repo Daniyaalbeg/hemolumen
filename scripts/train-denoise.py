@@ -1,61 +1,83 @@
-"""Reproduce the local wavelet gain regressor from the three CC0 training photographs.
-
-Run from the package root with NumPy and Pillow. The fourth camera (Canon)
-is held out. Only numeric gain weights are needed in the app.
-"""
+"""Fit the Blood wavelet network on aligned SIDD-CC RAW pairs. See docs/ml.md."""
+import os
 from pathlib import Path
 import numpy as np
-from PIL import Image
+from scipy.io import loadmat
+from scipy.ndimage import convolve1d, uniform_filter
+from scipy.optimize import minimize
+from model_assets import acquire
 
-rng = np.random.default_rng(420)
-root = Path("tests/photos/approved")
-knots = np.array([0, 0.5, 1, 1.5, 2, 3, 5, 9, 16, 32, 64], dtype=float)
-
-
-def blur(a, taps):
-    for axis in (0, 1):
-        a = sum(c * np.roll(a, s, axis) for s, c in taps)
-    return a
+data = Path(os.environ.get('HEMOLUMEN_TRAINING', 'build/training'))
+files = acquire('raw-pairs.tsv', data)
 
 
-def training_rows(name):
-    im = np.asarray(Image.open(root / (name + ".jpg")).convert("RGB"), dtype=float) / 255
-    im = np.where(im <= .04045, im / 12.92, ((im + .055) / 1.055) ** 2.4)
-    luma = im @ [.25, .5, .25]
-    for signal in (luma, im[..., 0] - im[..., 1], im[..., 2] - im[..., 1]):
-        for noise in (.002, .008, .025, .06):
-            clean = signal
-            noisy = clean + rng.normal(size=clean.shape) * noise
-            for level in range(3):
-                taps = list(zip(np.arange(-2, 3) * 2**level, np.array([1, 4, 6, 4, 1])/16))
-                a, b = blur(clean, taps), blur(noisy, taps)
-                sigma = noise * [.889, .2, .0857][level]
-                d, t = (noisy-b)/sigma, (clean-a)/sigma
-                energy = blur(d*d, list(zip([-1, 0, 1], [1/3]*3)))
-                crop = np.s_[16:-16:4, 16:-16:4]
-                yield (energy[crop].ravel(), d[crop].ravel(), t[crop].ravel())
-                clean, noisy = a, b
+def channels(path, wb):
+    raw = loadmat(path)['data']
+    green = (raw[::2, 1::2] + raw[1::2, ::2]) * .5
+    a, b = raw[::2, ::2] * wb[0], raw[1::2, 1::2] * wb[1]
+    return (a + green * 2 + b) * .25, a - green, b - green
 
 
-def rows(names):
-    return np.hstack([r for name in names for r in training_rows(name)])
+def blur(a, level):
+    taps = np.zeros(4 * 2**level + 1)
+    taps[::2**level] = np.array([1, 4, 6, 4, 1]) / 16
+    return convolve1d(convolve1d(a, taps, 0), taps, 1)
 
 
-# Linear spline regression with fixed knots and coefficient-domain squared loss.
-# Accumulate the tridiagonal normal equations without a dense observation matrix.
-x, y, target = rows(["2414.ARW", "2783.RAF", "3581.NEF"])
-i = np.clip(np.searchsorted(knots, x) - 1, 0, len(knots)-2)
-a = np.clip((x - knots[i]) / (knots[i+1] - knots[i]), 0, 1)
-lhs = np.zeros((len(knots), len(knots)))
-rhs = np.zeros(len(knots))
-for j, u in ((i, y*(1-a)), (i+1, y*a)):
-    np.add.at(rhs, j, u*target)
-    for k, v in ((i, y*(1-a)), (i+1, y*a)):
-        np.add.at(lhs, (j, k), u*v)
-weights = np.clip(np.linalg.solve(lhs, rhs), 0, 1)
-x, y, target = rows(["771.CR2"])
-error = np.mean((np.interp(x, knots, weights)*y-target)**2)
-baseline = np.mean((y-target)**2)
-print("gains", ", ".join(f"{z:.6f}" for z in weights))
-print(f"Canon held-out coefficient MSE {error:.5f}, noisy {baseline:.5f}")
-assert error < .8 * baseline
+def rows(gt, meta, photo):
+    info = loadmat(meta, simplify_cells=True)
+    wb = 1 / info['AsShotNeutral'].ravel()[::2].astype(np.float32)
+    if info['cfa_str'] == 'bggr':
+        wb = wb[::-1]
+    for a, b in zip(channels(gt, wb), channels(photo, wb)):
+        # Estimate local sensor variance from residuals, independently of wavelet band.
+        var = np.maximum(uniform_filter((b - a)**2, 41), 1e-9)
+        for j, sigma in enumerate((.889, .200, .0857)):
+            ref, soft = blur(a, j), blur(b, j)
+            d, target = b - soft, a - ref
+            noise = var * sigma**2
+            energy = uniform_filter(d*d, 3)
+            use = np.s_[32:-32:6, 32:-32:6]
+            yield np.stack([(energy/(energy+noise))[use], (d*d/(d*d+4*noise))[use],
+                            (d/np.sqrt(noise))[use], (target/np.sqrt(noise))[use]]).reshape(4, -1)
+            a, b = ref, soft
+
+
+def samples(paths):
+    return np.hstack([item for i in range(0, len(paths), 3) for item in rows(*paths[i:i+3])])
+
+
+def fit(data):
+    # Sufficient statistics of coefficient MSE in 128 x 128 feature cells.
+    u, v, d, target = data
+    idx = np.clip(np.rint(u*127), 0, 127).astype(int)*128 + np.clip(np.rint(v*127), 0, 127).astype(int)
+    mass, cross = [np.bincount(idx, weights=q, minlength=128**2) / len(idx) for q in (d*d, d*target)]
+    grid = np.arange(128**2)
+    x = np.column_stack([grid//128/127, grid%128/127, np.ones(len(grid))])
+    init = np.array([[1, 0, -t, w] for t, w in zip([0, .4, .55, .69, .82, .92], [.25, .4, .8, 1, 0, 0])])
+    init[1:, 1] = [.15, -.1, .05, .1, .03]
+
+    def objective(p):
+        weights = p[:-1].reshape(-1, 4)
+        h = np.maximum(0, x @ weights[:, :3].T)
+        y = h @ weights[:, 3] + p[-1]
+        dy = 2*(mass*y - cross)
+        dw = ((dy[:, None]*weights[:, 3])*(h > 0)).T @ x
+        grad = np.r_[np.column_stack([dw, dy @ h]).ravel(), dy.sum()]
+        return y @ (mass*y-2*cross)+1e-6*(p @ p), grad+2e-6*p
+
+    result = minimize(objective, np.r_[init.ravel(), .01], jac=True, method='L-BFGS-B',
+                      options={'maxiter': 550, 'ftol': 1e-12})
+    return result.x[:-1].reshape(-1, 4), result.x[-1]
+
+
+weights, bias = fit(samples(files[:-3]))
+u, v, d, t = samples(files[-3:])
+gain = np.clip(np.maximum(0, np.column_stack((u, v, np.ones_like(u))) @ weights[:, :3].T) @ weights[:, 3]+bias, 0, 1)
+print('Held out scene 0181, normalised coefficient MSE, input / estimate:', np.mean((d-t)**2), np.mean((gain*d-t)**2))
+assert np.mean((gain*d-t)**2) < np.mean((d-t)**2)
+print('priv const GAIN_BIAS: f32 = %.8f' % bias)
+print('priv const GAIN_NET: [[f32; 4]; 6] = [')
+for row in weights:
+    print('    [' + ', '.join('%.8f' % w for w in row) + '],')
+print(']')

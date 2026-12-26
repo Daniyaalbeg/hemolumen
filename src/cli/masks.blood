@@ -3,7 +3,7 @@ namespace hemolumen.cli
 priv fn import_layers(l: Line, home: str) -> u64 needs { std.sys.Fs } fails { hemolumen.Refusal } {
     try {
         let file = l.value("masks")
-        if std.sys.Fs.stat(file)?.len > 8000000 { fail usage("The masks file exceeds 8 MB.") }
+        if std.sys.Fs.stat(file)?.len > hemolumen.MASK_BYTES { fail usage("The masks file exceeds 12 MB.") }
         let layers = hemolumen.read_masks(std.sys.Fs.read(file)?)?
         if layers.is_empty() { return 0 }
         if l.has("dry-run") { return hemolumen.mask_key(std.json.encode(layers)) }

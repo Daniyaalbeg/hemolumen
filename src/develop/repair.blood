@@ -83,6 +83,6 @@ priv fn fill_patch(mut px: Vec<f16>, mask: Vec<u8>, w: u64, heal: bool, opacity:
 }
 
 priv fn needs_context(layers: Vec<Layer>) -> bool {
-    for m in layers { if m.repair() && m.enabled && !m.points.is_empty() { return true } }
+    for m in layers { if m.repair() && !m.generated() && m.enabled && !m.points.is_empty() { return true } }
     false
 }

@@ -37,7 +37,7 @@ priv fn plan(a: App, e: Eye, now: u64) -> Vec<Job> {
     let .Some(i) = a.current() else { return move to }
     if a.again { return move to }
     if a.assist.photo == .Some(i) {
-        to.push(Job { kind: .Assist, operation: a.assist.operation.clone(), photo: i, path: a.photos[i].path.clone(), home: a.styles.home.clone(), round: a.round, batch: a.assist.serial, edit: a.assist.edit, to: a.assist.reference.clone() })
+        to.push(Job { kind: .Assist, layer: a.assist.layer, operation: a.assist.operation.clone(), photo: i, path: a.photos[i].path.clone(), home: a.styles.home.clone(), round: a.round, batch: a.assist.serial, edit: a.assist.edit, to: a.assist.reference.clone() })
     }
     if a.styles.sheet.open {
         if a.styles.sheet.pics.is_empty() && !a.styles.sheet.failed {

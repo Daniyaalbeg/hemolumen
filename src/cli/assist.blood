@@ -2,19 +2,31 @@ namespace hemolumen.cli
 
 priv fn automatic_options(mut l: Line, home: str) needs { Hands, hemolumen.Metal } fails { hemolumen.Refusal } {
     let f = one(l,home)?
-    if l.has("auto") {
-        if l.has("masks") { fail usage("Choose --auto or --masks for this edit.") }
-        let kind = l.value("auto")
+    if l.has("auto") || l.has("generate") {
+        if l.has("masks") || l.has("match") || l.has("auto") && l.has("generate") {
+            fail usage("Choose one of --auto, --masks, --match or --generate.")
+        }
         let layers = hemolumen.load_masks(home,f.work.edit.masks) ?? { fail usage("Cannot read the existing masks.") }
-        if layers.len() >= 8 { fail usage("This photo already has eight masks.") }
-        let m = hemolumen.auto_mask(f.path,kind) ?? { fail usage("Could not isolate the region. Choose subject, sky or background on a photo with a clear region.") }
-        layers.push(move m)
+        if l.has("generate") {
+            let n = std.num.parse_u64(l.value("generate")) ?? 0
+            if n < 1 || n > layers.len() { fail usage("Choose an existing Remove layer, starting at 1.") }
+            let fill = hemolumen.generate_fill(f.path,f.work.edit,layers[n-1]) ?? {
+                fail usage("Generation failed. Paint an enabled Remove layer and install the local models with make models.")
+            }
+            layers[n-1].fill = move fill
+        } else {
+            if layers.len() >= 8 { fail usage("This photo already has eight masks.") }
+            let m = hemolumen.auto_mask(f.path,l.value("auto"),f.work.edit.lens) ?? {
+                fail usage("Could not isolate that region. Choose subject, background, sky, vegetation, people, skin, hair or portrait. Some need make models.")
+            }
+            layers.push(move m)
+        }
         if l.has("dry-run") { l.masks = .Some(hemolumen.mask_key(std.json.encode(layers))) }
         else {
             try {
                 std.sys.Fs.make_dir_all(home)?
                 l.masks = .Some(hemolumen.store_masks(home,layers)?)
-            } catch { std.sys.IoError { .. } => fail usage("Could not save the new selection.") }
+            } catch { std.sys.IoError { .. } | hemolumen.Unreadable { .. } => fail usage("Could not save the new selection.") }
         }
     }
     if l.has("match") {

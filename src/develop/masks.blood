@@ -11,6 +11,7 @@ pub struct Dab {
 pub struct Layer {
     pub kind: str
     pub alpha: str = ""
+    pub fill: Fill = Fill {}
     pub enabled: bool = true
     pub invert: bool = false
     pub opacity: f32 = 100.0
@@ -125,7 +126,8 @@ priv fn apply_local(s: Scene, r: Recipe) -> Scene needs { std.tasks.Tasks } {
         if !m.enabled || m.opacity == 0.0 || m.kind == "brush" && m.points.is_empty() && !m.invert { continue }
         let kind: u64 = if m.paintable() { 0 } else { match m.kind { "linear" => 1, "radial" => 2, _ => 3 } }
         let grid: Vec<f32> = if kind == 0 { strokes(m, shape) } else { [] }
-        if m.repair() && r.local.overlay != .Some(k) {
+        let generated = m.generated()
+        if m.repair() && !generated && r.local.overlay != .Some(k) {
             if m.points.is_empty() { continue }
             let mask = Vec.filled<u8>(w*s.h,0)
             std.tasks.par_for_chunks_mut(mut mask,w*16) { chunk, mut rows =>
@@ -142,6 +144,11 @@ priv fn apply_local(s: Scene, r: Recipe) -> Scene needs { std.tasks.Tasks } {
             fill_patch(mut px,mask,w,m.kind == "heal",m.opacity*0.01)
             continue
         }
+        let portrait = m.kind == "portrait" && r.local.overlay != .Some(k)
+        // The source already gives the first layer a read-only neighbour
+        // buffer. Only a portrait on top of earlier edits needs another copy.
+        let original: Vec<f16> = if portrait && k > 0 { px.clone() } else { [] }
+        let radius = skin_radius(part[2],part[3])
         let dx = (m.end_x - m.x) * shape
         let dy = m.end_y - m.y
         let inv = 1.0 / std.f32.max(dx * dx + dy * dy, 0.0000001)
@@ -178,10 +185,20 @@ priv fn apply_local(s: Scene, r: Recipe) -> Scene needs { std.tasks.Tasks } {
                     }
                     let t = (if m.invert { 1.0 - f } else { f }) * m.opacity * 0.01
                     if t <= 0.0 { continue }
+                    if generated && !show {
+                        let rgb = sample_fill(m.fill,x,y)
+                        rows[at] = (a+t*(rgb.lane(0)-a)).to_f16()
+                        rows[at+1] = (b+t*(rgb.lane(1)-b)).to_f16()
+                        rows[at+2] = (d+t*(rgb.lane(2)-d)).to_f16()
+                        continue
+                    }
+                    let src = if !portrait { std.simd.f32x4.from_array([a,b,d,0.0]) }
+                        else if k == 0 { retouch(s.px,w,i,chunk*16+j,radius) }
+                        else { retouch(original,w,i,chunk*16+j,radius) }
                     let sat = m.saturation * 0.01
-                    let red = if show { 1.0 } else { (a + (a - gray) * sat) * ev * warm }
-                    let green = if show { 0.02 } else { (b + (b - gray) * sat) * ev }
-                    let blue = if show { 0.12 } else { (d + (d - gray) * sat) * ev / warm }
+                    let red = if show { 1.0 } else { (src.lane(0) + (a - gray) * sat) * ev * warm }
+                    let green = if show { 0.02 } else { (src.lane(1) + (b - gray) * sat) * ev }
+                    let blue = if show { 0.12 } else { (src.lane(2) + (d - gray) * sat) * ev / warm }
                     let mix = if show { t * 0.52 } else { t }
                     rows[at] = std.f32.clamp(a + mix * (red - a), -65504.0, 65504.0).to_f16()
                     rows[at + 1] = std.f32.clamp(b + mix * (green - b), -65504.0, 65504.0).to_f16()

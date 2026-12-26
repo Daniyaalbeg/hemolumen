@@ -33,6 +33,7 @@ pub enum Kind {
 
 pub struct Job {
     operation: str = ""
+    layer: u64 = 0
     cx: f32 = 0.5, cy: f32 = 0.5
     output: Output = Output {}
     entries: Vec<Sample> = []
@@ -58,7 +59,7 @@ pub struct Job {
 /// Something finished, with the folder it was for. Another folder may be open by the time it lands.
 pub struct Sent { pub round: u64, pub done: Done }
 
-pub enum Assistance { Selection(Layer), Grade(Curves), Unavailable }
+pub enum Assistance { Selection(Layer), Generated(Fill), Grade(Curves), Unavailable }
 
 pub enum Done {
     Assisted { photo: u64, serial: u64, result: Assistance }

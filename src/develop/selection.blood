@@ -2,7 +2,12 @@ namespace hemolumen
 
 pub const MATTE: u64 = 512
 
-pub fn Layer.automatic(m: Layer) -> bool { m.kind == "subject" || m.kind == "background" || m.kind == "sky" }
+pub fn Layer.automatic(m: Layer) -> bool {
+    match m.kind {
+        "subject" | "background" | "sky" | "vegetation" | "people" | "skin" | "hair" | "portrait" => true
+        _ => false
+    }
+}
 pub fn Layer.repair(m: Layer) -> bool { m.kind == "heal" || m.kind == "remove" }
 pub fn Layer.paintable(m: Layer) -> bool { m.kind == "brush" || m.repair() || m.automatic() }
 

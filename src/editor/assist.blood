@@ -4,14 +4,15 @@ priv struct AssistantJob {
     serial: u64 = 0
     photo: Option<u64> = .None
     edit: Edit = Edit {}
+    layer: u64 = 0
     operation: str = ""
     reference: str = ""
 }
 
 priv fn start_assist(mut a: App, operation: str, reference: str) {
     if a.assist.photo is .Some(_) { a.note = "An analysis is still running"; return }
-    a.assist = AssistantJob { serial: a.assist.serial+1, photo: a.current(), edit: a.edit(), operation: operation.clone(), reference: reference.clone() }
-    a.note = if operation == "match" { "Matching colours…" } else { "Selecting $operation…" }
+    a.assist = AssistantJob { layer: a.tools.selected, serial: a.assist.serial+1, photo: a.current(), edit: a.edit(), operation: operation.clone(), reference: reference.clone() }
+    a.note = if operation == "generate" { "Generating replacement…" } else if operation == "match" { "Matching colours…" } else { "Selecting $operation…" }
     a.replan = true
     a.fresh = true
 }
@@ -19,10 +20,28 @@ priv fn start_assist(mut a: App, operation: str, reference: str) {
 priv fn finish_assist(mut a: App, photo: u64, serial: u64, move result: Assistance) {
     if a.assist.serial != serial || a.assist.photo != .Some(photo) { return }
     a.assist.photo = .None
-    if a.current() != .Some(photo) || a.edit() != a.assist.edit || a.tools.dirty { a.note = "Photo changed, analysis cancelled"; return }
+    if a.current() != .Some(photo) || a.edit() != a.assist.edit || a.tools.dirty || a.tools.pen || a.tools.slide is .Some(_) { a.note = "Photo changed, analysis cancelled"; return }
     a.fresh = true
     match move result {
-        .Unavailable => a.note = if a.assist.operation == "match" { "Could not read the reference" } else { "No clear ${a.assist.operation} found" }
+        .Unavailable => a.note = match a.assist.operation {
+            "match" => "Could not read the reference"
+            "generate" => "Could not fill selection. Check brush and installed models."
+            "skin" | "hair" | "portrait" | "vegetation" => "No clear ${a.assist.operation} found. Check installed models."
+            _ => "No clear ${a.assist.operation} found"
+        }
+        .Generated(fill) => {
+            let k = a.assist.layer
+            if !a.tools.open || a.tools.missing || k >= a.styles.table.layers.len() || a.tools.selected != k || a.styles.table.layers[k].kind != "remove" {
+                a.note = "Removal cancelled"
+                return
+            }
+            a.styles.table.layers[k].fill = move fill
+            a.tools.dirty = true
+            a.tools.overlay = false
+            a.before = false
+            a.redraw = true
+            a.note = "Generated replacement. Adjust opacity or undo."
+        }
         .Grade(c) => {
             checkpoint(mut a)
             change(mut a,Edit { curves: c, ..a.edit() })
@@ -35,10 +54,10 @@ priv fn finish_assist(mut a: App, photo: u64, serial: u64, move result: Assistan
             a.styles.table.layers.push(move layer)
             a.tools.erase = false
             a.tools.dirty = true
-            a.tools.overlay = true
+            a.tools.overlay = a.assist.operation != "portrait"
             a.before = false
             a.redraw = true
-            a.note = "Check the overlay, then adjust"
+            a.note = if a.tools.overlay { "Check the overlay, then adjust" } else { "Retouched skin. Adjust opacity to taste." }
         }
     }
 }

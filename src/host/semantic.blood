@@ -1,0 +1,83 @@
+namespace hemolumen
+
+// The two classifiers both take 512-square RGB. Clip the sampling coordinates
+// at the edges of the photo so a face at the edge still has context.
+priv fn model_crop(p: Pic, x: f32, y: f32, w: f32, h: f32) -> Vec<u8> {
+    let out = Vec.filled<u8>(512*512*4,255)
+    for j in 0..512u64 {
+        let row = std.f32.clamp(y+(j.to_f32()+0.5)*h/512.0,0.0,(p.h-1).to_f32()).to_u64()
+        for i in 0..512u64 {
+            let col = std.f32.clamp(x+(i.to_f32()+0.5)*w/512.0,0.0,(p.w-1).to_f32()).to_u64()
+            let at = (row*p.w+col)*4
+            for k in 0..3u64 { out[(j*512+i)*4+k] = p.px[at+k] }
+        }
+    }
+    move out
+}
+
+priv fn soften(alpha: Vec<u8>) -> Vec<u8> {
+    let n = MATTE
+    let out = alpha.clone()
+    for y in 1..n-1 {
+        for x in 1..n-1 {
+            let i = y*n+x
+            let sum: u64 = 0
+            for j in [i-n,i,i+n] {
+                let row = alpha[j-1].to_u64()+2*alpha[j].to_u64()+alpha[j+1].to_u64()
+                sum += if j == i { 2*row } else { row }
+            }
+            out[i] = ((sum+8)/16).to_u8()
+        }
+    }
+    move out
+}
+
+priv fn landscape(p: Pic, kind: str) -> Vec<u8> needs { Imaging } fails { Unreadable } {
+    let tile = model_crop(p,0.0,0.0,p.w.to_f32(),p.h.to_f32())
+    let labels = Vec.filled<u8>(256*256,0)
+    if Imaging.labels(0,tile,mut labels.slice_mut(0,256*256)) == 0 {
+        if kind == "sky" { return sky_alpha(p) }
+        fail Unreadable {}
+    }
+    let alpha = Vec.filled<u8>(MATTE*MATTE,0)
+    for i in 0..labels.len() {
+        // ADE20K tree, grass, plant, flower, palm and field.
+        let c = labels[i]
+        let match_region = if kind == "sky" { c == 2 } else { c == 4 || c == 9 || c == 17 || c == 66 || c == 72 || c == 29 }
+        if match_region {
+            let j = (i/256)*2*MATTE+(i%256)*2
+            alpha[j] = 255; alpha[j+1] = 255
+            alpha[j+MATTE] = 255; alpha[j+MATTE+1] = 255
+        }
+    }
+    soften(alpha)
+}
+
+priv fn face_matte(p: Pic, kind: str) -> Vec<u8> needs { Imaging } fails { Unreadable } {
+    let boxes = Vec.filled<i32>(32,0)
+    let count = Imaging.faces(p.px,p.w,p.h,mut boxes.slice_mut(0,32))
+    if count < 1 || count > 8 { fail Unreadable {} }
+    let alpha = Vec.filled<u8>(MATTE*MATTE,0)
+    let labels = Vec.filled<u8>(512*512,0)
+    for k in 0..count.to_u64() {
+        let w = boxes[k*4+2].to_f32()
+        let h = boxes[k*4+3].to_f32()
+        let size = 2.25*std.f32.max(w,h)
+        let x = boxes[k*4].to_f32()+w*0.5-size*0.5
+        let y = boxes[k*4+1].to_f32()+h*0.40-size*0.5
+        let tile = model_crop(p,x,y,size,size)
+        if Imaging.labels(1,tile,mut labels.slice_mut(0,512*512)) == 0 { fail Unreadable {} }
+        for j in 0..MATTE {
+            let v = ((j.to_f32()+0.5)*p.h.to_f32()/MATTE.to_f32()-y)/size
+            if v < 0.0 || v >= 1.0 { continue }
+            for i in 0..MATTE {
+                let u = ((i.to_f32()+0.5)*p.w.to_f32()/MATTE.to_f32()-x)/size
+                if u < 0.0 || u >= 1.0 { continue }
+                let c = labels[(v*512.0).to_u64()*512+(u*512.0).to_u64()]
+                // CelebAMask-HQ labels. Keep lips, brows, glasses and eyes clear.
+                if (kind == "hair" && c == 17) || (kind != "hair" && (c == 1 || c == 10)) { alpha[j*MATTE+i] = 255 }
+            }
+        }
+    }
+    soften(alpha)
+}

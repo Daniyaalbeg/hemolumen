@@ -4,8 +4,13 @@ pub fn act(job: Job, decoder: Decoder) -> Done needs { Imaging, Metal, std.sys.F
     if job.kind is .Assist {
         let result = if job.operation == "match" {
             if (try match_grade(job.path,job.home,job.edit,job.to)).ok() is .Some(c) { Assistance.Grade(c) } else { Assistance.Unavailable }
+        } else if job.operation == "generate" {
+            let layers = load_masks(job.home,job.edit.masks) ?? []
+            if job.layer < layers.len() && (try generate_fill(job.path,job.edit,layers[job.layer])).ok() is .Some(fill) {
+                Assistance.Generated(move fill)
+            } else { Assistance.Unavailable }
         } else {
-            let mask = (try auto_mask(job.path,job.operation)).ok()
+            let mask = (try auto_mask(job.path,job.operation,job.edit.lens)).ok()
             if move mask is .Some(m) { Assistance.Selection(move m) } else { Assistance.Unavailable }
         }
         return .Assisted { photo: job.photo, serial: job.batch, result: move result }

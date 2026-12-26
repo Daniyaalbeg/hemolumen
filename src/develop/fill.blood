@@ -1,0 +1,70 @@
+namespace hemolumen
+
+// The central 384px of an 800px context tile. Store the prediction in
+// square-root camera light before creative edits, with four printable
+// six-bit digits per RGB triplet. Each snapshot is smaller than 600 KiB.
+priv const FILL_SIDE: u64 = 384
+
+@derive(std.Json)
+pub struct Fill {
+    pub rgb: str = ""
+    pub cx: f32 = 0.0, pub cy: f32 = 0.0
+    pub w: f32 = 0.0, pub h: f32 = 0.0
+    pub peak: f32 = 1.0
+}
+
+pub fn Layer.generated(m: Layer) -> bool { m.fill.rgb != "" }
+
+priv fn valid_fill(m: Layer) -> bool {
+    if !m.generated() { return true }
+    let f = m.fill
+    if m.kind != "remove" || m.points.is_empty() || f.rgb.len() != FILL_SIDE*FILL_SIDE*4 ||
+        !(f.cx >= 0.0 && f.cx <= 1.0 && f.cy >= 0.0 && f.cy <= 1.0 &&
+          f.w > 0.00001 && f.w <= 32.0 && f.h > 0.00001 && f.h <= 32.0 && f.peak >= 0.001 && f.peak <= 64.0) { return false }
+    for i in 0..f.rgb.len() {
+        let c = f.rgb.byte(i)
+        if c < 48 || c > 112 || c == 92 { return false }
+    }
+    true
+}
+
+priv fn encode_fill(tile: Vec<u8>, mask: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(FILL_SIDE*FILL_SIDE*4)
+    let start = (800-FILL_SIDE)/2
+    for y in start..start+FILL_SIDE {
+        for x in start..start+FILL_SIDE {
+            let i = y*800+x
+            let v = if mask[i] == 0 { 0u32 } else {
+                (tile[4*i].to_u32()<<16) | (tile[4*i+1].to_u32()<<8) | tile[4*i+2].to_u32()
+            }
+            for shift in [18u32,12,6,0] {
+                let c = 48+((v>>shift)&63).to_u8()
+                out.push_byte(if c >= 92 { c+1 } else { c })
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+@inline(always)
+priv fn fill_pixel(s: str, i: u64) -> simd<f32,4> {
+    let v: u32 = 0
+    for k in 0..4u64 {
+        let c = s.byte(i*4+k)
+        v = (v<<6) | (if c >= 93 { c-49 } else { c-48 }).to_u32()
+    }
+    std.simd.f32x4.from_array([(v>>16).to_f32(),((v>>8)&255).to_f32(),(v&255).to_f32(),0.0])
+}
+
+priv fn sample_fill(f: Fill, x: f32, y: f32) -> simd<f32,4> {
+    let u = std.f32.clamp(((x-f.cx)/f.w+0.5)*FILL_SIDE.to_f32()-0.5,0.0,(FILL_SIDE-1).to_f32())
+    let v = std.f32.clamp(((y-f.cy)/f.h+0.5)*FILL_SIDE.to_f32()-0.5,0.0,(FILL_SIDE-1).to_f32())
+    let left = std.num.min(u.to_u64(),FILL_SIDE-2)
+    let top = std.num.min(v.to_u64(),FILL_SIDE-2)
+    let i = top*FILL_SIDE+left
+    let tx = std.simd.f32x4.splat(u-left.to_f32())
+    let a = mix4(fill_pixel(f.rgb,i),fill_pixel(f.rgb,i+1),tx)
+    let b = mix4(fill_pixel(f.rgb,i+FILL_SIDE),fill_pixel(f.rgb,i+FILL_SIDE+1),tx)
+    let rgb = mix4(a,b,std.simd.f32x4.splat(v-top.to_f32()))
+    rgb*rgb*std.simd.f32x4.splat(f.peak/65025.0)
+}

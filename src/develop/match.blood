@@ -16,19 +16,49 @@ priv fn distribution(p: Pic, k: u64) -> Vec<f32> {
     move bins
 }
 
+// Learned from graded crops. Two banks of rectifiers distinguish darker
+// and lighter reference tones. No bias keeps self-matches exactly neutral.
+priv const COLOUR_NET: [[f32; 5]; 10] = [
+    [0.57774552, 0.13428225, 0.01706731, -0.05858074, -0.16951336],
+    [0.88838686, 0.77520179, 0.17393385, -0.06382066, -0.29155407],
+    [0.18817048, 0.31642494, 0.57146319, 0.02132204, -0.20543784],
+    [-0.27255866, -0.01654687, 0.40130153, 1.24550752, 0.36673265],
+    [0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000],
+    [0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000],
+    [-0.29648611, -1.29972197, -0.30670666, 0.04445530, 0.17022424],
+    [0.16632371, -0.08397008, -0.92857288, -0.58712986, -0.19615243],
+    [0.28192468, 0.21276118, 0.14518528, -0.51306393, -0.88377678],
+    [0.00000000, 0.00000000, 0.00000000, 0.00000000, 0.00000000]
+]
+
+priv fn colour_curve(delta: [f32;5]) -> [f32;5] {
+    let p = STRAIGHT
+    let floor: f32 = 0.0
+    for j in 0..5u64 {
+        let shift: f32 = 0.0
+        for i in 0..5u64 {
+            shift += std.f32.max(delta[i],0.0)*COLOUR_NET[i][j]+std.f32.max(-delta[i],0.0)*COLOUR_NET[i+5][j]
+        }
+        let y = p[j]+std.f32.clamp(shift,-22.0,22.0)
+        p[j] = std.f32.clamp(std.f32.round(y*1000.0)/1000.0,floor,100.0)
+        floor = p[j]
+    }
+    p
+}
+
 priv fn matched(source: Pic, target: Pic) -> Curves {
     let curves = Curves {}
     for k in 0..3u64 {
         let a = distribution(source,k)
         let b = distribution(target,k)
+        let shift = STRAIGHT
         let j: u64 = 0
         for i in 0..5u64 {
             let x = (i*255+2)/4
             while j < 255 && b[j] < a[x] { j += 1 }
-            let delta = std.f32.clamp((j.to_f32()-x.to_f32())*100.0/255.0,-28.0,28.0)
-            let y = STRAIGHT[i] + 0.78*delta
-            curves.line[k+1][i] = std.f32.round(y*1000.0)/1000.0
+            shift[i] = (j.to_f32()-x.to_f32())*100.0/255.0
         }
+        curves.line[k+1] = colour_curve(shift)
     }
     curves
 }

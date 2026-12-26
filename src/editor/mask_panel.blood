@@ -19,6 +19,15 @@ priv fn mask_panel(a: App, mut v: ui.View<Msg>) {
             tool(mut v,"heal","+ Heal",false,.Mask(.Add("heal")))
             tool(mut v,"remove","+ Remove",false,.Mask(.Add("remove")))
         }
+        v.row("people",ui.Box { gap: 4.0 }) { mut v =>
+            tool(mut v,"persons","People",false,.Mask(.Add("people")))
+            tool(mut v,"skin","Skin",false,.Mask(.Add("skin")))
+            tool(mut v,"hair","Hair",false,.Mask(.Add("hair")))
+        }
+        v.row("intelligent",ui.Box { gap: 4.0 }) { mut v =>
+            tool(mut v,"plants","Vegetation",false,.Mask(.Add("vegetation")))
+            tool(mut v,"retouch","Retouch portrait",false,.Mask(.Add("portrait")))
+        }
         v.row("more", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
             tool(mut v, "lum", "+ Luminosity", false, .Mask(.Add("luminosity")))
             v.space()
@@ -42,24 +51,29 @@ priv fn mask_panel(a: App, mut v: ui.View<Msg>) {
         v.row("options", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
             tool(mut v, "show", "Overlay", a.tools.overlay, .Mask(.Overlay))
             if !m.repair() { tool(mut v, "invert", "Invert", m.invert, .Mask(.Invert)) }
-            if m.paintable() { tool(mut v, "erase", "Eraser", a.tools.erase, .Mask(.Erase)) }
+            if m.paintable() && !m.generated() { tool(mut v, "erase", "Eraser", a.tools.erase, .Mask(.Erase)) }
+        }
+        if m.kind == "remove" && !m.generated() {
+            tool(mut v,"generate","Generate replacement",false,.Mask(.Generate))
         }
         let hint = match m.kind {
+            "remove" if m.generated() => "Generated fill. Undo to repaint."
             "linear" => "Drag from full effect to clear."
             "radial" => "Drag from the centre to a corner."
             "brush" => "Paint on the photo. Switch to erase."
             "heal" => "Paint a blemish to blend nearby colour."
             "remove" => "Paint over the object and its edges."
             "luminosity" => "Select a brightness range."
+            "portrait" => "Use opacity to soften facial skin."
             _ => "Paint to add. Use Eraser to refine."
         }
         words(mut v, "hint", hint, 11.5, ui.FACE_REGULAR, SOFT)
-        if m.paintable() { mask_slider(a, mut v, 5, "Radius", a.tools.radius, 0.3, 25.0) }
+        if m.paintable() && !m.generated() { mask_slider(a, mut v, 5, "Radius", a.tools.radius, 0.3, 25.0) }
         if m.kind == "luminosity" {
             mask_slider(a, mut v, 6, "From", m.low, 0.0, 100.0)
             mask_slider(a, mut v, 7, "To", m.high, 0.0, 100.0)
         }
-        if !m.automatic() || !m.points.is_empty() { mask_slider(a, mut v, 4, "Feather", m.feather, 0.0, 100.0) }
+        if !m.generated() && (!m.automatic() || !m.points.is_empty()) { mask_slider(a, mut v, 4, "Feather", m.feather, 0.0, 100.0) }
         mask_slider(a, mut v, 3, "Opacity", m.opacity, 0.0, 100.0)
     }
     if m.repair() { return }

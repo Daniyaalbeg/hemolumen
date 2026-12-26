@@ -283,6 +283,10 @@ priv fn thin(fine: [f32], soft: [f32], tw: u64, th: u64, up: u64, left: u64, w: 
     let keep = std.simd.f32x4.from_array([p.keep[0], p.keep[1], p.keep[2], 0.0])
     let zero = std.simd.f32x4.splat(0.0)
     let tiny = std.simd.f32x4.splat(0.00000000001)
+    let band = std.simd.f32x4.from_array([learned[0],learned[1],learned[1],0.0])
+    let net_slope = std.simd.f32x4.from_array([p.slope[0],p.slope[1],p.slope[2],0.0])*band
+    let net_floor = std.simd.f32x4.from_array([p.floor[0],p.floor[1],p.floor[2],0.0])*band
+    let amount = std.simd.f32x4.from_array([learned[2],learned[2],learned[2],0.0])
     // Three rows at a time: the detail, and its square added up over three pixels across.
     for y in 0..h + 2 {
         let from = std.num.min(if up + y > 0 { up + y - 1 } else { 0 }, th - 1) * tw * 4
@@ -307,17 +311,9 @@ priv fn thin(fine: [f32], soft: [f32], tw: u64, th: u64, up: u64, left: u64, w: 
             let share = std.simd.f32x4.max(strong - noise, zero) / (strong + tiny)
             let gain = share + (std.simd.f32x4.splat(1.0) - share) * keep
             if learned[2] > 0.0 {
-                let light = std.f32.max(l.lane(0),0.0) * more
-                let black = more * more
-                let v = gain.to_array()
-                for k in 0..3u64 {
-                    let variance = (p.slope[k]*light + p.floor[k]*black)*learned[if k == 0 { 0 } else { 1 }]
-                    if variance > 0.00000000001 {
-                        let weight = learned_gain(strong.lane(k)/variance)
-                        v[k] += (weight - v[k]) * learned[2]
-                    }
-                }
-                gain = std.simd.f32x4.from_array(v)
+                let variance = net_slope*std.simd.f32x4.splat(std.f32.max(l.lane(0),0.0)*more) + net_floor*std.simd.f32x4.splat(more*more)
+                let prediction = neural_gain(strong,std.simd.f32x4.load_slice(d,i),variance)
+                gain = std.simd.f32x4.fma(prediction-gain,amount,gain)
             }
             std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, at + i) + std.simd.f32x4.load_slice(d, i) * gain, mut sum, at + i)
             i += 4

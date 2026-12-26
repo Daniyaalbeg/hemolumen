@@ -1,0 +1,33 @@
+namespace hemolumen
+
+// Retouch only the face parser's skin region. A sparse bilateral filter
+// reduces uneven mid-frequency colour and preserves high-contrast edges.
+// A fixed upper bound keeps the zoom halo independent of the RAW dimensions.
+priv fn skin_radius(w: f32, h: f32) -> u64 {
+    std.f32.clamp(std.f32.max(w,h)*0.0018+0.5,1.0,6.0).to_u64()
+}
+
+@inline(always)
+priv fn retouch(px: Vec<f16>, w: u64, x: u64, y: u64, radius: u64) -> simd<f32,4> {
+    let h = px.len()/(4*w)
+    let center = std.simd.f16x4.load_slice(px,(y*w+x)*4).to_f32()
+    if x < radius || y < radius || x+radius >= w || y+radius >= h { return center }
+    let sum = std.simd.f32x4.splat(0.0)
+    let total: f32 = 1.0
+    let light = std.f32.max(center.lane(1),0.0)+0.025
+    let inv = 1.0/(0.042*light*light)
+    for step in [1u64,radius] {
+        for row in [y-step,y,y+step] {
+            for col in [x-step,x,x+step] {
+                if row == y && col == x { continue }
+                let d = std.simd.f16x4.load_slice(px,(row*w+col)*4).to_f32()-center
+                let d2 = d*d
+                let t = 1.0/(1.0+(d2.lane(0)+d2.lane(1)+d2.lane(2))*inv)
+                sum = std.simd.f32x4.fma(d,std.simd.f32x4.splat(t),sum)
+                total += t
+            }
+        }
+        if radius == 1 { break }
+    }
+    center+sum*std.simd.f32x4.splat(0.66/total)
+}

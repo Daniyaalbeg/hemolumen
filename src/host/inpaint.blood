@@ -1,0 +1,65 @@
+namespace hemolumen
+
+// Compute bounds after erasures. Include enough unmasked image on every
+// side to reconstruct lines crossing the selection, even on small objects.
+priv fn region_for(grid: Vec<f32>, shape: f32, peak: f32) -> Fill fails { Unreadable } {
+    let n = BRUSH_GRID
+    let (left,top,right,bottom) = (n,n,0u64,0u64)
+    for i in 0..grid.len() {
+        if grid[i] <= 0.0 { continue }
+        left = std.num.min(left,i%n); right = std.num.max(right,i%n)
+        top = std.num.min(top,i/n); bottom = std.num.max(bottom,i/n)
+    }
+    if left == n { fail Unreadable {} }
+    let z = (n-1).to_f32()
+    let size = 1.04*std.f32.max((right-left+3).to_f32()*shape,(bottom-top+3).to_f32())/z
+    Fill { cx: (right+left).to_f32()/(2.0*z), cy: (bottom+top).to_f32()/(2.0*z), w: size/shape, h: size, peak }
+}
+
+priv fn inpaint(scene: Scene, base: f32, m: Layer) -> Fill needs { Imaging } fails { Unreadable } {
+    let shape = scene.w.to_f32()/scene.h.to_f32()
+    let grid = strokes(m,shape)
+    let area = region_for(grid,shape,std.f32.clamp(1.0/std.f32.max(base,0.001),0.01,16.0))?
+    let pixels = Vec.filled<u8>(800*800*4,255)
+    let mask = Vec.filled<u8>(800*800,0)
+    let occupied: u64 = 0
+    for j in 0..800u64 {
+        let y = area.cy+(j.to_f32()-399.5)*area.h/FILL_SIDE.to_f32()
+        let row = std.f32.clamp(y*scene.h.to_f32(),0.0,(scene.h-1).to_f32()).to_u64()
+        for i in 0..800u64 {
+            let x = area.cx+(i.to_f32()-399.5)*area.w/FILL_SIDE.to_f32()
+            let col = std.f32.clamp(x*scene.w.to_f32(),0.0,(scene.w-1).to_f32()).to_u64()
+            let at = j*800+i
+            for k in 0..3u64 {
+                let v = scene.px[(row*scene.w+col)*4+k].to_f32()
+                pixels[at*4+k] = (std.f32.sqrt(std.f32.clamp(v/area.peak,0.0,1.0))*255.0+0.5).to_u8()
+            }
+            if ink(grid,x,y) > 0.0 { mask[at] = 255; occupied += 1 }
+        }
+    }
+    if occupied == 0 || occupied > 480000 { fail Unreadable {} }
+    // The model sees a wider hole than the compositing mask. Avoid copying
+    // the original object's edge into the feather or bilinear footprint.
+    let expanded = mask.clone()
+    for i in 0..mask.len() {
+        if mask[i] == 0 { continue }
+        for y in std.num.max(i/800,2)-2..std.num.min(i/800+3,800) {
+            for x in std.num.max(i%800,2)-2..std.num.min(i%800+3,800) { expanded[y*800+x] = 255 }
+        }
+    }
+    let output = Vec.filled<u8>(800*800*4,0)
+    if Imaging.generate(pixels,expanded,mut output.slice_mut(0,800*800*4)) == 0 { fail Unreadable {} }
+    area.rgb = encode_fill(output,expanded)
+    move area
+}
+
+pub fn generate_fill(path: str, e: Edit, layer: Layer) -> Fill
+    needs { Imaging, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+{
+    if layer.kind != "remove" || layer.points.is_empty() || !layer.enabled { fail Unreadable {} }
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_head(fd,path)?
+    let (scene,base,_) = develop_raw(fd,mut head,Edit { lens: e.lens },false,.Blood)?
+    inpaint(scene,base,layer)?
+}

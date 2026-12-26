@@ -1,7 +1,7 @@
 namespace hemolumen
 
 pub enum MaskAction {
-    Toggle, Add(str), Select(u64), Delete, Invert, Enable, Overlay, Erase
+    Toggle, Generate, Add(str), Select(u64), Delete, Invert, Enable, Overlay, Erase
     Pen { x: f32, y: f32, first: bool }
     Set { id: u64, value: f32, first: bool }
     End, Cancel
@@ -42,7 +42,7 @@ priv fn mask_io(mut a: App) needs { std.sys.Fs } {
                     a.tools.loaded = id
                     a.replan = true
                 }
-            } catch { std.sys.IoError { .. } => { a.note = "Could not save the mask"; a.tools.loaded = std.u64.MAX } }
+            } catch { std.sys.IoError { .. } | Unreadable { .. } => { a.note = "Could not save the mask"; a.tools.loaded = std.u64.MAX } }
         }
         a.tools.dirty = false
     }
@@ -96,6 +96,13 @@ priv fn mask_action(mut a: App, move action: MaskAction) {
         return
     }
     if k >= n { return }
+    if action is .Generate {
+        let m = a.styles.table.layers[k]
+        if m.kind != "remove" || m.points.is_empty() || !m.enabled || a.tools.dirty { a.note = "Paint a Remove mask first"; return }
+        start_assist(mut a,"generate","")
+        return
+    }
+    if a.styles.table.layers[k].generated() && (action is .Pen { .. } | .Erase) { return }
     match action {
         .Select(j) => { if j < n { a.tools.selected = j }; return }
         .Overlay => { a.tools.overlay = !a.tools.overlay; return }

@@ -77,5 +77,12 @@ priv fn quiet_region(s: Scene, frame: Crop, c: Calm, kw: u64, kh: u64, x: u64, y
 
 priv fn render_area(e: Edit, a: Assets, x: u64, y: u64, w: u64, h: u64, kw: u64, kh: u64) -> (u64,u64,u64,u64) {
     if e.masks != 0 && needs_context(a.layers) { (0u64,0u64,kw,kh) }
-    else { glow_area(e,x,y,w,h,kw,kh) }
+    else {
+        let margin: u64 = 0
+        for m in a.layers {
+            if e.masks != 0 && m.kind == "portrait" && m.enabled { margin += skin_radius(kw.to_f32(),kh.to_f32()) }
+        }
+        let (left,top,width,height) = widened(x,y,w,h,margin,kw,kh)
+        glow_area(e,left,top,width,height,kw,kh)
+    }
 }

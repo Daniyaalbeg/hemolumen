@@ -1,14 +1,33 @@
 namespace hemolumen
 
-// Predicted fraction of a wavelet coefficient belonging to the clean scene.
-// The spline was fit to noisy/clean patch pairs by scripts/train-denoise.py.
+// Two features, six ReLUs and one gain per channel. Trained on real paired
+// SIDD-CC frames by scripts/train-denoise.py. No activation buffers or model
+// interpreter. Luminance and both chroma differences occupy the same vector.
+priv const GAIN_BIAS: f32 = 0.03014846
+priv const GAIN_NET: [[f32; 4]; 6] = [
+    [0.92301902, -0.76702731, -0.15587463, 0.41585890],
+    [1.16100551, -0.26662474, -0.74938837, 0.66721341],
+    [1.41578219, -0.43570150, -0.77322084, 1.22227128],
+    [1.63213571, -0.37406439, -1.07934516, 1.63881368],
+    [0.99881444, 0.29693172, -1.02648246, 0.75868897],
+    [1.00598891, 0.19010549, -0.96432316, 0.35070287]
+]
+
 @inline(always)
-priv fn learned_gain(energy: f32) -> f32 {
-    let knots: [f32;11] = [0.0,0.5,1.0,1.5,2.0,3.0,5.0,9.0,16.0,32.0,64.0]
-    let gains: [f32;11] = [0.0,0.116424,0.151350,0.227140,0.339425,0.552568,0.749018,0.873504,0.930451,0.958401,0.999917]
-    if energy >= 64.0 { return gains[10] }
-    let k: u64 = if energy < 2.0 { (energy*2.0).to_u64() } else if energy < 3.0 { 4 } else if energy < 5.0 { 5 } else if energy < 9.0 { 6 } else if energy < 16.0 { 7 } else if energy < 32.0 { 8 } else { 9 }
-    gains[k]+(gains[k+1]-gains[k])*(energy-knots[k])/(knots[k+1]-knots[k])
+priv fn neural_gain(strong: simd<f32,4>, detail: simd<f32,4>, noise9: simd<f32,4>) -> simd<f32,4> {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let tiny = std.simd.f32x4.splat(0.00000000001)
+    let power = detail*detail
+    let energy = strong/(strong+noise9+tiny)
+    let centre = power/(power+noise9*std.simd.f32x4.splat(4.0/9.0)+tiny)
+    let y = std.simd.f32x4.splat(GAIN_BIAS)
+    for row in GAIN_NET {
+        let a = std.simd.f32x4.fma(energy,std.simd.f32x4.splat(row[0]),std.simd.f32x4.splat(row[2]))
+        let b = std.simd.f32x4.fma(centre,std.simd.f32x4.splat(row[1]),a)
+        y = std.simd.f32x4.fma(std.simd.f32x4.max(b,zero),std.simd.f32x4.splat(row[3]),y)
+    }
+    std.simd.f32x4.min(std.simd.f32x4.max(y,zero),one)
 }
 
 priv fn noise_band(c: Calm,j: u64) -> [f32;3] {

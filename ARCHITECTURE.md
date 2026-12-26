@@ -59,13 +59,17 @@ changing the footprint of edits or pixel kernels.
    transform. A photo holds a 64-bit key for an immutable, versioned JSON
    snapshot. The editor writes it before changing the edit book. The undo
    stack and cached previews use the same key. Recipes omit it.
-   Vision selections and top-connected sky masks use a 512², six-bit alpha
-   plane with editable strokes. Repair brushes read unpainted neighbours on
-   the framed scene. Zoom retains full context when a repair is enabled.
-   The optional wavelet regressor uses signal-dependent noise estimates.
-   Refit its spline with `python scripts/train-denoise.py` using NumPy and Pillow.
-   It fits three CC0 reference photos with synthetic noise and reserves the
-   Canon for evaluation. The runtime only needs the gains in `core/denoise.blood`.
+   Vision and Core ML selections use a 512², six-bit alpha plane with
+   editable strokes. Portrait smoothing extends the zoom rectangle by at
+   most six pixels per layer. Classic repair brushes need the framed scene.
+   Generated fills replay a bounded source-space patch in linear camera
+   light, so the renderer never calls Core ML. The same snapshot serves
+   thumbnails, previews, zoom and export.
+   [On-device inference](docs/ml.md) runs on demand. Blood schedules
+   analysis, samples tiles and applies the models' output. Its SIMD network
+   runs inside the three finest wavelet bands. A separate colour regressor
+   predicts five editable knots per channel. Both ship as numeric weights.
+   The host bridges to Vision and Core ML for larger networks.
 3. [Colour](src/develop/develop.blood) builds a camera matrix, an 8,192-entry
    tone table and a 33³ colour table. Curves, looks and imported LUTs are
    composed in Blood. The output stage applies the matrix, optional diffusion,

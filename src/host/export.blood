@@ -1,10 +1,13 @@
 namespace hemolumen
 
-// The image writer accepts only a complete, developed frame. TIFF and PNG
-// consume little-endian RGBA16. JPEG and HEIC consume RGBA8.
+// Bounded image operations. Classifiers receive upright RGBA8 tiles.
+// TIFF and PNG consume little-endian RGBA16. JPEG and HEIC use RGBA8.
 pub shareable extern service Imaging {
     fn proof(mut px: [u8], profile: i32, icc: [u8]) -> i32 = "lm_proof"
-    fn subject(px: [u8], w: u64, h: u64, mut out: [u8]) -> i32 = "lm_subject"
+    fn labels(face: i32, px: [u8], mut labels: [u8]) -> i32 = "lm_labels"
+    fn faces(px: [u8], w: u64, h: u64, mut boxes: [i32]) -> i32 = "lm_faces"
+    fn generate(px: [u8], mask: [u8], mut out: [u8]) -> i32 = "lm_generate"
+    fn subject(people: i32, px: [u8], w: u64, h: u64, mut out: [u8]) -> i32 = "lm_subject"
     fn reference(path: [u8], mut out: [u8]) -> i32 = "lm_reference"
     fn analyse(px: [u8], w: u64, h: u64, mut out: [i32]) -> i32 = "lm_analyse"
     fn write(px: [u8], width: u64, height: u64, original: [u8], output: [u8], camera: [u8], lens: [u8], facts: [f32],

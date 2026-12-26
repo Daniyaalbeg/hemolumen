@@ -34,6 +34,19 @@ app: build/hemolumen packaging/Info.plist
 	codesign --force --sign - build/Hemolumen.app
 	codesign --verify --strict --deep build/Hemolumen.app
 
+.PHONY: models check-models bench-models
+models:
+	uv run --no-project --python 3.12 --with coremltools==9.0 --with onnx==1.24.0 --with numpy==2.5.5 scripts/install-models.py
+
+bench-models:
+	mkdir -p build
+	clang -O3 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework CoreML -framework Vision -framework CoreImage -framework CoreVideo -framework CoreGraphics -framework ImageIO scripts/bench-models.m native/models.m native/vision.m -o build/bench-models
+	build/bench-models
+	HEMOLUMEN_ML_CPU=1 build/bench-models
+
+check-models: app
+	$(PYTHON) scripts/check-models.py "$(APP)/MacOS/Hemolumen" build/photo-sources/2414.ARW
+
 run: app
 	open build/Hemolumen.app
 

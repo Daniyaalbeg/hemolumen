@@ -107,7 +107,7 @@ int32_t lm_analyse(const uint8_t *px, size_t n, uint64_t w, uint64_t h, int32_t 
 
 // Return an upright one-channel alpha plane. Resize only once, when storing
 // it in normalized source coordinates, so later crops and rotations are free.
-int32_t lm_subject(const uint8_t *px, size_t len, uint64_t w, uint64_t h,
+int32_t lm_subject(int32_t people, const uint8_t *px, size_t len, uint64_t w, uint64_t h,
                    uint8_t *out, size_t count) {
     @autoreleasepool {
         size_t side = (size_t)sqrt(count);
@@ -116,12 +116,22 @@ int32_t lm_subject(const uint8_t *px, size_t len, uint64_t w, uint64_t h,
         if (!image) return 0;
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
         CGImageRelease(image);
-        VNGenerateForegroundInstanceMaskRequest *req = [VNGenerateForegroundInstanceMaskRequest new];
-        if (![handler performRequests:@[req] error:nil]) return 0;
-        VNInstanceMaskObservation *obs = req.results.firstObject;
-        if (!obs.allInstances.count) return 0;
-        CVPixelBufferRef buf = [obs generateScaledMaskForImageForInstances:obs.allInstances
-                                                       fromRequestHandler:handler error:nil];
+        CVPixelBufferRef buf = NULL;
+        if (people) {
+            VNGeneratePersonSegmentationRequest *req = [VNGeneratePersonSegmentationRequest new];
+            req.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelAccurate;
+            req.outputPixelFormat = kCVPixelFormatType_OneComponent8;
+            if (![handler performRequests:@[req] error:nil]) return 0;
+            CVPixelBufferRef mask = req.results.firstObject.pixelBuffer;
+            if (!mask) return 0;
+            buf = CVPixelBufferRetain(mask);
+        } else {
+            VNGenerateForegroundInstanceMaskRequest *req = [VNGenerateForegroundInstanceMaskRequest new];
+            if (![handler performRequests:@[req] error:nil]) return 0;
+            VNInstanceMaskObservation *obs = req.results.firstObject;
+            if (!obs.allInstances.count) return 0;
+            buf = [obs generateScaledMaskForImageForInstances:obs.allInstances fromRequestHandler:handler error:nil];
+        }
         if (!buf) return 0;
         size_t bw = CVPixelBufferGetWidth(buf), bh = CVPixelBufferGetHeight(buf);
         OSType type = CVPixelBufferGetPixelFormatType(buf);
@@ -141,6 +151,35 @@ int32_t lm_subject(const uint8_t *px, size_t len, uint64_t w, uint64_t h,
         } else ok = false;
         CVPixelBufferRelease(buf);
         return ok;
+    }
+}
+
+// Vision uses bottom-left coordinates. Return upright pixel boxes, largest first.
+int32_t lm_faces(const uint8_t *px, size_t len, uint64_t w, uint64_t h, int32_t *out, size_t count) {
+    @autoreleasepool {
+        CGImageRef image = visionImage(px,len,w,h);
+        if (!image) return 0;
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+        CGImageRelease(image);
+        VNDetectFaceRectanglesRequest *req = [VNDetectFaceRectanglesRequest new];
+        if (![handler performRequests:@[req] error:nil]) return 0;
+        size_t n = 0;
+        for (VNFaceObservation *face in req.results) {
+            CGRect b = face.boundingBox;
+            if (face.confidence < 0.5 || b.size.width*w < 26 || b.size.height*h < 26) continue;
+            size_t i = n;
+            while (i && out[4*(i-1)+2] < b.size.width*w) {
+                if (i < count/4) memcpy(out+4*i,out+4*(i-1),4*sizeof(int32_t));
+                i--;
+            }
+            if (i >= count/4) continue;
+            out[4*i] = lround(b.origin.x*w);
+            out[4*i+1] = lround((1-CGRectGetMaxY(b))*h);
+            out[4*i+2] = lround(b.size.width*w);
+            out[4*i+3] = lround(b.size.height*h);
+            n = MIN(n+1,count/4);
+        }
+        return (int32_t)n;
     }
 }
 

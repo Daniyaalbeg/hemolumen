@@ -136,11 +136,16 @@ a single photo with `set PHOTO --calibration`.
 
 ## Local adjustments
 
-Append a selection with `set PHOTO --auto subject`, `--auto background` or
-`--auto sky`. The initial exposure change is +0.5 EV for subject and background
-and −0.5 EV for sky. Preserve the returned alpha string when adjusting these layers.
+Append a selection with `set PHOTO --auto REGION`. Choose subject, background, sky,
+vegetation, people, skin or hair. Use `--auto portrait` for skin retouching with
+no exposure lift. Other selections start at +0.5 EV except sky
+which starts at −0.5 EV. Preserve the returned alpha string when adjusting these layers.
 For repair brushes, use kind heal for blemishes or remove for local inpainting.
-Use the same points and opacity as a brush, without inversion.
+Use the same points and opacity as a brush, without inversion. Once a Remove
+layer is painted, `set PHOTO --generate 1` fills the first layer with LaMa.
+Use the actual 1-based layer number and preserve its fill data on round trips.
+Run `make models` from the project root once to install the optional networks.
+The editor and CLI perform inference locally.
 
 Use `hemolumen masks PHOTO` to read the JSON array of local layers. Save it before
 replacing it. Use `hemolumen set PHOTO --masks layers.json --dry-run`, then apply without

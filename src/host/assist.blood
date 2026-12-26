@@ -9,21 +9,25 @@ priv fn sample_raw(path: str, home: str, edit: Edit, side: u64) -> Pic
     still_from(fd,mut head,home,edit,side,.All,.Blood)?.pic
 }
 
-pub fn auto_mask(path: str, kind: str) -> Layer
+pub fn auto_mask(path: str, kind: str, lens: Fix = .Camera) -> Layer
     needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
 {
-    let m = Layer { kind: kind.clone(), exposure: if kind == "sky" { -0.5 } else { 0.5 } }
+    let m = Layer { kind: kind.clone(), exposure: match kind { "sky" => -0.5, "portrait" => 0.0, _ => 0.5 } }
     if !m.automatic() { fail Unreadable {} }
-    let pic = sample_raw(path,"",Edit { sharpen: 0.0 },1024)?
+    let pic = sample_raw(path,"",Edit { sharpen: 0.0, lens, noise: 0.0, color_noise: 0.0 },1024)?
     let n = MATTE*MATTE
-    let px = if kind == "sky" { sky_alpha(pic) } else {
+    let px = if kind == "sky" || kind == "vegetation" {
+        landscape(pic,kind)?
+    } else if kind == "skin" || kind == "hair" || kind == "portrait" {
+        face_matte(pic,kind)?
+    } else {
         let buf = Vec.filled<u8>(n,0)
-        if Imaging.subject(pic.px,pic.w,pic.h,mut buf.slice_mut(0,n)) == 0 { fail Unreadable {} }
+        if Imaging.subject(if kind == "people" { 1 } else { 0 },pic.px,pic.w,pic.h,mut buf.slice_mut(0,n)) == 0 { fail Unreadable {} }
         move buf
     }
     let covered: u64 = 0
     for p in px { if p > 128 { covered += 1 } }
-    if covered < n/1000 || covered > n-n/1000 { fail Unreadable {} }
+    if covered < n/4000 || (kind == "subject" || kind == "background") && covered > n-n/1000 { fail Unreadable {} }
     m.alpha = pack_alpha(px)
     move m
 }

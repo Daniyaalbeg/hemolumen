@@ -24,8 +24,8 @@ like. *Hemo* is blood, and a *lumen* is both a unit of light and the inside of a
 - **Lens correction** for Sony and Canon: distortion, dark corners and color fringes, from the numbers
   the camera stores in the file.
 - **Sharpening** that can leave skies and skin alone.
-- **Local adjustments.** Select a subject, sky or background, refine a mask with a brush, drag
-  a gradient, isolate a brightness range, heal a blemish or paint over a distraction.
+- **Local adjustments.** Select people, facial skin, hair, sky, vegetation, foreground or
+  background. Retouch a portrait, paint a repair or generate a replacement on this Mac.
 - **Culling.** Group bursts and similar shots, review sharpness and possible blinks, and compare
   the same area of two images at 100%.
 - **Export.** Save one photo, a selection or every pick as JPEG, 16-bit TIFF, 16-bit PNG or HEIF
@@ -58,6 +58,11 @@ make run
 ```
 
 Then click **Open** and choose a folder or a single photo.
+
+For the full set of [on-device editing tools](docs/ml.md), install Xcode and
+`uv`, then run `make models` once. This downloads pinned weights and compiles
+about 269 MiB of local models. Editing works offline afterwards. The app
+never sends photos to a service.
 
 | Key | Does |
 |---|---|
@@ -135,7 +140,7 @@ an export. Set the export colour space separately.
 
 Adjust the three primaries on top of the decoder’s camera matrix. **Save for model** stores one calibration per exact camera name in `camera-*.json`.
 **Apply** recalls it. The values are copied into the edit, so updating the
-profile leaves earlier edits alone. **Match reference** fits editable RGB
+profile leaves earlier edits alone. **Match reference** uses a learned model to fit editable RGB
 curves to another RAW or a rendered image. This replaces the current curves
 in one undo step. Photos with similar subject matter give the best matches.
 
@@ -148,17 +153,26 @@ from full effect to clear, or drag **Radial** from the centre to the edge of its
 Adjust exposure, warmth and saturation, or change feather, opacity and inversion.
 Each stroke or slider drag takes one undo step. **Done** closes the panel.
 
-**Subject** and **Background** use local Apple Vision foreground detection.
-**Sky** follows blue and bright neutral regions connected to the upper edge.
-Each new selection starts with a half-stop change, darker for sky. Inspect
-the overlay, use Brush or Eraser to refine, then turn the overlay off to judge
-the result. **Heal** blends the surrounding colour and nearby texture for
-small blemishes. **Remove** interpolates across a painted object. It works
-best against simple backgrounds and cannot reconstruct hidden detail.
+**People** selects the people in a frame. **Subject** and **Background** use
+Apple Vision foreground detection. **Skin** and **Hair** work on up to eight
+detected faces. **Sky** and **Vegetation** use a landscape model. With no
+landscape model, Sky uses the original top-connected colour selection.
+New selections start with a half-stop change, darker for sky. Inspect the
+overlay, refine it with Brush or Eraser, then turn it off to judge the result.
 
-**Detail → AI denoise** blends in a learned wavelet filter for RAWs with a
+**Retouch portrait** softens facial skin while protecting eyes, brows and
+lips. It starts with the overlay off and no exposure change. Adjust its opacity.
+
+**Heal** blends nearby texture. **Remove** interpolates across a painted
+object. For a more complex background, cover the object and its edges, then
+choose **Generate replacement** on the Remove layer. It generates a local
+patch with LaMa. Adjust opacity or undo to repaint. Small distractions work
+best. Inspect larger fills at 100% for invented details and softness.
+
+**Detail → AI denoise** blends in a neural wavelet filter for RAWs with a
 measured noise profile. Zero keeps the previous noise reduction settings.
-Judge fine texture at 100%. The model runs locally. No photo is uploaded.
+Judge fine texture at 100%. Both denoising and reference matching run in
+Blood and work without the additional model download.
 
 The editor stores masks in the original photo’s coordinates so they follow crops,
 straightening and rotations. Applying a preset, pasting or grading a shoot keeps

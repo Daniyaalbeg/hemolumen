@@ -119,11 +119,26 @@ hemolumen set A.RAF --masks original.json
 ```
 
 Use `hemolumen set A.RAF --auto subject` to append a foreground mask.
-Choose `background` for its complement or `sky` for daylight connected to
-the upper edge. The initial exposure change is +0.5 EV for subject and
-background and −0.5 EV for sky. Preserve the opaque `alpha` string when
-editing these masks. Use `points` for additions and erasures. Repair masks
-take points, feather and opacity. Inversion is disabled for repairs.
+Use `background` for its complement or `people` for people only. The other
+regions are `skin`, `hair`, `vegetation` and `sky`. Selection layers start at
++0.5 EV except sky, which starts at −0.5 EV. `--auto portrait` retouches
+facial skin with no exposure change. Use opacity to adjust the strength.
+Preserve the opaque `alpha` string and use `points` for additions and erasures.
+
+Run `make models` once for the [local models](ml.md). Use a painted Remove
+layer to generate a replacement. Here is an example on a photo with no masks.
+
+```sh
+printf '%s\n' '[{"kind":"remove","feather":15,"points":[{"x":0.42,"y":0.6,"radius":0.04}]}]' > brush.json
+hemolumen set A.RAF --masks brush.json
+hemolumen set A.RAF --generate 1
+hemolumen render A.RAF
+```
+
+Layer numbers start at 1. Use a separate command for generation. A dry run
+performs inference without saving a layer. Preserve the entire `fill` object,
+the stroke geometry and feather on round trips. To repaint, undo generation
+first. Repairs have no inversion. The maximum mask file size is 12 MB.
 
 `set --masks` replaces the entire stack. `[]` clears it. The maximum is eight layers.
 `masks PHOTO --json` wraps the array in the usual response object under `masks`.
@@ -131,7 +146,7 @@ All positions refer to the upright original before rotation and cropping.
 
 | Field | Range and meaning |
 | --- | --- |
-| `kind` | `brush`, `linear`, `radial`, `luminosity`, `subject`, `sky`, `background`, `heal` or `remove` |
+| `kind` | `brush`, `linear`, `radial`, `luminosity`, `subject`, `sky`, `background`, `people`, `skin`, `hair`, `vegetation`, `portrait`, `heal` or `remove` |
 | `enabled`, `invert` | Boolean switches, initially true and false respectively |
 | `x`, `y`, `end_x`, `end_y` | 0–1, top left origin. Linear start and end, or ellipse centre and bounding corner |
 | `low`, `high` | 0–100 brightness range, low first |
