@@ -1,0 +1,91 @@
+namespace hemolumen
+
+priv fn mask_panel(a: App, mut v: ui.View<Msg>) {
+    let k = a.tools.selected
+    let n = a.styles.table.layers.len()
+    section(mut v, "masks", "Local adjustments") { mut v =>
+        if a.tools.missing { words(mut v, "err", "Missing mask file", 12.0, ui.FACE_MEDIUM, SOFT); return }
+        v.row("add", ui.Box { gap: 4.0 }) { mut v =>
+            tool(mut v, "b", "+ Brush", false, .Mask(.Add("brush")))
+            tool(mut v, "l", "+ Linear", false, .Mask(.Add("linear")))
+            tool(mut v, "r", "+ Radial", false, .Mask(.Add("radial")))
+        }
+        v.row("more", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            tool(mut v, "lum", "+ Luminosity", false, .Mask(.Add("luminosity")))
+            v.space()
+            tool(mut v, "done", "Done", false, .Mask(.Toggle))
+        }
+        for i in 0..n {
+            let m = a.styles.table.layers[i]
+            v.row_at("mask", i, ui.Box { w: .Fill, gap: 3.0, align: .Center }) { mut v =>
+                chip(mut v, "layer", "${i + 1}   ${m.kind}", i == k, .Mask(.Select(i)))
+                v.space()
+                if i == k {
+                    tool(mut v, "enable", if m.enabled { "On" } else { "Off" }, m.enabled, .Mask(.Enable))
+                    tool(mut v, "delete", "Delete", false, .Mask(.Delete))
+                } else if !m.enabled { words(mut v, "off", "Off", 11.0, ui.FACE_REGULAR, FAINT) }
+            }
+        }
+    }
+    if k >= n { return }
+    let m = a.styles.table.layers[k]
+    section(mut v, "selection", "Selection") { mut v =>
+        v.row("options", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            tool(mut v, "show", "Overlay", a.tools.overlay, .Mask(.Overlay))
+            tool(mut v, "invert", "Invert", m.invert, .Mask(.Invert))
+            if m.kind == "brush" { tool(mut v, "erase", "Eraser", a.tools.erase, .Mask(.Erase)) }
+        }
+        let hint = match m.kind {
+            "linear" => "Drag from full effect to clear."
+            "radial" => "Drag from the centre to a corner."
+            "brush" => "Paint on the photo. Switch to erase."
+            _ => "Select a brightness range."
+        }
+        words(mut v, "hint", hint, 11.5, ui.FACE_REGULAR, SOFT)
+        if m.kind == "brush" { mask_slider(a, mut v, 5, "Radius", a.tools.radius, 0.3, 25.0) }
+        if m.kind == "luminosity" {
+            mask_slider(a, mut v, 6, "From", m.low, 0.0, 100.0)
+            mask_slider(a, mut v, 7, "To", m.high, 0.0, 100.0)
+        }
+        mask_slider(a, mut v, 4, "Feather", m.feather, 0.0, 100.0)
+        mask_slider(a, mut v, 3, "Opacity", m.opacity, 0.0, 100.0)
+    }
+    section(mut v, "adjust", "Adjustments") { mut v =>
+        mask_slider(a, mut v, 0, "Exposure", m.exposure, -4.0, 4.0)
+        mask_slider(a, mut v, 1, "Warmth", m.warmth, -100.0, 100.0)
+        mask_slider(a, mut v, 2, "Saturation", m.saturation, -100.0, 100.0)
+    }
+}
+
+priv fn mask_slider(a: App, mut v: ui.View<Msg>, id: u64, label: str, value: f32, low: f32, high: f32) {
+    let held = a.tools.slide == .Some(id)
+    let at = (value - low) / (high - low) * (INSIDE - 12.0)
+    v.stack_at("local", id, ui.Box { w: .Fixed(INSIDE), h: .Fixed(36.0) }) { mut v =>
+        v.col("track", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("words", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center }) { mut v =>
+                words(mut v, "label", label, 11.5, ui.FACE_REGULAR, SOFT)
+                v.space()
+                words(mut v, "value", say(value), 11.5, ui.FACE_TABULAR_MONO, INK)
+            }
+            v.row("bar", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.rect("left", ui.Box { w: .Fixed(at), h: .Fixed(2.0), style: v.style(ui.Style { bg: tone(0xa8a8a8) }) })
+                v.rect("knob", ui.Box { w: .Fixed(12.0), h: .Fixed(12.0), style: v.style(ui.Style { bg: tone(INK), corners: .Circle }) })
+                v.rect("right", ui.Box { w: .Fill, h: .Fixed(2.0), style: v.style(ui.Style { bg: tone(0x3a3a3a) }) })
+            }
+        }
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0) })
+        v.button_box("hit", label, .Fill, .Fill, clear, .Mask(.End))
+        v.on_input { move ev =>
+            let t = std.f32.clamp((ev.x - 6.0) / (ev.rect.w - 12.0), 0.0, 1.0)
+            let scale: f32 = if id == 0 { 20.0 } else if id == 5 { 10.0 } else { 1.0 }
+            let to = std.f32.round((low + t * (high - low)) * scale) / scale
+            match ev.kind {
+                .Down { button: .Left, .. } => .Send(.Mask(.Set { id, value: to, first: true }))
+                .Move if held => .Send(.Mask(.Set { id, value: to, first: false }))
+                .Up { .. } => .Send(.Mask(.End))
+                .Cancel => .Send(.Mask(.Cancel))
+                _ => .Pass
+            }
+        }
+    }
+}

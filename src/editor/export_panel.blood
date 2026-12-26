@@ -1,0 +1,64 @@
+namespace hemolumen
+
+@derive(Copy)
+pub enum OutputAction { Format(i32), Space(i32), Metadata, Quality(i32), Size(u64), Choose, Cancel }
+
+priv fn output_action(mut a: App, action: OutputAction) {
+    match action {
+        .Format(k) => a.output.kind = k
+        .Space(p) => a.output.profile = p
+        .Metadata => a.output.metadata = !a.output.metadata
+        .Quality(q) => a.output.quality = q
+        .Size(side) => a.output.side = side
+        .Choose => { a.output_open = false; a.want_export = true }
+        .Cancel => a.output_open = false
+    }
+    a.fresh = true
+}
+
+priv fn output_panel(a: App, mut v: ui.View<Msg>) {
+    let o = a.output
+    let count = if a.show is .Picks && a.lib.selected.len() == 0 && a.lib.reference is .None { a.shown.len() } else { targets(a).len() }
+    v.col("export", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("settings", ui.Box { w: .Fixed(436.0), gap: 14.0 }) { mut v =>
+            words(mut v, "title", if count == 1 { "Export photo" } else { "Export $count photos" }, 21.0, ui.FACE_SEMIBOLD, INK)
+            words(mut v, "type", "File format", 12.0, ui.FACE_MEDIUM, SOFT)
+            v.row("formats", ui.Box { gap: 6.0 }) { mut v =>
+                chip(mut v, "jpg", "JPEG", o.kind == 0, .Output(.Format(0)))
+                chip(mut v, "tif", "TIFF 16-bit", o.kind == 1, .Output(.Format(1)))
+                chip(mut v, "png", "PNG 16-bit", o.kind == 2, .Output(.Format(2)))
+                chip(mut v, "heic", "HEIF", o.kind == 3, .Output(.Format(3)))
+            }
+            words(mut v, "space", "Colour profile", 12.0, ui.FACE_MEDIUM, SOFT)
+            v.row("profiles", ui.Box { gap: 6.0 }) { mut v =>
+                chip(mut v, "srgb", "sRGB", o.profile == 0, .Output(.Space(0)))
+                chip(mut v, "p3", "Display P3", o.profile == 1, .Output(.Space(1)))
+                chip(mut v, "adobe", "Adobe RGB", o.profile == 2, .Output(.Space(2)))
+            }
+            words(mut v, "size", "Longest edge", 12.0, ui.FACE_MEDIUM, SOFT)
+            v.row("sizes", ui.Box { gap: 6.0 }) { mut v =>
+                chip(mut v, "full", "Full size", o.side == 0, .Output(.Size(0)))
+                chip(mut v, "large", "3840 px", o.side == 3840, .Output(.Size(3840)))
+                chip(mut v, "medium", "2048 px", o.side == 2048, .Output(.Size(2048)))
+                chip(mut v, "small", "1080 px", o.side == 1080, .Output(.Size(1080)))
+            }
+            if !o.deep() {
+                words(mut v, "q", "Quality", 12.0, ui.FACE_MEDIUM, SOFT)
+                v.row("quality", ui.Box { gap: 6.0 }) { mut v =>
+                    chip(mut v, "web", "80", o.quality == 80, .Output(.Quality(80)))
+                    chip(mut v, "high", "93", o.quality == 93, .Output(.Quality(93)))
+                    chip(mut v, "max", "100", o.quality == 100, .Output(.Quality(100)))
+                }
+            }
+            v.row("exif", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                chip(mut v, "camera", if o.metadata { "Camera EXIF on" } else { "Camera EXIF off" }, o.metadata, .Output(.Metadata))
+                words(mut v, "gps", "Location is always removed.", 11.5, ui.FACE_REGULAR, SOFT)
+            }
+            v.row("actions", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.space()
+                chip(mut v, "cancel", "Cancel", false, .Output(.Cancel))
+                chip(mut v, "choose", "Choose folder…", true, .Output(.Choose))
+            }
+        }
+    }
+}

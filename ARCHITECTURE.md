@@ -3,7 +3,7 @@
 Hemolumen is one Blood package. The signed Mac app and the command line
 run the same binary. The window owns interactive state. Workers read
 originals, develop photos and write snapshots. The only third-party native
-library is LibRaw. The other native interface uses Apple's Metal framework.
+library is LibRaw. Apple frameworks provide Metal compute and ImageIO export.
 
 ## Dependencies
 
@@ -44,11 +44,22 @@ changing the footprint of edits or pixel kernels.
 1. [Input](src/host/input.blood) reads a RAW through the built-in decoders or
    [LibRaw](native/libraw_shim.c). The half-resolution scene supplies framing,
    lens and exposure measurements, including for full-resolution exports.
+   [Lossless X-Trans](native/raf.c) reads 14-bit words or decodes compressed strips concurrently. The
+   native preview uses 2×2 cells. Full resolution runs two Metal passes for
+   directional green and green-relative chroma. Unsupported layouts and
+   failed GPU commands use the LibRaw path. The CLI checks unpacked
+   sensor values against LibRaw separately from demosaicing.
    Headerless RGB uses its own sRGB primaries and transfer function.
 2. [Detail](src/develop/detail.blood) frames the linear half-float scene,
    reduces noise and sharpens at the output scale. The window and contact
    sheets reuse intermediate scenes while inputs match. A single-use render
    releases the intermediates as it goes. Replacing a scene invalidates its cache.
+   [Local adjustments](src/develop/masks.blood) act on a temporary linear
+   scene after detail processing. Stroke vectors are rasterised onto a 1024²
+   coverage plane and bilinearly sampled. Gradients use the inverse frame
+   transform. A photo holds a 64-bit key for an immutable, versioned JSON
+   snapshot. The editor writes it before changing the edit book. The undo
+   stack and cached previews use the same key. Recipes omit it.
 3. [Colour](src/develop/develop.blood) builds a camera matrix, an 8,192-entry
    tone table and a 33³ colour table. Curves, looks and imported LUTs are
    composed in Blood. The output stage applies the matrix, optional diffusion,
@@ -64,13 +75,18 @@ changing the footprint of edits or pixel kernels.
    command copies the result back. An unavailable GPU, allocation failure
    or failed command falls back to CPU. Ordinary frames skip the diffusion
    buffers and use the CPU SIMD path.
+6. [Export](src/host/export.blood) shares preparation and framing with
+   stills. TIFF and PNG select a 16-bit CPU output before dither. The
+   [ImageIO writer](native/export.m) uses ColorSync for profile conversions,
+   copies selected EXIF fields on request and publishes with an exclusive
+   rename to prevent overwriting an existing destination.
 
 `HEMOLUMEN_RENDERER=cpu` forces the reference implementation.
 `HEMOLUMEN_METAL_TRACE=1` logs completed dispatches to standard error.
 `make check-metal` requires a real GPU completion for every parity case.
 
 [Stills](src/host/still.blood) provides the single-photo renderer for CLI
-output and GUI exports. [Contact sheets](src/host/sheets.blood) reuse one
+previews. [Contact sheets](src/host/sheets.blood) reuse one
 developed scene per lens setting. The editor can render only the visible
 region while zooming. Embedded camera JPEGs keep their camera processing
 and skip RAW detail passes. They allow fast browsing while the RAW develops.

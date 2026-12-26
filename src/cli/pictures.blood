@@ -187,3 +187,21 @@ priv fn do_sheet(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { he
     for i in 0..b.photos.len() { tell("${from + 1 + i}  ${b.photos[i].path}") }
     if from + b.photos.len() < b.total { std.sys.Stdio.eprintln("${b.photos.len()} of ${b.total}. For the next ones add --from ${from + b.photos.len()}.") }
 }
+
+priv fn output_options(l: Line, side: u64) -> hemolumen.Output fails { hemolumen.Refusal } {
+    let kind: i32 = match l.value("format") {
+        "" | "jpeg" | "jpg" => 0
+        "tiff" | "tif" => 1
+        "png" => 2
+        "heif" | "heic" => 3
+        _ => fail usage("Choose jpeg, tiff, png or heif.")
+    }
+    let profile: i32 = match l.value("profile") {
+        "" | "srgb" => 0
+        "p3" | "display-p3" => 1
+        "adobe-rgb" => 2
+        _ => fail usage("Choose srgb, p3 or adobe-rgb.")
+    }
+    if (kind == 1 || kind == 2) && l.has("quality") { fail usage("--quality applies to JPEG and HEIF.") }
+    hemolumen.Output { kind, profile, metadata: l.has("metadata"), quality: l.number("quality", 93, 1, 100)?.to_i32(), side }
+}

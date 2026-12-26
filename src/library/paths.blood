@@ -6,16 +6,16 @@ pub fn home_dir() -> str needs { std.sys.Env } {
 }
 
 /// A name in `folder` that isn't taken.
-pub fn free_name(folder: str, photo: str, taken: Vec<str>) -> str needs { std.sys.Fs } {
+pub fn free_name(folder: str, photo: str, taken: Vec<str>, suffix: str) -> str needs { std.sys.Fs } {
     let dot = photo.len()
     while dot > 0 && photo.byte(dot - 1) != '.' { dot -= 1 }
     let stem: view str = photo[0..if dot > 1 { dot - 1 } else { photo.len() }]
     let n: u64 = 1
     loop {
-        let name = std.path.join(folder, if n == 1 { "$stem.jpg" } else { "$stem-$n.jpg" })
-        if !taken.contains(name) && !(std.sys.Fs.exists(name) ?? true) { return move name }
+        let name = std.path.join(folder, if n == 1 { "$stem.$suffix" } else { "$stem-$n.$suffix" })
+        if !taken.contains(name) && !(std.sys.Fs.exists(name) ?? false) { return move name }
+        if n >= 99999 { return "" }
         n += 1
-        if n > 9999 { return move name }
     }
 }
 

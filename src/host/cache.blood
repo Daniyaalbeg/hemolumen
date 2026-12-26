@@ -3,14 +3,21 @@ namespace hemolumen
 // Store what the user actually saw. The same recipe with another crop needs another preview.
 // Keys use the same stable, sparse edit encoding as the editor and the command line.
 @derive(Copy)
-priv enum Finish { Linear, Legacy }
+priv enum Finish { Linear, Previous, Legacy }
+
+priv fn updated_film(e: Edit) -> bool {
+    e.look == 5 || e.look == 6 || e.look == 7 || e.look >= 9 && e.look <= 15
+}
 
 priv fn preview_file(dir: str, id: u64, edit: Edit, small: bool, finish: Finish) -> str {
     let b = std.bytes.Bytes.new()
     write_line(mut b, "", Work { id, edit })
     // Bump only edited previews whose colour or grain processing changed.
     let changed = edit.look != 0 || edit.grain > 0.0
-    let key = std.hash.xxh64(b, if finish is .Linear && (edit.bloom > 0.0 || edit.halation > 0.0) { id ^ 0x6c696e656172 } else if changed { id ^ 0x66696c6d32 } else { id })
+    let seed = if finish is .Linear && updated_film(edit) { id ^ 0x66696c6d33 }
+        else if !(finish is .Legacy) && (edit.bloom > 0.0 || edit.halation > 0.0) { id ^ 0x6c696e656172 }
+        else if changed { id ^ 0x66696c6d32 } else { id }
+    let key = std.hash.xxh64(b, seed)
     std.path.join(dir, "${if small { "t" } else { "p" }}-$key.jpg")
 }
 
@@ -53,6 +60,10 @@ priv fn cached_result(job: Job, id: u64, offline: bool) -> Option<Done> needs { 
     if pic is .None && (offline || small) { pic = cached_picture(job, id, !small, .Linear) }
     // A disconnected drive may have only an older offline preview. Keep it
     // browsable until the original is available to rebuild the linear version.
+    if pic is .None && offline && updated_film(job.edit) {
+        pic = cached_picture(job, id, small, .Previous)
+        if pic is .None { pic = cached_picture(job, id, !small, .Previous) }
+    }
     if pic is .None && offline && (job.edit.bloom > 0.0 || job.edit.halation > 0.0) {
         pic = cached_picture(job, id, small, .Legacy)
         if pic is .None { pic = cached_picture(job, id, !small, .Legacy) }

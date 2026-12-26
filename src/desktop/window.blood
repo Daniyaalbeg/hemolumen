@@ -14,7 +14,7 @@ priv fn shell(a: App, bell: i32, ear: i32, mut sh: ui.app.Shell<u64, Msg>) {
 
 /// `ear` is where commands call, and `hidden` runs without showing a window, for checks.
 pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32, ear: Option<std.os.Fd>, hands: u64, requests: std.sync.Channel<Snapshot>, replies: std.sync.Channel<WriteResult>) -> bool
-    needs { Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+    needs { ImageWriter, Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
 {
     let a = App {}
     let e = Eye {}
@@ -37,6 +37,7 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
     let ear_no: i32 = if ear is .Some(f) { f.borrow().raw_fd() } else { -1 }
     while r.next(mut a, { s, mut sh => shell(s, bell, ear_no, mut sh) }, { id, s, mut v => draw(id, s, mut v) }, { mut s, move m, mut c => on(mut s, m, mut c) }) {
         Bell.hush(bell)
+        mask_io(mut a)
         poll_writes(mut a, mut writes, replies)
         if ear is .Some(f) { hear(f, mut a, mut e, home, mut writes, replies) }
         if a.want_quit { break }
@@ -81,6 +82,7 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
             if p != "" { let _ = std.sys.Fs.write_atomic(std.path.join(home, "last.txt"), p) ?? () }
         }
         style_io(mut a)
+        mask_io(mut a)
         if a.styles.sheet.save { save_contact(mut a) }
         if a.lib.prepare { pin_folder(mut a, desk); poke(tokens, hands) }
         autosave(mut a, mut e, mut writes, requests, std.perf.now_ns())
@@ -169,7 +171,7 @@ priv fn poke(tokens: std.sync.Channel<u8>, hands: u64) { for _ in 0..hands { let
 /// Open the window, unless it is open already: then it is asked to show `folder`. Two of them would
 /// write over each other's edits.
 pub fn start(folder: str, hidden: bool) -> u8
-    needs { Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+    needs { ImageWriter, Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
 {
     let home = home_dir()
     let began = std.sys.Clock.now()
@@ -199,7 +201,7 @@ pub fn start(folder: str, hidden: bool) -> u8
 
 /// The window without anywhere for commands to call.
 pub fn run_deaf(folder: str, tour: Option<str>, hidden: bool) -> u8
-    needs { Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+    needs { ImageWriter, Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
 {
     let ear: Option<std.os.Fd> = .None
     let code = run(folder, tour, hidden, ear)
@@ -209,7 +211,7 @@ pub fn run_deaf(folder: str, tour: Option<str>, hidden: bool) -> u8
 
 /// The window with its workers, until it closes.
 pub fn run(folder: str, tour: Option<str>, hidden: bool, ear: Option<std.os.Fd>) -> u8
-    needs { Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+    needs { ImageWriter, Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
 {
     let ends = Vec.filled<i32>(2, 0)
     if Bell.make(mut ends.slice_mut(0, 2)) != 0 { return 3 }

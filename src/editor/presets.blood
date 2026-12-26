@@ -14,7 +14,7 @@ pub struct Styles {
     dirty: bool = false
     writable: bool = true
     active: u64 = 0
-    table: Lut = Lut {}
+    table: Assets = Assets {}
     home: str = ""
 }
 
@@ -42,7 +42,7 @@ priv fn import_cube(mut a: App, path: str) needs { std.sys.Fs } fails { std.sys.
     }
     a.styles.favorites = false
     a.styles.active = id
-    a.styles.table = move lut
+    a.styles.table.lut = move lut
     let e = Edit { look: 0, lut: id, strength: 100.0, ..a.edit() }
     apply_style(mut a, e)
 }
@@ -92,15 +92,15 @@ priv fn style_io(mut a: App) needs { std.sys.Fs, ui.desktop.Host } {
     }
     let id = a.edit().lut
     if a.mode is .Photo && id != a.styles.active {
-        a.styles.table = load_lut(a.styles.home, id) ?? Lut {}
+        a.styles.table.lut = load_lut(a.styles.home, id) ?? Lut {}
         a.styles.active = id
-        if id != 0 && a.styles.table.edge == 0 { a.note = "Missing LUT · import the original .cube again"; a.fresh = true }
+        if id != 0 && a.styles.table.lut.edge == 0 { a.note = "Missing LUT · import the original .cube again"; a.fresh = true }
     }
 }
 
 priv fn apply_style(mut a: App, e: Edit) {
     let current = a.edit()
-    let next = Edit { turns: current.turns, crop: current.crop, ..e }
+    let next = Edit { masks: current.masks, turns: current.turns, crop: current.crop, ..e }
     if current == next { return }
     checkpoint(mut a)
     change(mut a, next)

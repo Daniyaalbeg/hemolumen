@@ -1,0 +1,44 @@
+namespace hemolumen
+
+// Immutable snapshots let the undo stack and preview cache share a single
+// small identifier. An unreadable snapshot must never silently flatten an export.
+priv fn mask_file(home: str, id: u64) -> str { std.path.join(home, "masks-v1-$id.json") }
+pub fn mask_key(bytes: [u8]) -> u64 { std.num.max(1u64, std.hash.xxh64(bytes, 0x4d41534b)) }
+
+priv fn in_unit(t: f32) -> bool { t >= 0.0 && t <= 1.0 }
+
+pub fn read_masks(bytes: [u8]) -> Vec<Layer> fails { Unreadable } {
+    if bytes.len() > 4000000 { fail Unreadable {} }
+    let layers = try { std.json.decode_bytes<Vec<Layer>>(bytes)? } catch { std.json.Bad { .. } => fail Unreadable {} }
+    if layers.len() > 8 { fail Unreadable {} }
+    for m in layers {
+        if m.kind != "brush" && m.kind != "radial" && m.kind != "linear" && m.kind != "luminosity" { fail Unreadable {} }
+        if !(in_unit(m.x) && in_unit(m.y) && in_unit(m.end_x) && in_unit(m.end_y)
+          && in_unit(m.opacity / 100.0) && in_unit(m.feather / 100.0) && m.low >= 0.0 && m.low <= m.high && m.high <= 100.0
+          && std.f32.abs(m.warmth) <= 100.0 && std.f32.abs(m.saturation) <= 100.0 && std.f32.abs(m.exposure) <= 4.0)
+          || m.points.len() > 4096 { fail Unreadable {} }
+        for p in m.points {
+            if !(in_unit(p.x) && in_unit(p.y) && p.radius >= 0.003 && p.radius <= 0.25) { fail Unreadable {} }
+        }
+    }
+    move layers
+}
+
+pub fn store_masks(home: str, layers: Vec<Layer>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if layers.is_empty() { return 0 }
+    let bytes = std.json.encode(layers)
+    let id = mask_key(bytes)
+    std.sys.Fs.write_atomic(mask_file(home, id), bytes)?
+    id
+}
+
+pub fn load_masks(home: str, id: u64) -> Vec<Layer> needs { std.sys.Fs } fails { Unreadable } {
+    if id == 0 { return [] }
+    let bytes = std.sys.Fs.read(mask_file(home, id)) ?? []
+    if mask_key(bytes) != id { fail Unreadable {} }
+    read_masks(bytes)?
+}
+
+priv fn assets_for(home: str, e: Edit) -> Assets needs { std.sys.Fs } fails { Unreadable } {
+    Assets { lut: load_lut(home, e.lut)?, layers: load_masks(home, e.masks)? }
+}

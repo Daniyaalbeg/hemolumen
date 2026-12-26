@@ -73,6 +73,13 @@ check-metal: app
 check-performance: app
 	$(PHOTO_CHECK) performance
 
+# Use the actual paths on a mounted volume and keep edits/cache in a disposable home.
+.PHONY: bench-drive
+bench-drive: app
+	@test -d "$(PHOTOS)" || { echo 'Set PHOTOS to a folder containing RAW photos'; exit 1; }
+	@set -eu; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; mkdir "$$d/out"; \
+	HEMOLUMEN_HOME="$$d/home" "$(APP)/MacOS/Hemolumen" --tour "$(PHOTOS)" "$$d/out"
+
 check-window: app
 	$(PHOTO_CHECK) window
 

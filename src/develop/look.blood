@@ -11,7 +11,7 @@ pub struct Band { pub hue: f32 = 0.0, pub sat: f32 = 1.0, pub light: f32 = 0.0 }
 /// A recipe. Tints are OKLab offsets: +a is magenta, -a green, +b yellow, -b blue.
 @derive(Copy)
 pub struct Look {
-    /// Bounded corrections measured from RAF previews with scripts/check-fuji.py.
+    /// Corrections from embedded RAF previews and matched film-mode samples.
     pub calibration: bool = false
     pub chroma: f32 = 0.0
     pub offsets: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -35,10 +35,10 @@ pub struct Look {
 pub const HUES: [f32; 8] = [27.0, 58.0, 100.0, 142.0, 195.0, 255.0, 303.0, 345.0]
 
 /// What each look is called here, and the film simulation it is modelled on.
-pub const LOOK_NAMES: [str; 16] = ["Natural", "Standard", "Vivid", "Soft", "Chrome", "Classic Neg", "Portrait+", "Portrait", "Cinema", "Bleach", "Nostalgic", "True", "Mono", "Mono Yel", "Mono Red", "Mono Grn"]
-pub const LOOK_AFTER: [str; 16] = ["No look", "Provia style", "Velvia style", "Astia style", "Classic Chrome style", "Classic Negative style", "Pro Neg. Hi style", "Pro Neg. Std style", "Eterna style", "Eterna Bleach Bypass style", "Nostalgic Neg. style", "Reala Ace style", "Acros style", "Acros + yellow filter", "Acros + red filter", "Acros + green filter"]
+pub const LOOK_NAMES: [str; 21] = ["Natural", "Standard", "Vivid", "Soft", "Chrome", "Classic Neg", "Portrait+", "Portrait", "Cinema", "Bleach", "Nostalgic", "True", "Mono", "Mono Yel", "Mono Red", "Mono Grn", "Portra 400", "Gold 200", "Ektar 100", "800T", "50D"]
+pub const LOOK_AFTER: [str; 21] = ["No look", "Provia style", "Velvia style", "Astia style", "Classic Chrome style", "Classic Negative style", "Pro Neg. Hi style", "Pro Neg. Std style", "Eterna style", "Eterna Bleach Bypass style", "Nostalgic Neg. style", "Reala Ace style", "Acros style", "Acros + yellow filter", "Acros + red filter", "Acros + green filter", "Kodak Portra 400 style", "Kodak Gold 200 style", "Kodak Ektar 100 style", "CineStill 800T style", "CineStill 50D style"]
 
-pub const LOOKS: [Look; 16] = [
+pub const LOOKS: [Look; 21] = [
     Look { },
     Look {
         calibration: true, chroma: 0.023, offsets: [0.0, -1.6, -0.6, 1.6, 3.3, 4.3, 1.8, 1.3, 0.0]
@@ -62,15 +62,18 @@ pub const LOOKS: [Look; 16] = [
         bands: [Band { hue: 4.0, sat: 0.92, light: -0.02 }, Band { sat: 0.92 }, Band { hue: -6.0, sat: 0.84 }, Band { hue: -10.0, sat: 0.74, light: -0.02 }, Band { hue: 6.0, sat: 0.86 }, Band { hue: -14.0, sat: 0.92, light: -0.03 }, Band { hue: -8.0, sat: 0.78 }, Band { sat: 0.78 }]
     },
     Look {
+        calibration: true, chroma: 0.042, offsets: [0.0, -6.6, -8.7, -8.0, -0.2, 7.1, 9.0, 8.5, 0.0]
         contrast: 0.26, sat: 0.88, shoulder: 0.14, fade: 0.012
         shadow: [-0.012, -0.012], high: [0.006, 0.010]
         bands: [Band { hue: 6.0, sat: 1.06, light: -0.02 }, Band { hue: 3.0, sat: 0.96 }, Band { hue: -8.0, sat: 0.82 }, Band { hue: 14.0, sat: 0.70, light: -0.03 }, Band { hue: 4.0, sat: 0.82 }, Band { hue: -16.0, sat: 0.82, light: -0.01 }, Band { sat: 0.80 }, Band { hue: 8.0, sat: 0.92 }]
     },
     Look {
+        calibration: true, chroma: 0.082, offsets: [0.0, -7.6, -6.5, -2.2, 0.9, 0.9, 1.5, 5.6, 0.0]
         contrast: 0.12, sat: 0.90, shoulder: 0.08
         bands: [Band { sat: 0.95 }, Band { sat: 0.96, light: 0.008 }, Band {}, Band { sat: 0.92 }, Band {}, Band { sat: 0.94 }, Band {}, Band {}]
     },
     Look {
+        calibration: true, chroma: 0.028, offsets: [0.0, -6.1, -6.6, -5.1, -0.9, 3.1, 4.7, 7.0, 0.0]
         contrast: -0.06, sat: 0.84, shoulder: 0.12, fade: 0.008
         bands: [Band { sat: 0.95 }, Band { sat: 0.95, light: 0.01 }, Band {}, Band { sat: 0.90 }, Band {}, Band { sat: 0.92 }, Band {}, Band {}]
     },
@@ -81,22 +84,61 @@ pub const LOOKS: [Look; 16] = [
         bands: [Band { sat: 0.94 }, Band {}, Band { sat: 0.90 }, Band { hue: 6.0, sat: 0.86 }, Band {}, Band { hue: -6.0, sat: 0.94 }, Band {}, Band {}]
     },
     Look {
+        calibration: true, chroma: 0.160, offsets: [0.0, 2.1, -6.3, -8.4, -2.3, 5.1, 6.3, 5.5, 0.0]
         contrast: 0.42, sat: 0.36, shoulder: 0.10
         shadow: [-0.002, -0.004]
     },
     Look {
+        calibration: true, chroma: 0.086, offsets: [0.0, -5.4, -5.7, -4.9, -3.4, -0.0, 3.3, 7.2, 0.0]
         contrast: 0.08, sat: 1.00, shoulder: 0.20, fade: 0.014
         shadow: [0.006, 0.004], high: [0.006, 0.026]
         bands: [Band { hue: 4.0, sat: 1.06 }, Band { sat: 1.04 }, Band { hue: -8.0, sat: 1.02 }, Band { hue: -10.0, sat: 0.82 }, Band { hue: 4.0, sat: 0.84 }, Band { hue: -10.0, sat: 0.80 }, Band {}, Band {}]
     },
     Look {
+        calibration: true, chroma: 0.077, offsets: [0.0, 1.6, 0.7, -0.3, 1.9, 5.7, 5.4, 3.9, 0.0]
         contrast: 0.12, sat: 0.97, shoulder: 0.06
         bands: [Band {}, Band { light: 0.005 }, Band {}, Band { hue: 3.0, sat: 0.95 }, Band {}, Band { hue: -4.0, sat: 0.97 }, Band {}, Band {}]
     },
-    Look { contrast: 0.20, mono: true, grain: 14.0 },
-    Look { contrast: 0.24, mono: true, mix: [0.40, 0.57, 0.03], grain: 14.0 },
-    Look { contrast: 0.30, mono: true, mix: [0.78, 0.22, 0.0], grain: 14.0 },
-    Look { contrast: 0.20, mono: true, mix: [0.10, 0.84, 0.06], grain: 14.0 },
+    // Filter variants share the unfiltered Acros tone measurement.
+    Look {
+        calibration: true, chroma: 0.000, offsets: [0.0, -4.2, -6.1, -4.8, -3.4, -1.3, -0.6, 0.7, 0.0]
+        contrast: 0.20, mono: true, mix: [0.125, 0.524, 0.351], grain: 14.0 },
+    Look {
+        calibration: true, chroma: 0.000, offsets: [0.0, -4.2, -6.1, -4.8, -3.4, -1.3, -0.6, 0.7, 0.0]
+        contrast: 0.24, mono: true, mix: [0.40, 0.57, 0.03], grain: 14.0 },
+    Look {
+        calibration: true, chroma: 0.000, offsets: [0.0, -4.2, -6.1, -4.8, -3.4, -1.3, -0.6, 0.7, 0.0]
+        contrast: 0.30, mono: true, mix: [0.78, 0.22, 0.0], grain: 14.0 },
+    Look {
+        calibration: true, chroma: 0.000, offsets: [0.0, -4.2, -6.1, -4.8, -3.4, -1.3, -0.6, 0.7, 0.0]
+        contrast: 0.20, mono: true, mix: [0.10, 0.84, 0.06], grain: 14.0 },
+    // Print stocks. Keep positions append-only so saved edits keep their identity.
+    Look {
+        contrast: 0.06, fade: 0.022, shoulder: 0.21, sat: 0.89, grain: 10.0
+        shadow: [-0.006, -0.007], high: [0.006, 0.012]
+        bands: [Band { hue: 3.0, sat: 0.91 }, Band { hue: -3.0, light: 0.016 }, Band { sat: 0.94 }, Band { hue: -8.0, sat: 0.71 }, Band { sat: 0.84 }, Band { hue: -7.0, sat: 0.90 }, Band {}, Band {}]
+    },
+    Look {
+        contrast: 0.15, fade: 0.017, shoulder: 0.13, sat: 1.12, grain: 14.0
+        shadow: [-0.005, 0.005], high: [0.008, 0.026]
+        bands: [Band { hue: 5.0 }, Band { sat: 1.07 }, Band { hue: -5.0, sat: 1.08 }, Band { hue: -10.0, sat: 0.84 }, Band {}, Band { hue: -9.0 }, Band {}, Band {}]
+    },
+    Look {
+        contrast: 0.25, sat: 1.19, shoulder: 0.09, grain: 4.0
+        shadow: [0.001, -0.009], high: [0.004, 0.006]
+        bands: [Band { sat: 1.14, light: -0.008 }, Band {}, Band {}, Band { sat: 1.08 }, Band { hue: 6.0 }, Band { sat: 1.12, light: -0.026 }, Band {}, Band {}]
+    },
+    // Tungsten balance, then a cleaner daylight negative.
+    Look {
+        contrast: 0.21, fade: 0.014, sat: 0.94, shoulder: 0.16, grain: 19.0
+        shadow: [-0.019, -0.028], high: [0.016, 0.005]
+        bands: [Band { hue: -4.0, sat: 1.25 }, Band { sat: 1.10 }, Band { sat: 0.76 }, Band { hue: 12.0, sat: 0.80 }, Band { sat: 1.12 }, Band { hue: -12.0 }, Band {}, Band {}]
+    },
+    Look {
+        contrast: 0.09, fade: 0.007, shoulder: 0.18, sat: 1.02, grain: 5.0
+        shadow: [-0.009, -0.009], high: [0.003, 0.014]
+        bands: [Band {}, Band { light: 0.012 }, Band { hue: -4.0 }, Band { sat: 0.87 }, Band { hue: -5.0 }, Band { hue: -6.0, light: 0.008 }, Band {}, Band {}]
+    },
 ]
 
 /// How much a hue belongs to each family. Neighbours cross-fade, so the shares add up to 1.

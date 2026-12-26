@@ -298,6 +298,7 @@ priv fn straighten(mut e: Edit, angle: f32, shape: f32) {
 pub fn settings_of(e: Edit, all: bool) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     let usual = Edit {}
+    if e.masks != 0 { out.push(("masks", std.json.encode("${e.masks}"))) }
     if e.lut != 0 { out.push(("lut", std.json.encode("${e.lut}"))) }
     for w in WORDS {
         let v = value_of(e, w.is)

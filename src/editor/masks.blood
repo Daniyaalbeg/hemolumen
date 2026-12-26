@@ -1,0 +1,141 @@
+namespace hemolumen
+
+pub enum MaskAction {
+    Toggle, Add(str), Select(u64), Delete, Invert, Enable, Overlay, Erase
+    Pen { x: f32, y: f32, first: bool }
+    Set { id: u64, value: f32, first: bool }
+    End, Cancel
+}
+
+@derive(Copy)
+priv struct MaskTools {
+    open: bool = false
+    selected: u64 = 0
+    loaded: u64 = 0
+    missing: bool = false
+    overlay: bool = false
+    erase: bool = false
+    radius: f32 = 4.0
+    pen: bool = false
+    slide: Option<u64> = .None
+    dirty: bool = false
+    owner: Option<u64> = .None
+}
+
+// Commit a completed gesture only after writing its immutable snapshot. A
+// failed save rolls the view back and cannot leave a dangling edit in the book.
+priv fn mask_io(mut a: App) needs { std.sys.Fs } {
+    let current = a.current()
+    if a.tools.dirty && !a.tools.pen && a.tools.slide is .None {
+        if a.tools.owner is .Some(i) && i < a.photos.len() && a.photos[i].work.edit.masks == a.tools.loaded {
+            try {
+                let id = store_masks(a.styles.home, a.styles.table.layers)?
+                if id != a.tools.loaded {
+                    if current == .Some(i) {
+                        checkpoint(mut a)
+                        change(mut a, Edit { masks: id, ..a.edit() })
+                    } else {
+                        a.photos[i].work.edit.masks = id
+                        a.photos[i].touched = true
+                        a.unsaved = true
+                    }
+                    a.tools.loaded = id
+                    a.replan = true
+                }
+            } catch { std.sys.IoError { .. } => { a.note = "Could not save the mask"; a.tools.loaded = std.u64.MAX } }
+        }
+        a.tools.dirty = false
+    }
+    let id = a.edit().masks
+    if a.tools.owner != current || !(a.mode is .Photo) || a.cropping || a.zoomed || a.styles.show || a.lib.reference is .Some(_) {
+        a.tools.open = false
+    }
+    if a.tools.owner != current || id != a.tools.loaded || !a.tools.open && a.tools.dirty {
+        let opened = a.tools.open
+        let choice = a.tools.selected
+        a.tools = MaskTools { open: opened, loaded: id, owner: current, selected: choice }
+        try { a.styles.table.layers = load_masks(a.styles.home, id)? }
+        catch { Unreadable { .. } => {
+            a.styles.table.layers = []
+            a.tools.missing = true
+            a.note = "Missing or unreadable local adjustments"
+        } }
+        a.redraw = true
+    }
+    let n = a.styles.table.layers.len()
+    if a.tools.selected >= n { a.tools.selected = std.num.max(n, 1) - 1 }
+    let overlay: Option<u64> = if a.tools.open && a.tools.overlay && !a.before { .Some(a.tools.selected) } else { .None }
+    if a.styles.table.overlay != overlay { a.redraw = true }
+    a.styles.table.overlay = overlay
+    a.styles.table.preview = a.tools.dirty && !a.before
+}
+
+priv fn mask_action(mut a: App, move action: MaskAction) {
+    a.redraw = true
+    if action is .Toggle {
+        a.tools.open = !a.tools.open
+        a.styles.show = false
+        a.zoomed = false
+        a.before = false
+        a.replan = true
+        return
+    }
+    if !a.tools.open || a.tools.missing { return }
+    let k = a.tools.selected
+    let n = a.styles.table.layers.len()
+    if action is .Add(kind) {
+        if n >= 8 { a.note = "Up to eight masks per photo"; return }
+        a.styles.table.layers.push(Layer { kind: kind.clone(), exposure: 0.5 })
+        a.tools.selected = n
+        a.tools.erase = false
+        a.tools.dirty = true
+        a.before = false
+        return
+    }
+    if k >= n { return }
+    match action {
+        .Select(j) => { if j < n { a.tools.selected = j }; return }
+        .Overlay => { a.tools.overlay = !a.tools.overlay; return }
+        .Erase => { a.tools.erase = !a.tools.erase; return }
+        .Cancel => { a.tools.loaded = std.u64.MAX; a.tools.dirty = false; return }
+        .End => { a.tools.pen = false; a.tools.slide = .None; return }
+        .Delete => { let _ = (try a.styles.table.layers.remove(k)).ok() }
+        .Enable => a.styles.table.layers[k].enabled = !a.styles.table.layers[k].enabled
+        .Invert => a.styles.table.layers[k].invert = !a.styles.table.layers[k].invert
+        .Set { id, value, first } => {
+            if first { a.tools.slide = .Some(id) }
+            if a.tools.slide != .Some(id) { return }
+            match id {
+                0 => a.styles.table.layers[k].exposure = value
+                1 => a.styles.table.layers[k].warmth = value
+                2 => a.styles.table.layers[k].saturation = value
+                3 => a.styles.table.layers[k].opacity = value
+                4 => a.styles.table.layers[k].feather = value
+                5 => { a.tools.radius = value; return }
+                6 => a.styles.table.layers[k].low = std.f32.min(value, a.styles.table.layers[k].high)
+                _ => a.styles.table.layers[k].high = std.f32.max(value, a.styles.table.layers[k].low)
+            }
+        }
+        .Pen { x, y, first } => {
+            if first { a.tools.pen = true }
+            if !a.tools.pen { return }
+            let c = a.edit().crop
+            let aspect = a.image_w * c.h / std.f32.max(a.image_h * c.w, 0.001)
+            let (u, v) = unframe(c, a.edit().turns, aspect, x, y)
+            let px = std.f32.clamp(u, 0.0, 1.0)
+            let py = std.f32.clamp(v, 0.0, 1.0)
+            if a.styles.table.layers[k].kind == "luminosity" { return }
+            if a.styles.table.layers[k].kind == "brush" {
+                if a.styles.table.layers[k].points.len() >= 4096 { a.note = "Start a new brush mask"; return }
+                a.styles.table.layers[k].points.push(Dab { x: px, y: py, start: first, erase: a.tools.erase, radius: a.tools.radius / 100.0 })
+            } else {
+                if first { a.styles.table.layers[k].x = px; a.styles.table.layers[k].y = py }
+                a.styles.table.layers[k].end_x = px
+                a.styles.table.layers[k].end_y = py
+            }
+        }
+        _ => return
+    }
+    a.before = false
+    a.tools.dirty = true
+}

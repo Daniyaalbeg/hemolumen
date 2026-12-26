@@ -116,6 +116,10 @@ test "the disk cache works without a RAW and misses after a crop or replacement"
         let old = preview_file("/cache", 102, job.edit, true, .Legacy)
         let bytes = image.jpeg_encode(image.Image { w: 80, h: 68, pixels: move pic.px }, 89)?
         std.sys.Fs.write_atomic(old, bytes)?
+        let newer = Job { kind: .Thumb, photo: 1, path: "/a.raf", cache: "/cache", w: 80, h: 68, edit: Edit { look: 5 } }
+        std.sys.Fs.write_atomic(preview_file("/cache", 102, newer.edit, true, .Previous), bytes)?
+        assert cached_result(newer, 102, false) is .None
+        assert cached_result(newer, 102, true) is .Some(_)
         assert cached_result(job, 102, false) is .None
         assert cached_result(job, 102, true) is .Some(_)
         job.edit.crop.w = 0.5

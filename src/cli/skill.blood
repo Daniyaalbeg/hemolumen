@@ -71,7 +71,7 @@ whole folder, run the command with `--dry-run` to see how many photos it would t
 ```sh
 hemolumen settings              # every name, its range, default and what it does
 hemolumen settings blue         # only those about blue
-hemolumen looks                 # the 16 film looks
+hemolumen looks                 # Natural and 20 film looks
 hemolumen sheet PHOTO --looks   # one photo through all of them
 ```
 
@@ -122,14 +122,32 @@ hemolumen list ~/Pictures/trip --picks
 
 Marks are the person's own choice. Suggest them, and only make them when asked to.
 
+## Local adjustments
+
+Use `hemolumen masks PHOTO` to read the JSON array of local layers. Save it before
+replacing it. Use `hemolumen set PHOTO --masks layers.json --dry-run`, then apply without
+`--dry-run` and inspect a render. A file containing `[]` clears all layers. Each photo
+keeps its masks when applying a preset or copying another grade.
+
+For a centre lift, start with `[{\"kind\":\"radial\",\"exposure\":0.5}]`. Other kinds
+are brush, linear and luminosity. Positions x, y, end_x and end_y range from 0 to 1
+on the upright original before edits. Brush points take x, y, radius, start and erase.
+Luminosity uses low and high from 0 to 100. Each layer accepts exposure in stops
+from -4 to 4, warmth and saturation from -100 to 100, feather and opacity from 0 to 100,
+and the boolean switches invert and enabled.
+
 ## Export
 
 ```sh
 hemolumen export ~/Pictures/trip --picks --to ~/Desktop/trip
 hemolumen export PHOTO --to ~/Desktop --size 2048 --quality 85
+hemolumen export PHOTO --to ~/Desktop --format tiff --profile adobe-rgb --metadata
+hemolumen export PHOTO --to ~/Desktop --format png --profile p3
+hemolumen export PHOTO --to ~/Desktop --format heif --quality 90
 ```
 
-It never writes over a file. `render` is for looking; `export` is for keeping.
+Export defaults to JPEG at quality 93 in sRGB. TIFF and PNG use 16 bits per channel.
+Use --metadata only when camera EXIF is wanted. GPS is omitted. Export picks an unused filename.
 
 ## The window
 

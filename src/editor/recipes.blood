@@ -15,7 +15,7 @@ priv fn import_recipe(mut a: App, path: str) needs { std.sys.Fs } fails { std.sy
         let raw = data.view_of()[end..]
         let table = unpack_lut(raw, e.lut)?
         std.sys.Fs.write_atomic(lut_file(a.styles.home, e.lut), raw)?
-        a.styles.table = move table
+        a.styles.table.lut = move table
         a.styles.active = e.lut
         a.redraw = true
     } else if end != data.len() { fail Unreadable {} }
@@ -51,7 +51,7 @@ priv fn finish_batch(mut a: App) needs { std.sys.Fs } {
     }
     let id = a.edit().lut
     if id != 0 {
-        try { a.styles.table = load_lut(a.styles.home, id)? }
+        try { a.styles.table.lut = load_lut(a.styles.home, id)? }
         catch { Unreadable { .. } => { a.note = "Reimport the LUT before applying"; return } }
         a.styles.active = id
     }
@@ -66,7 +66,7 @@ priv fn batch_grade(mut a: App, photos: Vec<u64>) {
         let p = a.photos[i]
         if !p.sure || p.offline || p.broken { a.note = "Select online, readable photos"; return }
         let before = p.work.edit
-        let after = Edit { turns: before.turns, crop: before.crop, ..grade }
+        let after = Edit { masks: before.masks, turns: before.turns, crop: before.crop, ..grade }
         if before != after { changes.push(PreviousGrade { photo: i, before, after }) }
     }
     if changes.is_empty() { a.note = "Already applied"; return }
@@ -167,7 +167,7 @@ priv fn recipe_command(mut a: App, home: str, q: Ask) -> Reply needs { std.sys.F
     a.styles.list = move staged.styles.list
     if q.label == "import" && staged.styles.active != 0 && staged.styles.active == a.edit().lut {
         a.styles.active = staged.styles.active
-        a.styles.table = move staged.styles.table
+        a.styles.table.lut = move staged.styles.table.lut
         a.redraw = true
     }
     a.styles.dirty = false

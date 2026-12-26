@@ -51,6 +51,7 @@ priv fn box_at(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: f32, st
 pub fn draw(_id: u64, a: App, mut v: ui.View<Msg>) {
     keys(a, mut v)
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: tone(BACK), clip_children: true, snap_children: true }) }) { mut v =>
+        if a.output_open { output_panel(a, mut v); return }
         if a.styles.sheet.open { contact_view(a, mut v); return }
         bar(a, mut v)
         if a.lib.reference is .Some(fixed) { comparison(a, mut v, fixed) }
@@ -72,6 +73,11 @@ pub fn draw(_id: u64, a: App, mut v: ui.View<Msg>) {
 priv fn letter(c: u8) -> ui.KeyIn { .Char { ch: c.to_u32() } }
 
 priv fn keys(a: App, mut v: ui.View<Msg>) {
+    if a.output_open {
+        v.key(.Escape, ui.Mods {}, .Output(.Cancel))
+        v.key(.Enter, ui.Mods {}, .Output(.Choose))
+        return
+    }
     let cmd = ui.Mods { cmd: true }
     if a.styles.sheet.open {
         let page = a.styles.sheet.page
@@ -94,7 +100,8 @@ priv fn keys(a: App, mut v: ui.View<Msg>) {
     v.key(.Home, ui.Mods {}, .Go(0))
     v.key(.End, ui.Mods {}, .Go(std.u32.MAX.to_u64()))
     v.key(.Enter, ui.Mods {}, if a.cropping { .CropDone } else { .See(.Photo) })
-    v.key(.Escape, ui.Mods {}, if a.cropping { .CropCancel } else if a.lib.reference is .Some(_) { .Browse(.Pair) } else { .See(.Grid) })
+    v.key(.Escape, ui.Mods {}, if a.cropping { .CropCancel } else if a.tools.open { .Mask(.Toggle) } else if a.lib.reference is .Some(_) { .Browse(.Pair) } else { .See(.Grid) })
+    if a.mode is .Photo && !a.cropping && a.lib.reference is .None { v.key(letter('m'), ui.Mods {}, .Mask(.Toggle)) }
     v.key(letter('c'), ui.Mods {}, if a.cropping { .CropDone } else { .CropOpen })
     v.key(letter('g'), ui.Mods {}, .See(.Grid))
     v.key(letter('e'), ui.Mods {}, .See(.Photo))
@@ -126,6 +133,7 @@ priv fn bar(a: App, mut v: ui.View<Msg>) {
             chip(mut v, "photo", "Edit", a.mode is .Photo, .See(.Photo))
             v.spacer("s0", .Fixed(8.0), .Fixed(1.0))
             if !a.cropping && !a.shown.is_empty() && a.lib.reference is .None { chip(mut v, "presets", "Recipes", a.mode is .Photo && a.styles.show, .Presets) }
+            if a.mode is .Photo && !a.cropping && a.lib.reference is .None { chip(mut v, "masks", "Masks", a.tools.open, .Mask(.Toggle)) }
             if a.w >= 1150.0 || a.note == "" && a.exporting == 0 {
                 words(mut v, "folder", shortened(a.folder, if a.w < 1150.0 { 12 } else { 24 }), 12.0, ui.FACE_MEDIUM, INK)
             }
@@ -256,9 +264,22 @@ priv fn stage(a: App, mut v: ui.View<Msg>) {
     let (sx, sy) = a.pan_scale()
     let panning = a.pan_from is .Some(_)
     let framing = a.framing
+    let masking = a.tools.open && a.tools.selected < a.styles.table.layers.len() && iw > 0.0 && ih > 0.0
+    let drawing = a.tools.pen
     let holding = a.grip is .Some(_)
     v.on_input { move e =>
         let (mx, my) = (e.x - e.rect.w * 0.5, e.y - e.rect.h * 0.5)
+        if masking {
+            let x = mx / iw + 0.5
+            let y = my / ih + 0.5
+            match e.kind {
+                .Down { button: .Left, .. } if in_unit(x) && in_unit(y) => return .Send(.Mask(.Pen { x, y, first: true }))
+                .Move if drawing => return .Send(.Mask(.Pen { x: std.f32.clamp(x, 0.0, 1.0), y: std.f32.clamp(y, 0.0, 1.0), first: false }))
+                .Up { .. } if drawing => return .Send(.Mask(.End))
+                .Cancel => return .Send(.Mask(.Cancel))
+                _ => return .Pass
+            }
+        }
         match e.kind {
             .Down { button: .Left, clicks } if framing => .Send(if clicks == 2 { .CropDone } else { .Hold { x: mx, y: my } })
             .Move if framing => if holding { .Send(.Pull { x: mx, y: my }) } else { .Pass }
@@ -374,6 +395,7 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
             tool(mut v, "reset", "Reset", false, if a.cropping { .CropReset } else { .Reset })
         }
         if a.cropping { crop_panel(a, e, mut v); return }
+        if a.tools.open { mask_panel(a, mut v); return }
         if a.styles.show { style_panel(a, mut v); return }
         films(a, e, mut v)
         section(mut v, "light", "Light") { mut v => for id in 0..6u64 { slider(a, e, mut v, id) } }
@@ -476,10 +498,21 @@ priv fn section(mut v: ui.View<Msg>, key: str, title: str, body: |mut ui.View<Ms
 }
 
 priv fn films(a: App, e: Edit, mut v: ui.View<Msg>) {
-    section(mut v, "films", "Film") { mut v =>
-        for r in 0..LOOKS.len() / 4 {
+    v.col("films", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.rect("line", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: tone(LINE) }) })
+        v.spacer("gap", .Fill, .Fixed(4.0))
+        v.row("stocks", ui.Box { w: .Fill, h: .Fixed(15.0), align: .Center, gap: 12.0 }) { mut v =>
+            for j in 0..2u64 {
+                let stock = j == 1
+                let st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: tone(if a.stock == stock { INK } else { FAINT }), hover_color: tone(INK), bg: .Some(ui.Color.clear()) })
+                v.button_styled(if stock { "stock" } else { "fuji" }, if stock { "Kodak & CineStill" } else { "Fujifilm" }, st, .Stock(stock))
+            }
+        }
+        let start: u64 = if a.stock { 16 } else { 0 }
+        let end = if a.stock { LOOKS.len() } else { 16 }
+        for r in start / 4..(end + 3) / 4 {
             v.row_ix(r, ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
-                for i in r * 4..r * 4 + 4 {
+                for i in r * 4..std.num.min(r * 4 + 4, end) {
                     let on = e.look == i && e.lut == 0
                     v.stack_at("film", i, ui.Box { w: .Fixed(68.0), h: .Fixed(66.0) }) { mut v =>
                         v.col("in", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>

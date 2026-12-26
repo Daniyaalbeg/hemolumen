@@ -1,0 +1,103 @@
+namespace hemolumen
+
+test "mask gestures store immutable versions while copied recipes keep their destination masks" {
+    provide { std.sys.MemFs } {
+        let a = example_library()
+        std.sys.Fs.make_dir_all("/home")?
+        a.styles.home = "/home"
+        a.mode = .Photo
+        a.image_w = 600.0
+        a.image_h = 400.0
+        mask_io(mut a)
+        mask_action(mut a, .Toggle)
+        mask_action(mut a, .Add("brush"))
+        mask_io(mut a)
+        let first = a.edit().masks
+        assert first != 0 && a.tools.open
+        mask_action(mut a, .Pen { x: 0.2, y: 0.5, first: true })
+        mask_io(mut a)
+        assert a.edit().masks == first
+        mask_action(mut a, .Pen { x: 0.8, y: 0.5, first: false })
+        mask_action(mut a, .End)
+        mask_io(mut a)
+        let next = a.edit().masks
+        assert next != first && a.past.back.len() == 2
+        assert load_masks("/home", first)?[0].points.is_empty()
+        assert load_masks("/home", next)?[0].points.len() == 2
+        let style = as_recipe("Portrait", a.edit())
+        assert style_edit(style, Edit {})?.masks == 0
+        assert style_edit(style, Edit { masks: first })?.masks == first
+        let line = std.bytes.Bytes.new()
+        write_line(mut line, "a", Work { id: 1, edit: a.edit() })
+        let .Some(saved) = read_line(line.to_str() ?? "") else { assert false; return }
+        assert saved.1.edit.masks == next && saved.1.edit.as_shot().masks == 0
+        std.sys.Fs.write_atomic(mask_file("/home", next), "[]")?
+        assert (try load_masks("/home", next)) is .Err(_)
+    }
+}
+
+test "linear, radial, luminosity and vector brush coverage at full, zoom and rotated coordinates" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene { w: 101, h: 101, px: Vec.filled<f16>(101 * 101 * 4, 0.25) }
+        let r = Recipe {}
+        r.local.layers.push(Layer { kind: "linear", x: 0.2, y: 0.5, end_x: 0.8, end_y: 0.5, exposure: 1.0 })
+        let linear = apply_local(s, r)
+        assert linear.px[0] == 0.5 && linear.px[400] == 0.25
+        r.local.turns = 1
+        let turned = apply_local(s, r)
+        assert turned.px[400] == 0.5 && turned.px[101 * 400] == 0.25
+        r.local.turns = 0
+        r.local.layers[0] = Layer { kind: "radial", exposure: -1.0 }
+        let mid: u64 = (50 * 101 + 50) * 4
+        let spot = apply_local(s, r)
+        assert spot.px[mid] == 0.125 && spot.px[0] == 0.25
+        r.part = .Some([50.0, 50.0, 101.0, 101.0])
+        assert apply_local(crop(s, 50, 50, 4, 4), r).px[0] == spot.px[mid]
+        r.part = .None
+        r.local.layers[0] = Layer { kind: "luminosity", low: 45.0, high: 55.0, exposure: 1.0 }
+        assert apply_local(s, r).px[mid] == 0.5
+        r.local.layers[0].invert = true
+        assert apply_local(s, r).px[mid] == 0.25
+        r.local.layers[0] = Layer { kind: "brush", exposure: 1.0, points: [Dab { x: 0.2, y: 0.5 }, Dab { x: 0.8, y: 0.5 }] }
+        assert apply_local(s, r).px[mid] == 0.5
+        r.local.layers[0].points.push(Dab { x: 0.5, y: 0.5, start: true, erase: true })
+        assert apply_local(s, r).px[mid] == 0.25
+    }
+}
+
+test "deep output quantises before dither and preserves sub-byte steps with and without local adjustments" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene { w: 1024, h: 1, px: Vec.filled<f16>(4096, 1.0) }
+        for i in 0..s.w {
+            for c in 0..3u64 { s.px[i * 4 + c] = ((i + 1).to_f32() / 1024.0).to_f16() }
+        }
+        let r = recipe(Edit {}, s.cam, s.white, 1.0)
+        r.deep = true
+        let px: Vec<u8> = []
+        render(s, r, mut px)
+        assert px.len() == s.w * 8
+        let steps: u64 = 0
+        for i in 1..s.w {
+            let at = i * 8
+            let code = std.bytes.load_u16_le(px, at)
+            if code != std.bytes.load_u16_le(px, at - 8) { steps += 1 }
+            assert px[at + 6] == 255 && px[at + 7] == 255
+        }
+        assert steps > 512
+        r.local.layers.push(Layer { kind: "luminosity", low: 0.0, high: 100.0, exposure: -1.0 })
+        let mid = std.bytes.load_u16_le(px, 4096)
+        render(apply_local(s, r), r, mut px)
+        assert std.bytes.load_u16_le(px, 4096) < mid
+    }
+}
+
+test "film IDs stay stable and stock names work in grades and contact sheets" {
+    assert look_called("mono grn") == .Some(15)
+    assert look_called("Portra 400") == .Some(16)
+    assert look_called("Kodak Gold 200") == .Some(17)
+    assert look_called("Ektar 100") == .Some(18)
+    assert look_called("CineStill 800T") == .Some(19)
+    assert look_called("50D") == .Some(20)
+    let samples = film_samples(Edit { masks: 1234 })
+    assert samples.len() == 21 && samples[20].edit.masks == 1234 && samples[20].edit.look == 20
+}

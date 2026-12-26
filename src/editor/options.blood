@@ -1,7 +1,7 @@
 namespace hemolumen
 
 /// Goes up when `Ask` or `Reply` changes, in case an older window is still open.
-pub const SPEECH: u64 = 2
+pub const SPEECH: u64 = 3
 
 /// A photo something is asked for: where it is, with and without links followed, and its fingerprint.
 @derive(std.Json)
@@ -17,6 +17,7 @@ pub struct Ask {
     pub photos: Vec<Target> = []
     /// The edit to start from, as a line of the saved file, and whether its crop and turns come along.
     pub base: str = ""
+    pub masks: Option<u64> = .None
     pub lut: u64 = 0
     pub frame: bool = false
     pub reset: bool = false

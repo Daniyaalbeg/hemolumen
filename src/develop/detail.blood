@@ -44,7 +44,7 @@ pub fn settle_noise(mut d: Detail, mut plain: Scene, c: Calm, reuse: Reuse) need
 /// Both interactive and single-use renders use the same scale, detail and
 /// colour transforms. Full-size exports release intermediates as they go.
 pub fn finish_frame(mut plain: Scene, mut d: Detail, reuse: Reuse, e: Edit, base: f32, full_width: u64,
-                    lut: Lut, srgb: bool, mut out: Vec<u8>) needs { Metal, std.tasks.Tasks } {
+                    lut: Assets, srgb: bool, mut out: Vec<u8>) needs { Metal, std.tasks.Tasks } {
     let w = plain.w
     let h = plain.h
     let edge = e.edge(w.to_f32() / full_width.to_f32())

@@ -45,7 +45,7 @@ pub fn contact_pics(path: str, home: str, entries: Vec<Sample>, side: u64, decod
             let e = entries[i].edit
             if e.lens != lens { continue }
             let p = Pic { w: ready.scene.w, h: ready.scene.h }
-            finish_frame(mut ready.scene, mut detail, .Keep, e, ready.base, ready.fw, load_lut(home, e.lut)?, head.rgb is .Some(_), mut p.px)
+            finish_frame(mut ready.scene, mut detail, .Keep, e, ready.base, ready.fw, assets_for(home, e)?, head.rgb is .Some(_), mut p.px)
             out[i] = move p
         }
     }

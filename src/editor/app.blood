@@ -12,6 +12,8 @@ pub enum Show { All, Picks }
 pub enum Mix { Hue, Sat, Light }
 
 pub enum Msg {
+    Stock(bool)
+    Mask(MaskAction)
     Browse(Browse)
     CurveChannel(u64)
     CurvePoint { node: u64, value: f32, first: bool }
@@ -50,6 +52,7 @@ pub enum Msg {
     Redo
     Reset
     Export
+    Output(OutputAction)
     Settled
     Woke
     /// Look at whoever is calling again.
@@ -88,6 +91,8 @@ pub struct Photo {
 pub struct Past { pub photo: u64 = 0, pub back: Vec<Edit> = [], pub ahead: Vec<Edit> = [] }
 
 pub struct App {
+    stock: bool = false
+    tools: MaskTools = MaskTools {}
     styles: Styles = Styles {}
     graph: Graph = Graph {}
     pub lib: Library = Library {}
@@ -168,6 +173,8 @@ pub struct App {
     pub past: Past = Past {}
     pub unsaved: bool = false
     pub saved_ns: u64 = 0
+    output_open: bool = false
+    output: Output = Output {}
     pub exporting: u64 = 0
 
     // Requests for the parts of the program that can touch the system.
@@ -284,6 +291,7 @@ priv fn go(mut a: App, to: u64) {
     a.heading = if next > a.at { 1 } else { -1 }
     a.styles.sheet.open = false
     a.at = next
+    a.stock = a.edit().look >= 16
     a.zoomed = false
     a.before = false
     a.drag = .None
@@ -330,11 +338,13 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let _ = cmds.is_empty()
     if a.current() is .Some(i) && a.photos[i].offline {
         match msg {
-            .Browse(_) | .Go(_) | .Step(_) | .See(_) | .Enter(_) | .Filter(_) | .Open | .Mark(_) | .Scroll(_) | .Save | .Woke | .Listen | .Resized(_) | .Settled | .Export | .Copy => ()
+            .Browse(_) | .Go(_) | .Step(_) | .See(_) | .Enter(_) | .Filter(_) | .Open | .Mark(_) | .Scroll(_) | .Save | .Woke | .Listen | .Resized(_) | .Settled | .Export | .Output(_) | .Copy => ()
             _ => { a.note = "Reconnect the original to edit"; return }
         }
     }
     match move msg {
+        .Stock(on) => a.stock = on
+        .Mask(action) => mask_action(mut a, move action)
         .CurveChannel(k) => { a.graph.channel = k; a.redraw = true }
         .CurveReset => {
             checkpoint(mut a)
@@ -440,7 +450,7 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if a.clip is .Some(c) {
                 checkpoint(mut a)
                 // How a photo is framed belongs to that photo.
-                change(mut a, Edit { turns: a.edit().turns, crop: a.edit().crop, ..c })
+                change(mut a, Edit { masks: a.edit().masks, turns: a.edit().turns, crop: a.edit().crop, ..c })
                 a.replan = true
                 a.note = "Pasted edits"
             }
@@ -463,7 +473,8 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Reset => { checkpoint(mut a); change(mut a, Edit { turns: a.edit().turns }); a.replan = true }
-        .Export => a.want_export = true
+        .Export => a.output_open = true
+        .Output(action) => output_action(mut a, action)
         .Settled | .Woke => a.replan = true
         .Use(d) => { a.decoder = d; a.again = true }
         .Glass(f) => { checkpoint(mut a); let e = a.edit(); e.lens = f; change(mut a, e); a.replan = true }

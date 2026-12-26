@@ -99,6 +99,23 @@ def pictures(app, photos, temp, require_metal):
             compare(FIXTURES / "approved" / name, cpu, name)
             if suffix == "-effects":
                 parity(raw, settings, 384, cpu)
+    # Two demosaicers can differ at fine edges. Check colour separately on
+    # averaged patches from the same full-resolution crop, without resizing
+    # the underlying RAW to its preview resolution.
+    if require_metal:
+        from PIL import Image, ImageChops, ImageStat
+        reference, _ = render(photos[".RAF"], ["--at", "0.5,0.5"], 800, "fuji-cpu.jpg", "cpu")
+        native, trace = render(photos[".RAF"], ["--at", "0.5,0.5"], 800, "fuji-native.jpg", "auto")
+        if not re.search(r"native RAF \d+x\d+ Metal", trace):
+            raise SystemExit("Full-resolution RAF did not use Metal")
+        with Image.open(reference) as a, Image.open(native) as b:
+            if a.size != b.size or a.width != 800:
+                raise SystemExit("Fuji crop geometry changed")
+            diff = ImageChops.difference(a.resize((80, 53)), b.resize((80, 53)))
+            mean = max(ImageStat.Stat(diff).mean)
+            print(f"X-Trans full-resolution crop, worst channel patch mean {mean:.3f}")
+            if mean > 2:
+                raise SystemExit("Fuji full-resolution colour mismatch")
     # Non-integral mask borders, individual passes and a combined larger frame.
     for name, settings in [("bloom", ["bloom=65"]), ("halation", ["halation=70"]), ("both", EFFECTS)]:
         raw = photos[".ARW"]
@@ -155,7 +172,14 @@ def window(app, photos, temp):
     subprocess.run([sys.executable, ROOT / "scripts/check-live.py", app, mixed], check=True, timeout=240)
 
 
-def performance(app, photos, temp):
+def performance(app, photos, temp, require_metal):
+    sample = photos[".RAF"]
+    if "sensor values identical" not in run([app, "--raf-check", sample], temp / "home"):
+        raise SystemExit("Fuji sensor samples differ from LibRaw")
+    bench = run([app, "--bench-native", sample], temp / "home")
+    print(bench, flush=True)
+    if "native RAF" not in bench or require_metal and not re.search(r"native RAF \d+x\d+ Metal", bench):
+        raise SystemExit("Missing Fuji acceleration")
     # Keep the photo where --tour stops to edit a Sony. The flip loop sees
     # all four formats. Hard links exercise the real file paths and decoders.
     roll = temp / "roll"
@@ -205,8 +229,9 @@ def main():
             temp = Path(folder).resolve()
             if name == "pictures":
                 pictures(app, photos, temp, args.require_metal)
+                subprocess.run([sys.executable, ROOT / "scripts/check-exports.py", app, photos[".RAF"]], check=True)
             elif name == "performance":
-                performance(app, photos, temp)
+                performance(app, photos, temp, args.require_metal)
             else:
                 window(app, photos, temp)
 

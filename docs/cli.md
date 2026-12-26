@@ -26,7 +26,8 @@ Agents have a guide of their own, [SKILL.md](../skills/hemolumen/SKILL.md), whic
 | `copy FROM TO...` | Give photos the settings of another, without its crop unless you add `--with-crop` |
 | `pick`, `reject`, `unmark PHOTO...` | Culling marks |
 | `undo` | Undo a command that changed photos, up to 100 back. Recipe library changes are separate |
-| `export PHOTO... --to FOLDER` | Finished JPEGs, with `--size` and `--quality` |
+| `masks PHOTO` | Read the photo’s mask layers as a JSON array |
+| `export PHOTO... --to FOLDER` | Write JPEG, TIFF, PNG or HEIF with colour and metadata options |
 | `open FOLDER\|PHOTO` | Show it in the window, opening the app if need be |
 | `status`, `quit` | What the window is showing, and closing it |
 | `settings [WORD]`, `looks` | What there is to set, with ranges and defaults |
@@ -73,7 +74,48 @@ with `set`. Omit `--picks` to include the entire folder tree.
 saved grades and LUTs. Add `--favorites` to omit unstarred entries. The default is 24 cells.
 Use `--limit` for up to 64, `--from` to skip cells and `--columns` and `--cell` for layout
 and pixel size. The JSON result gives each tile's number, recipe name and settings.
-`sheet PHOTO --looks` compares Natural and the 15 built-in simulations.
+`sheet PHOTO --looks` compares Natural and the 20 built-in looks.
+The original numeric IDs 0–15 still work. IDs 16–20 are Portra 400, Gold 200, Ektar 100, 800T and 50D.
+
+### Local masks
+
+```sh
+hemolumen masks A.RAF > original.json
+printf '%s\n' '[{"kind":"linear","x":0.5,"y":0.1,"end_x":0.5,"end_y":0.6,"exposure":-0.7}]' > sky.json
+hemolumen set A.RAF --masks sky.json --dry-run
+hemolumen set A.RAF --masks sky.json
+hemolumen render A.RAF
+hemolumen set A.RAF --masks original.json
+```
+
+`set --masks` replaces the entire stack. `[]` clears it. The maximum is eight layers.
+`masks PHOTO --json` wraps the array in the usual response object under `masks`.
+All positions refer to the upright original before rotation and cropping.
+
+| Field | Range and meaning |
+| --- | --- |
+| `kind` | `brush`, `linear`, `radial` or `luminosity` |
+| `enabled`, `invert` | Boolean switches, initially true and false respectively |
+| `x`, `y`, `end_x`, `end_y` | 0–1, top left origin. Linear start and end, or ellipse centre and bounding corner |
+| `low`, `high` | 0–100 brightness range, low first |
+| `points` | Up to 4,096 brush points with `x`, `y`, optional `radius` (0.003–0.25 of photo height), `start` and `erase` booleans |
+| `exposure` | −4 to +4 stops |
+| `warmth`, `saturation` | −100 to +100 |
+| `opacity`, `feather` | 0–100% |
+
+### Export
+
+```sh
+hemolumen export A.RAF --to prints --format tiff --profile adobe-rgb --metadata
+hemolumen export A.RAF --to proofs --format png --profile p3 --size 2048
+hemolumen export A.RAF --to phone --format heif --quality 90
+```
+
+`--format` accepts `jpeg` (default), `tiff`, `png` or `heif`. TIFF and PNG retain
+16-bit precision. JPEG and HEIF accept `--quality` from 1 to 100, default 93.
+`--profile` accepts `srgb` (default), `p3` or `adobe-rgb`. The profile conversion
+starts with rendered sRGB colours. `--metadata` includes available camera and
+exposure fields and excludes GPS. Existing filenames get numeric suffixes.
 
 ## Settings
 

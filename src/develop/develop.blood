@@ -23,6 +23,7 @@ pub struct Edit {
     pub saturation: f32 = 0.0
     /// 0 is none, which starts you from the camera's own rendering.
     pub look: u64 = 0
+    pub masks: u64 = 0
     pub lut: u64 = 0
     /// How much of the look is mixed in, 0 to 100.
     pub strength: f32 = 100.0
@@ -73,6 +74,8 @@ pub const SIDE: u64 = 33
 
 /// A developed edit, ready to run over pixels.
 pub struct Recipe {
+    local: LocalGrade = LocalGrade {}
+    deep: bool = false
     /// Balanced camera RGB to linear Rec. 2020 with exposure, one column per input channel.
     m: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     luma: [f32; 3] = [0.2627, 0.6780, 0.0593]
@@ -314,8 +317,14 @@ priv fn through(look: Look, c0: Lab, plain: [f32; 3]) -> [f32; 3] {
 /// Use the GPU for diffusion. It computes the same linear masks, then resolves
 /// the supplied Blood tone and colour tables. CPU rendering remains the reference.
 pub fn draw_frame(s: Scene, r: Recipe, mut out: Vec<u8>) needs { std.tasks.Tasks, Metal } {
+    if !r.local.layers.is_empty() {
+        draw_pixels(apply_local(s, r), r, mut out)
+    } else { draw_pixels(s, r, mut out) }
+}
+
+priv fn draw_pixels(s: Scene, r: Recipe, mut out: Vec<u8>) needs { std.tasks.Tasks, Metal } {
     let n = s.w * s.h * 4
-    if n > 0 && (r.bloom > 0.0 || r.halation > 0.0) {
+    if !r.deep && n > 0 && (r.bloom > 0.0 || r.halation > 0.0) {
         if out.len() != n { out = Vec.filled<u8>(n, 255) }
         let part = r.part ?? [0.0, 0.0, s.w.to_f32(), s.h.to_f32()]
         let params: Vec<f32> = []
@@ -333,14 +342,15 @@ pub fn draw_frame(s: Scene, r: Recipe, mut out: Vec<u8>) needs { std.tasks.Tasks
 
 /// Develop `s` into RGBA bytes.
 pub fn render(s: Scene, r: Recipe, mut out: Vec<u8>) needs { std.tasks.Tasks } {
-    let n = s.w * s.h * 4
+    let stride: u64 = if r.deep { 8 } else { 4 }
+    let n = s.w * s.h * stride
     if out.len() != n { out = Vec.filled<u8>(n, 255) }
     if n == 0 { return }
     let w = s.w
     let h = s.h
     let src = s.px.view_of()
     let glow = highlights(s, r)
-    std.tasks.par_for_chunks_mut(mut out, w * 4 * 16) { i, mut rows => render_rows(src, r, glow, w, h, i * 16, mut rows) }
+    std.tasks.par_for_chunks_mut(mut out, w * stride * 16) { i, mut rows => render_rows(src, r, glow, w, h, i * 16, mut rows) }
 }
 
 @inline(always)
@@ -367,7 +377,8 @@ priv fn render_rows(src: [f16], r: Recipe, glow: Glow, w: u64, h: u64, y0: u64, 
     if r.part is .Some(p) { sx = p[0]; sy = p[1]; cx = p[2] * 0.5; cy = p[3] * 0.5 }
     let phase = std.f32.abs(sx).to_u64() ^ std.f32.abs(sy).to_u64()
     let far = 1.0 / (cx * cx + cy * cy)
-    for y in 0..out.len() / (w * 4) {
+    let stride: u64 = if r.deep { 8 } else { 4 }
+    for y in 0..out.len() / (w * stride) {
         let dy = (y0 + y).to_f32() + sy - cy
         for x in 0..w {
             let at = (y0 + y) * w + x
@@ -389,6 +400,20 @@ priv fn render_rows(src: [f16], r: Recipe, glow: Glow, w: u64, h: u64, y0: u64, 
             if texture {
                 let level = o.lane(0) * 0.2126 + o.lane(1) * 0.7152 + o.lane(2) * 0.0722
                 o = o + std.simd.f32x4.splat(texture_at(x.to_f32() + sx, (y0 + y).to_f32() + sy, level, r.grain_size) * r.grain)
+            }
+            // Quantise the interpolated float result once. Do this before
+            // 8-bit dither so the extra precision survives smooth gradients.
+            if r.deep {
+                let i = (y * w + x) * 8
+                let rgb = [o.lane(0), o.lane(1), o.lane(2)]
+                for c in 0..3u64 {
+                    let code = (std.f32.clamp(rgb[c], 0.0, 255.0) * 257.0 + 0.5).to_u32()
+                    out[i + c * 2] = (code & 255).to_u8()
+                    out[i + c * 2 + 1] = (code >> 8).to_u8()
+                }
+                out[i + 6] = 255
+                out[i + 7] = 255
+                continue
             }
             // Half a step of ordered dither hides banding in smooth skies.
             let q = (o + std.simd.f32x4.splat(0.25 + 0.5 * ((x ^ (y0 + y) ^ phase) & 1).to_f32())).to_i32()

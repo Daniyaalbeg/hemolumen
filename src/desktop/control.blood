@@ -21,8 +21,9 @@ pub fn Ask.outcome(q: Ask, was: Work, t: Target) -> Work fails { Refusal } {
     if q.base != "" {
         let .Some(from) = read_line(q.base) else { fail Refusal { code: "internal", message: "The edit to copy can't be read." } }
         let e = from.1.edit
-        w.edit = if q.frame { e } else { Edit { turns: was.edit.turns, crop: was.edit.crop, ..e } }
+        w.edit = if q.frame { Edit { masks: was.edit.masks, ..e } } else { Edit { masks: was.edit.masks, turns: was.edit.turns, crop: was.edit.crop, ..e } }
     }
+    if q.masks is .Some(id) { w.edit.masks = id }
     if q.lut != 0 { w.edit.look = 0; w.edit.lut = q.lut; w.edit.strength = 100.0 }
     if q.reset { w.edit = Edit { turns: w.edit.turns } }
     let shape = t.shape

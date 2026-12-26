@@ -7,27 +7,28 @@ namespace hemolumen.cli
 // 1 when it wasn't, 2 when the command itself made no sense, and 3 when it needs the window and that
 // isn't open.
 
-pub bundle Hands = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.tasks.Tasks, hemolumen.LibRaw }
+pub bundle Hands = { hemolumen.ImageWriter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.tasks.Tasks, hemolumen.LibRaw }
 
 priv const VERSION: str = "0.1.0"
 
 priv struct Command { name: str, args: str, about: str, options: str = "", more: str = "" }
 
-priv const COMMANDS: [Command; 20] = [
+priv const COMMANDS: [Command; 21] = [
+    Command { name: "masks", args: "PHOTO", about: "Print the local adjustment layers as JSON", more: "Save this array to a file and apply it with set --masks FILE." }
     Command { name: "library", args: "[QUERY...]", about: "Search the saved photo library, including offline drives", options: "stars collection from limit", more: "Combine filename, camera:sony, lens:35mm, date:2024-08, iso:200 and iso>=800. Quote terms containing > or <." }
     Command { name: "presets", args: "[PHOTO]", about: "List, save, star or share recipes and LUTs", options: "save import favorite unfavorite share output force favorites", more: "Use --save NAME PHOTO to save its current grade, --import FILE for a .cube or .hrecipe, or --share NAME -o FILE.hrecipe. Use --favorite NAME and --unfavorite NAME to change stars." }
     Command { name: "list", args: "[FOLDER|PHOTO...]", about: "Photos with their marks and settings", options: "picks rejects unmarked edited unedited from limit", more: "Without a folder this is the one open in the window, or the last one that was. It stops at 200 photos unless --limit says otherwise; --limit 0 is all of them." }
     Command { name: "info", args: "PHOTO...", about: "Everything about a photo: camera, lens, settings, and how bright it comes out", options: "picks rejects unmarked edited unedited from limit" }
     Command { name: "render", args: "PHOTO [NAME=VALUE...]", about: "Make a JPEG of a photo to look at, and say how bright it is", options: "output force size before at preset", more: "It shows the photo as the window and an export would. Settings given here are tried out on top of the photo's own, not saved; with --before, on top of none. The file goes to a temporary folder unless -o says where." }
-    Command { name: "sheet", args: "[FOLDER|PHOTO...] [NAME=VALUE...]", about: "Many photos on one numbered JPEG", options: "picks rejects unmarked edited unedited from limit output force columns cell looks recipes favorites preset", more: "Preview settings without saving them. Use --looks for Natural and the 15 film looks, or --recipes to compare your grades on a single RAW. Photo and recipe sheets default to 24 cells. Use --from to skip cells." }
-    Command { name: "set", args: "PHOTO... [NAME=VALUE...]", about: "Change settings", options: "picks rejects unmarked edited unedited dry-run preset", more: "NAME+=VALUE and NAME-=VALUE add and subtract, and NAME=default puts one back. Run `hemolumen settings` for the names. Several settings are one change: all of them or none." }
+    Command { name: "sheet", args: "[FOLDER|PHOTO...] [NAME=VALUE...]", about: "Many photos on one numbered JPEG", options: "picks rejects unmarked edited unedited from limit output force columns cell looks recipes favorites preset", more: "Preview settings without saving them. Use --looks for Natural and the 20 film looks, or --recipes to compare your grades on a single RAW. Photo and recipe sheets default to 24 cells. Use --from to skip cells." }
+    Command { name: "set", args: "PHOTO... [NAME=VALUE...]", about: "Change settings", options: "picks rejects unmarked edited unedited dry-run preset masks", more: "NAME+=VALUE and NAME-=VALUE add and subtract, and NAME=default puts one back. Run `hemolumen settings` for the names. Several settings are one change: all of them or none." }
     Command { name: "reset", args: "PHOTO...", about: "Put every setting back, except turns", options: "picks rejects unmarked edited unedited dry-run" }
-    Command { name: "copy", args: "FROM TO...", about: "Give photos the settings of another", options: "picks rejects unmarked edited unedited dry-run with-crop", more: "Crop and turns stay as they are, unless you add --with-crop." }
+    Command { name: "copy", args: "FROM TO...", about: "Give photos the settings of another", options: "picks rejects unmarked edited unedited dry-run with-crop", more: "Masks stay with each photo. Use --with-crop to copy crop and turns." }
     Command { name: "pick", args: "PHOTO...", about: "Mark as picked", options: "unmarked edited unedited dry-run" }
     Command { name: "reject", args: "PHOTO...", about: "Mark as rejected; the file stays where it is", options: "unmarked edited unedited dry-run" }
     Command { name: "unmark", args: "PHOTO...", about: "Take the mark off", options: "picks rejects edited unedited dry-run" }
     Command { name: "undo", args: "", about: "Take back the last command that changed something", more: "Run it again for the one before, up to 100 back. Photos changed again since are left alone." }
-    Command { name: "export", args: "PHOTO... --to FOLDER", about: "Write finished JPEGs", options: "picks rejects unmarked edited unedited to size quality", more: "Full size unless --size gives the longest side. It never writes over a file: a taken name gets a number." }
+    Command { name: "export", args: "PHOTO... --to FOLDER", about: "Export JPEG, 16-bit TIFF or PNG, or HEIF", options: "picks rejects unmarked edited unedited to size quality format profile metadata", more: "Full size unless --size gives the longest side. It never writes over a file: a taken name gets a number." }
     Command { name: "open", args: "FOLDER|PHOTO", about: "Show a folder or a photo in the window, opening it if need be" }
     Command { name: "status", args: "", about: "What the window is showing" }
     Command { name: "quit", args: "", about: "Save and close the window" }
@@ -38,7 +39,11 @@ priv const COMMANDS: [Command; 20] = [
 
 priv struct Option1 { name: str, value: str = "", about: str }
 
-priv const OPTIONS: [Option1; 31] = [
+priv const OPTIONS: [Option1; 35] = [
+    Option1 { name: "format", value: "TYPE", about: "jpeg (default), tiff, png or heif" }
+    Option1 { name: "profile", value: "SPACE", about: "srgb (default), p3 or adobe-rgb" }
+    Option1 { name: "metadata", about: "Include camera and exposure EXIF without GPS" }
+    Option1 { name: "masks", value: "FILE", about: "Replace local adjustments with a JSON array (empty array clears)" }
     Option1 { name: "save", value: "NAME", about: "Save the photo's grade, without crop or rotation" }
     Option1 { name: "import", value: "FILE", about: "Add a .cube or .hrecipe" }
     Option1 { name: "share", value: "NAME", about: "Export a portable .hrecipe file including any LUT" }
@@ -67,8 +72,8 @@ priv const OPTIONS: [Option1; 31] = [
     Option1 { name: "recipes", about: "One RAW through your saved recipes and LUTs, with the current edit first" }
     Option1 { name: "favorites", about: "Only favourite recipes" }
     Option1 { name: "looks", about: "One photo through every film look" }
-    Option1 { name: "to", value: "FOLDER", about: "Where the JPEGs go; made if it isn't there" }
-    Option1 { name: "quality", value: "1-100", about: "JPEG quality, 93 unless you say" }
+    Option1 { name: "to", value: "FOLDER", about: "Destination folder, created if needed" }
+    Option1 { name: "quality", value: "1-100", about: "JPEG or HEIF quality, default 93" }
     Option1 { name: "help", about: "How to use a command" }
 ]
 
@@ -77,6 +82,7 @@ pub struct Line {
     verb: str = ""
     preset: str = ""
     lut: u64 = 0
+    masks: Option<u64> = .None
     words: Vec<str> = []
     set: Vec<str> = []
     on: Vec<str> = []
@@ -328,11 +334,11 @@ priv fn typed(l: Line) -> str {
 }
 
 priv fn do_change(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
-    let q = hemolumen.Ask { act: "change", base: l.preset.clone(), lut: l.lut, set: l.set.clone(), dry: l.has("dry-run"), label: typed(l) }
+    let q = hemolumen.Ask { act: "change", base: l.preset.clone(), lut: l.lut, masks: l.masks, set: l.set.clone(), dry: l.has("dry-run"), label: typed(l) }
     let shaped = check_settings(l.set)?
     let words = l.words.clone()
     match l.verb {
-        "set" => if l.set.is_empty() && !l.has("preset") { fail usage("Say what to change, such as exposure=0.5.") }
+        "set" => if l.set.is_empty() && !l.has("preset") && l.masks is .None { fail usage("Say what to change, such as exposure=0.5.") }
         "reset" => q.reset = true
         "pick" => q.flag = "pick"
         "reject" => q.flag = "reject"
@@ -385,7 +391,7 @@ priv fn do_undo(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } 
 priv fn do_export(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
     if l.words.is_empty() || !l.has("to") { fail usage("`export` takes photos and a folder: hemolumen export PHOTO... --to FOLDER") }
     let side = l.number("size", 0, 16, 20000)?
-    let quality = l.number("quality", 93, 1, 100)?.to_u32()
+    let output = output_options(l, side)?
     let folder = hemolumen.absolute(l.value("to"))
     let b = gather(l, l.words, home, 0, 0)?
     if b.photos.is_empty() { fail hemolumen.Refusal { code: "not-found", message: "No RAW photos there${if l.on.len() > 1 { " that match" } else { "" }}." } }
@@ -394,8 +400,8 @@ priv fn do_export(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { h
     let failed: Vec<str> = []
     let taken: Vec<str> = []
     for f in b.photos {
-        let to = hemolumen.free_name(folder, std.path.file_name(f.path) ?? "photo.raw", taken)
-        let went = try { let s = develop(f.path, f.work.edit, side, .All)?; put_picture(s.pic, to, quality)?; Option<(u64, u64)>.Some((s.pic.w, s.pic.h)) } catch { hemolumen.Refusal { .. } => Option<(u64, u64)>.None }
+        let to = hemolumen.free_name(folder, std.path.file_name(f.path) ?? "photo.raw", taken, output.suffix())
+        let went = (try hemolumen.export_photo(f.path, home, f.work.edit, output, to, .Blood)).ok()
         let .Some(size) = went else { failed.push(f.path.clone()); std.sys.Stdio.eprintln("hemolumen: couldn't export ${f.path}"); continue }
         taken.push(to.clone())
         if l.has("json") { done.push("{\"path\":${quote(f.path)},\"file\":${quote(to)},\"width\":${size.0},\"height\":${size.1}}") } else { tell(to) }
@@ -546,7 +552,9 @@ priv fn act(args: Vec<str>) needs { hemolumen.Metal, Hands } fails { hemolumen.R
         l.preset = preset.line.clone()
         l.lut = preset.lut
     }
+    if l.has("masks") { l.masks = .Some(import_layers(l, home)?) }
     match l.verb {
+        "masks" => print_layers(l, home)?
         "library" => do_library(l, home)?
         "presets" => do_presets(l, home)?
         "list" => do_list(l, home)?

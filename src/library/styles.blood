@@ -61,12 +61,12 @@ priv const RECIPE_MAGIC: u32 = 0x31524c48
 priv fn style_edit(s: SavedStyle, current: Edit) -> Edit fails { Unreadable } {
     if s.lut != 0 { return Edit { look: 0, lut: s.lut, strength: 100.0, ..current } }
     let .Some(p) = read_line(s.line) else { fail Unreadable {} }
-    Edit { turns: current.turns, crop: current.crop, ..p.1.edit }
+    Edit { masks: current.masks, turns: current.turns, crop: current.crop, ..p.1.edit }
 }
 
 pub fn as_recipe(name: str, edit: Edit) -> SavedStyle {
     let b = std.bytes.Bytes.new()
-    write_line(mut b, "preset", Work { id: 1, edit: Edit { crop: Crop {}, turns: 0, ..edit } })
+    write_line(mut b, "preset", Work { id: 1, edit: Edit { masks: 0, crop: Crop {}, turns: 0, ..edit } })
     SavedStyle { name: name.clone(), line: (b.to_str() ?? "").trim_end() }
 }
 

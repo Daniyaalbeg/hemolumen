@@ -1,0 +1,44 @@
+namespace hemolumen
+
+// Uncompressed words and losslessly compressed 14-bit X-Trans strips.
+// Other encodings and unavailable full-size compute fall through to LibRaw.
+priv fn raf_sensor(h: i64, file: [u8], i: Vec<i32>) -> Option<Vec<u16>> needs { LibRaw } {
+    if i[4] != 9 || i[10] < 24 || i[11] < 24 || i[10] > 12288 || i[11] > 16386 { return .None }
+    let n = i[10].to_u64() * i[11].to_u64()
+    if n > 125000000 || file.len() < n / 8 { return .None }
+    let raw = Vec.filled<u16>(n, 0)
+    if LibRaw.raf(h, file, mut raw.slice_mut(0, n)) == 0 { return .None }
+    .Some(move raw)
+}
+
+priv fn native_raf(h: i64, file: [u8], i: Vec<i32>, f: Vec<f32>, full: bool, turn: u8, shot: Shot) -> Option<Loaded>
+    needs { LibRaw, std.tasks.Tasks }
+{
+    let .Some(raw) = raf_sensor(h, file, i) else { return .None }
+    let facts = facts_of(i, f)
+    if facts.w > i[10].to_u64() || facts.h > i[11].to_u64() { return .None }
+    let room = facts.w * facts.h * 3
+    let whole = if full { room } else { 0 }
+    let rgb = Vec.filled<u16>(whole, 0)
+    let preview = Vec.filled<u16>(room / 4, 0)
+    if LibRaw.xtrans(h, raw, mut preview.slice_mut(0, room / 4), mut rgb.slice_mut(0, whole)) == 0 { return .None }
+    let half = rgb_scene(preview, facts.w / 2, facts.h / 2, facts, turn)
+    let big: Option<Scene> = if full { Option<Scene>.Some(rgb_scene(rgb, facts.w, facts.h, facts, turn)) } else { .None }
+    let info = shot.clone()
+    info.by = .Blood
+    .Some(Loaded { half: move half, full: move big, shot: move info })
+}
+
+/// Independent raw sample comparison, before colour, interpolation or white balance.
+pub fn raf_check(file: [u8]) -> str needs { LibRaw } {
+    let i = Vec.filled<i32>(20, 0)
+    let f = Vec.filled<f32>(21, 0.0)
+    let text = Vec.filled<u8>(256, 0)
+    let h = LibRaw.open(file, mut i.slice_mut(0, 20), mut f.slice_mut(0, 21), mut text.slice_mut(0, 256))
+    if h == 0 { return "unreadable" }
+    defer LibRaw.close(h)
+    let .Some(raw) = raf_sensor(h, file, i) else { return "unsupported" }
+    let .Some(other) = libraw_sensor(file) else { return "no reference" }
+    if raw != other.px { return "DIFFER" }
+    "all ${raw.len()} sensor values identical"
+}

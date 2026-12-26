@@ -48,7 +48,7 @@ test "RGB8 primaries survive a neutral grade and a quarter turn preserves channe
         assert p.w == 2 && p.h == 3 && p.px[0] == 0 && p.px[4] == 255 && p.px[5] == 0 && p.px[6] == 0
         let s = jpeg_scene(p)
         let out: Vec<u8> = []
-        render(s, styled(Edit {}, s, 1.0, Lut {}, true), mut out)
+        render(s, styled(Edit {}, s, 1.0, Assets {}, true), mut out)
         for i in 0..p.px.len() { assert std.num.max(out[i], p.px[i]) - std.num.min(out[i], p.px[i]) <= 2 }
     }
 }

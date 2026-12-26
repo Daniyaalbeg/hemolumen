@@ -430,16 +430,46 @@ pub fn Trial.library(mut t: Trial, mut a: App, e: Eye, sh: ui.Window) needs { ui
         }
         22 => {
             t.check("one undo restores the full curve gesture", a.edit().curves.line[1] == STRAIGHT && a.edit().curves.line[0][2] == 49.0)
+            key(sh, 109, 0)
+        }
+        23 => {
+            t.check("M opens local adjustments", a.tools.open)
+            mask_action(mut a, .Add("brush"))
+            a.fresh = true
+        }
+        24 => {
+            t.check("adding a brush writes a mask snapshot", a.edit().masks != 0)
+            let _ = sh.screenshot("${t.to}/masks.png")
+            press(sh, 420.0, 390.0)
+        }
+        25 => { let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(660.0), at16(420.0)) }
+        26 => lift(sh, 660.0, 420.0)
+        27 => {
+            t.check("dragging on the photo paints a continuous brush stroke", !a.tools.pen && a.styles.table.layers.len() == 1 && a.styles.table.layers[0].points.len() >= 2)
+            key(sh, 122, 1)
+        }
+        28 => {
+            t.check("a single undo restores the empty brush", a.styles.table.layers.len() == 1 && a.styles.table.layers[0].points.is_empty())
+            key(sh, 109, 0)
+        }
+        29 => key(sh, 101, 1)
+        30 => {
+            t.check("Command E opens export settings", a.output_open)
+            let _ = sh.screenshot("${t.to}/export.png")
+            key(sh, 27, 0)
+        }
+        31 => {
+            t.check("Escape closes export settings", !a.output_open && !a.want_export)
             see(mut a, .Grid)
             a.fresh = true
         }
-        23 => {
+        32 => {
             if !grid_ready(a) || e.grade == 0 && a.thumbs.len() == 0 { return }
             go(mut a, 1)
             library_action(mut a, .Prepare)
             a.fresh = true
         }
-        24 => {
+        33 => {
             if a.lib.caching > 0 { return }
             t.check("the edited preview is saved for offline comparison", a.lib.misses == 0 && a.note == "Previews ready offline")
         }

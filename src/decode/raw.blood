@@ -3,6 +3,8 @@ namespace hemolumen
 /// Calls into `native/libraw_shim.c`. Each handle is used by one thread at a time.
 pub shareable extern service LibRaw {
     fn open(file: [u8], @ptr mut i: [i32], @ptr mut f: [f32], mut text: [u8]) -> i64 = "lm_open"
+    fn raf(h: i64, file: [u8], mut dst: [u16]) -> i32 = "lm_raf_unpack"
+    fn xtrans(h: i64, sensor: [u16], mut small: [u16], mut full: [u16]) -> i32 = "lm_xtrans"
     fn unpack(h: i64, @ptr mut i: [i32]) -> i32 = "lm_unpack"
     fn levels(h: i64, @ptr mut i: [i32]) -> i32 = "lm_levels"
     fn rows(h: i64, mut dst: [u16], left: i32, top: i32, w: i32, rows: i32) -> i32 = "lm_rows"
@@ -83,6 +85,9 @@ pub fn load_scenes(file: [u8], full: bool, decoder: Decoder) -> Loaded needs { L
             }
             return bayer_scenes(px, facts, turn, full, move shot)
         }
+    }
+    if decoder is .Blood && i[4] == 9 {
+        if native_raf(h, file, i, f, full, turn, shot) is .Some(pic) { return move pic }
     }
     let e = LibRaw.unpack(h, mut i.slice_mut(0, 20))
     if e != 0 { fail Unreadable { code: e } }

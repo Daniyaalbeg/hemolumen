@@ -6,8 +6,8 @@ import subprocess
 # Immutable settings, snapshots or numeric kernels. Preserve cheap value
 # semantics at the call site. Blood function arguments borrow by default.
 limits = {
-    "Cell": 368, "Curves": 80, "Edit": 352, "Facts": 96, "Look": 188, "Sieve": 96,
-    "Work": 368, "Tile": 72, "Crx": 96, "Strip": 104, "Cut": 72,
+    "Cell": 376, "Curves": 80, "Edit": 360, "Facts": 96, "Look": 188, "Sieve": 96,
+    "Work": 376, "Tile": 72, "Crx": 96, "Strip": 104, "Cut": 72,
 }
 report = json.loads(subprocess.check_output(["blood", "lint", "--json"]))
 failed = False

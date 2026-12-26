@@ -29,6 +29,7 @@ pub enum Kind {
 }
 
 pub struct Job {
+    output: Output = Output {}
     entries: Vec<Sample> = []
     batch: u64 = 0
     home: str = ""
@@ -132,7 +133,7 @@ priv fn take_task(mut d: Desk) -> Task {
 }
 
 /// One worker: runs until the token channel closes.
-pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32) needs { Metal, std.sys.Fs, LibRaw, Bell, std.tasks.Tasks } {
+pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32) needs { ImageWriter, Metal, std.sys.Fs, LibRaw, Bell, std.tasks.Tasks } {
     loop {
         try { let _ = tokens.recv()? } catch { std.sync.ChannelClosed {} => return }
         loop {
@@ -160,7 +161,7 @@ pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channe
                     let round = job.round
                     let began = std.perf.now_ns()
                     let done = try { act(job, decoder)? } catch {
-                        std.sys.IoError { .. } | Unreadable { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                        std.sys.IoError { .. } | Unreadable { .. } => {
                             if kind is .Store { Done.Stored { batch: job.batch, ok: false } }
                             else {
                                 // The indexer may also notice a disconnected drive. A failed read

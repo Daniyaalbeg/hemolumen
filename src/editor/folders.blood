@@ -139,7 +139,7 @@ priv fn begin_export(mut a: App, desk: std.sync.Shared<std.sync.Mutex<Desk>>) ne
     for i in which { if a.photos[i].offline { a.note = "Reconnect originals to export"; a.fresh = true; return } }
     if which.is_empty() { return }
     let label = if which.len() == 1 { "Export here" } else { "Export ${which.len()} photos here" }
-    let picked = ask_where(mut a, ui.desktop.OpenFileOptions { title: .Some("Export as JPEG"), prompt: .Some(move label), can_choose_files: false, can_choose_directories: true })
+    let picked = ask_where(mut a, ui.desktop.OpenFileOptions { title: .Some("Export .${a.output.suffix()} files"), prompt: .Some(move label), can_choose_files: false, can_choose_directories: true })
     let .Some(to) = picked else { return }
     if to.is_empty() { return }
     send_export(mut a, desk, which, to[0])
@@ -149,9 +149,9 @@ priv fn send_export(mut a: App, desk: std.sync.Shared<std.sync.Mutex<Desk>>, whi
     let names: Vec<str> = []
     let jobs: Vec<Job> = []
     for i in which {
-        let to = free_name(folder, a.photos[i].name, names)
+        let to = free_name(folder, a.photos[i].name, names, a.output.suffix())
         names.push(to.clone())
-        jobs.push(Job { kind: .Export, home: a.styles.home.clone(), photo: i, path: a.photos[i].path.clone(), round: a.round, edit: a.photos[i].work.edit, to: move to })
+        jobs.push(Job { kind: .Export, output: a.output, home: a.styles.home.clone(), photo: i, path: a.photos[i].path.clone(), round: a.round, edit: a.photos[i].work.edit, to: move to })
     }
     a.exporting += jobs.len()
     std.sync.Shared.with_mutex(desk) { mut d => for j in move jobs { d.exports.push(move j) } }

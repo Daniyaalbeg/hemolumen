@@ -16,16 +16,18 @@ like. *Hemo* is blood, and a *lumen* is both a unit of light and the inside of a
 - **Recipes.** Import 3D `.cube` LUTs, save and share grades, star favourites and apply a grade
   to a selection or a whole shoot.
 - **Color grading.** Light, white balance, RGB curves, an 8-color mixer and three grading wheels.
-- **15 film looks** inspired by Fujifilm's simulations. Compare them on a contact sheet, adjust
+- **20 film looks** inspired by Fujifilm simulations, Kodak and CineStill. Compare them on a contact sheet, adjust
   the strength and add bloom, halation, grain or a vignette.
 - **Crop and straighten**, freely or to a set shape.
 - **Noise reduction** that measures how noisy each photo is, so a clean one is left alone.
 - **Lens correction** for Sony and Canon: distortion, dark corners and color fringes, from the numbers
   the camera stores in the file.
 - **Sharpening** that can leave skies and skin alone.
-- **Culling.** Pick or reject, then export one photo, a selection or every pick as JPEG.
+- **Local adjustments.** Paint a brush, drag a gradient or isolate a brightness range.
+- **Culling and export.** Pick or reject, then export one photo, a selection or every pick
+  as JPEG, 16-bit TIFF, 16-bit PNG or HEIF.
 - **Works for agents too.** Use `hemolumen` to search, preview, grade and export.
-- **Never writes to your photos.** Edits are kept in one text file in your Library folder.
+- **Never writes to your photos.** Edits and masks live in your Application Support folder.
 
 ![The crop tool](docs/crop.jpg)
 
@@ -64,7 +66,8 @@ Then click **Open** and choose a folder or a single photo.
 | R | Rotate |
 | ⌘C / ⌘V | Copy edits to another photo. Its crop stays as it is |
 | ⌘Z / ⇧⌘Z | Undo / redo |
-| ⌘E | Export the selection as JPEG. With no selection, export the current photo or all visible **Picks** |
+| M | Toggle local masks in Edit |
+| ⌘E | Choose export settings for the selection. With no selection, export the current photo or all visible **Picks** |
 
 Double-click a slider or color wheel to reset it.
 
@@ -87,21 +90,52 @@ and returns to the last photo you were viewing there. Use **Refresh** after reco
 - **Save offline** queues a large preview for every photo shown by the current filters. Wait for
   **Previews ready offline** before unplugging the drive. Browsing also caches thumbnails and
   previews as time permits. You can search, rate, mark and compare saved previews offline.
-  Editing and JPEG export require the original. Run **Save offline** again after changing grades.
+  Editing and export require the original. Run **Save offline** again after changing grades.
 
 The library lives under `~/Library/Application Support/Hemolumen` (or `HEMOLUMEN_HOME`).
 Back up `library.json` for ratings, collections and paths, `edits.tsv` for edits and picks,
-and `presets.json` plus `lut-*.bin` for custom looks. Paths in the library are absolute.
+`presets.json` plus `lut-*.bin` for custom looks, and `masks-v1-*.json` for local edits. Paths in the library are absolute.
 The `previews-v1` folder contains disposable JPEGs. Automatic caching pauses around 2 GiB.
 **Save offline** can go beyond that limit. A background writer saves the catalogue and
 edit history while you work. The app waits for pending saves when you switch folders or quit.
 With the app closed, you can remove that folder to reclaim space. Offline previews then need
 to be rebuilt from the originals.
 
+## Masks
+
+Open **Edit → Masks** or press **M**. Add up to eight layers. Paint directly on the
+photo with **Brush** and use **Eraser** to remove strokes. Drag a **Linear** gradient
+from full effect to clear, or drag **Radial** from the centre to the edge of its box.
+**Luminosity** selects a range of brightness. Toggle **Overlay** to see the selection.
+Adjust exposure, warmth and saturation, or change feather, opacity and inversion.
+Each stroke or slider drag takes one undo step. **Done** closes the panel.
+
+The editor stores masks in the original photo’s coordinates so they follow crops,
+straightening and rotations. Applying a preset, pasting or grading a shoot keeps
+each target’s own masks. Reset clears masks as well as global settings. Back up
+the mask snapshots with the edit book. Older versions can still be referenced by undo.
+
+## Export
+
+Press **⌘E** for JPEG, TIFF, PNG or HEIF (.heic). Choose full resolution or a
+long-edge limit. JPEG and HEIF use 8-bit output and adjustable quality. TIFF and PNG
+use 16 bits per channel directly from the floating-point grade. The renderer works
+towards sRGB. ColorSync converts this result to Display P3 or Adobe RGB on request.
+Conversion preserves the appearance of the grade within its existing gamut.
+
+**Camera EXIF** is off by default. Turn it on for available camera, lens, capture date
+and exposure fields. GPS, camera serial numbers, maker notes and thumbnails are excluded.
+The exporter writes a new file and adds a number to duplicate names.
+
 ## Film looks and recipes
 
+The **Fujifilm** and **Kodak & CineStill** tabs switch film families. The second tab
+includes interpretations of Portra 400, Gold 200, Ektar 100, 800T and 50D. Adjust
+halation separately under **Film effects** for glowing night lights.
+
+
 Open a photo and click **Recipes → Contact sheet**. Switch to **Film looks** to compare Natural
-and the 15 simulations with the same framing and other edits. The sheet develops the RAW once
+and the 20 looks with the same framing and other edits. The sheet develops the RAW once
 per lens correction setting on each page. Use the arrow keys to page through six previews at a
 time. Click one to apply it, or press Escape to keep the current grade. **Save page** writes a
 numbered JPEG.
@@ -139,7 +173,18 @@ shapers or automatically convert from log.
 
 Standard, Vivid, Soft, Chrome and Cinema were tuned against the camera JPEGs inside 18 CC0
 Fujifilm RAFs from [raw.pixls.us](https://raw.pixls.us). The corresponding camera modes were
-Provia, Velvia, Astia, Classic Chrome and Eterna. The other ten simulations are hand-tuned.
+Provia, Velvia, Astia, Classic Chrome and Eterna. Seven more modes use matched
+samples from Fujifilm’s [X-T50](https://www.fujifilm-x.com/global/products/cameras/x-t50/)
+and [X-T30 III](https://www.fujifilm-x.com/global/products/cameras/x-t30-iii/) pages.
+The X-T50 comparison supplies tone and chroma corrections. The second scene checks
+the colour modes and contributes to the unfiltered Acros channel mix. The three
+Acros filter variants share the measured tone curve and use hand-tuned channel mixes.
+
+Run `python3 scripts/check-film.py` with NumPy and Pillow to repeat the relative
+comparison. It downloads the checksum-verified JPEGs in the reference list and
+estimates a common input by matching Standard to Provia. This measures differences
+between simulations on the same scene. Absolute RAW colour requires paired originals.
+
 The results are approximations. Camera settings, lighting and the RAW development pipeline
 all affect the match.
 
@@ -201,8 +246,13 @@ LibRaw reads CR3 on four cores at once, and the others on one. Over 49 CR3 files
 RAW and C-RAW, Blood took 23 ms on average and LibRaw 42.
 
 That covers Sony's lossy compressed ARW and Canon's CR2 and CR3. Lossless and uncompressed ARW, the
-oldest Sony DSLRs, reduced-size sRAW, a few PowerShots and every other brand go through LibRaw. You can
+oldest Sony DSLRs, reduced-size sRAW, a few PowerShots and files outside the native paths go through LibRaw. You can
 switch decoders at the bottom of the edit panel.
+
+For compatible uncompressed and losslessly compressed 14-bit Fuji X-Trans RAFs, Hemolumen reads
+the sensor strips in parallel, develops a half-size preview and uses Metal for
+full-size demosaicing. Other variants use LibRaw, as does full-size development
+when Metal is unavailable. LibRaw provides camera metadata on both paths.
 
 ## Opening .raw files
 
@@ -262,10 +312,14 @@ Neither company documents these numbers. How they are read was checked by measur
 JPEG: over 107 sample files, the two are usually within 2 pixels of each other in a 6000-pixel photo,
 and within about 6 near the edges.
 
-## Not yet
+## Benchmark your own drive
 
-Masks, correcting a lens by hand, export formats other than JPEG, and camera details in
-exported files.
+`make bench-drive PHOTOS="/Volumes/Archive/Shoot"` runs the editor tour against
+a real folder. Use at least 121 readable photos for all 120 flips. It uses a temporary
+home for the library, previews and edits. Only run it on a folder you can read locally.
+`build/hemolumen --bench-native FILE.RAF` measures development in memory, excluding
+storage, lens analysis and file encoding. Use `--raf-check` to compare the native
+unpack with LibRaw, or `--bench` to time LibRaw.
 
 ## The code
 
@@ -315,8 +369,8 @@ public domain samples from [raw.pixls.us](https://raw.pixls.us).
 
 ## License
 
-[MIT](LICENSE) covers the project except for three files derived from LibRaw and covered by
+[MIT](LICENSE) covers the project except for four files derived from LibRaw and covered by
 [CDDL 1.0](LICENSES/CDDL-1.0.txt). The CR3 decoder is in [crx.blood](src/decode/crx.blood)
 and [crx_lossy.blood](src/decode/crx_lossy.blood). [masked_border.h](native/masked_border.h)
-finds the covered edge of a Canon sensor. If you distribute changes to these files, share
+finds the covered edge of a Canon sensor. [raf.c](native/raf.c) decodes lossless X-Trans strips. If you distribute changes to these files, share
 their source under the same license.

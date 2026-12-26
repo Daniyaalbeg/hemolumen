@@ -2,10 +2,88 @@
 // space. Only immutable pipelines and the thread-safe queue live across calls.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include "mosaic.h"
 
 #define MSL(...) #__VA_ARGS__
 static const char *source = "#include <metal_stdlib>\n" MSL(
 using namespace metal;
+
+struct Mosaic {
+    uint w,h,stride,left,top,black;
+    float scale;
+    uchar tile[36];
+};
+
+float sampleRaw(device const ushort *raw, constant Mosaic &m, int2 xy) {
+    int2 v = clamp(xy, int2(0), int2(m.w-1,m.h-1));
+    return clamp((float(raw[(v.y+m.top)*m.stride + v.x+m.left])-float(m.black))*m.scale,0.0f,65535.0f);
+}
+
+uint site(constant Mosaic &m, int2 pt) {
+    return m.tile[((pt.y+6)%6)*6+(pt.x+6)%6];
+}
+
+// Interpolate green along the locally smoother axes. Measure gradients
+// across like-coloured cells, never between two different CFA filters.
+kernel void xtGreen(device const ushort *raw [[buffer(0)]], device float *g [[buffer(1)]],
+                    constant Mosaic &m [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    int2 p = int2(xy);
+    float value = sampleRaw(raw,m,p);
+    if(site(m,p)!=1) {
+        float total=0.0f, weights=0.0f;
+        int2 axes[4] = {int2(1,0),int2(0,1),int2(1,1),int2(1,-1)};
+        for(int j=0;j<4;j++) {
+            int2 d=axes[j];
+            int a=site(m,p-d)==1 ? 1 : 2;
+            int b=site(m,p+d)==1 ? 1 : 2;
+            int2 u=p-d*a, v=p+d*b;
+            if(site(m,u)!=1 || site(m,v)!=1 || any(u<0) || any(v<0) ||
+               any(u>=int2(m.w,m.h)) || any(v>=int2(m.w,m.h))) continue;
+            float lo=sampleRaw(raw,m,u), hi=sampleRaw(raw,m,v);
+            float w=1.0f / ((64.0f+abs(lo-hi))*float(a+b)*(j>=2?1.4f:1.0f));
+            total+=w*(lo*b+hi*a)/float(a+b);
+            weights+=w;
+        }
+        if(weights>0.0f) value=total/weights;
+        else {
+            for(int j=-1;j<=1;j++) for(int k=-1;k<=1;k++) {
+                int2 q=p+int2(k,j);
+                if(all(q>=0) && all(q<int2(m.w,m.h)) && site(m,q)==1) {
+                    total+=sampleRaw(raw,m,q); weights++;
+                }
+            }
+            if(weights>0.0f) value=total/weights;
+        }
+    }
+    g[xy.y*m.w+xy.x]=value;
+}
+
+// Reconstruct R-G and B-G from the real samples in a 5x5 neighbourhood.
+// Follow green edges and preserve the measured channel at every site.
+kernel void xtChroma(device const ushort *raw [[buffer(0)]], device const float *g [[buffer(1)]],
+                     constant Mosaic &m [[buffer(2)]], device ushort *out [[buffer(3)]],
+                     uint2 xy [[thread_position_in_grid]]) {
+    int2 p=int2(xy);
+    uint at=xy.y*m.w+xy.x;
+    float center=g[at];
+    float2 sum=float2(0), weights=float2(0);
+    uint channel=site(m,p);
+    for(int y=-2;y<=2;y++) for(int x=-2;x<=2;x++) {
+        int2 q=p+int2(x,y);
+        if(any(q<0) || any(q>=int2(m.w,m.h))) continue;
+        uint c=site(m,q);
+        if(c==1 || c==channel) continue;
+        float other=g[q.y*m.w+q.x];
+        float w=1.0f/((0.25f+float(x*x+y*y))*(256.0f+abs(center-other)));
+        sum[c/2]+=w*(sampleRaw(raw,m,q)-other);
+        weights[c/2]+=w;
+    }
+    float2 rb=center+sum/max(weights,1.0e-12f);
+    if(channel!=1) rb[channel/2]=sampleRaw(raw,m,p);
+    out[3*at]=ushort(clamp(rb.x,0.0f,65535.0f));
+    out[3*at+1]=ushort(center);
+    out[3*at+2]=ushort(clamp(rb.y,0.0f,65535.0f));
+}
 
 // Blood supplies the matrix, image coordinates, controls and mask geometry.
 // Transfer functions, film simulations, curves and imported LUTs stay in Blood.
@@ -117,7 +195,7 @@ typedef id<MTLBuffer> Buffer;
 typedef id<MTLComputeCommandEncoder> Encoder;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
-static Pipeline highlight, blur, resolve;
+static Pipeline highlight, blur, resolve, green, chroma;
 static BOOL trace;
 
 static Pipeline pipeline(id<MTLLibrary> lib, NSString *name) {
@@ -145,6 +223,8 @@ static void prepare(void) {
         highlight = pipeline(lib, @"highlights");
         blur = pipeline(lib, @"spread");
         resolve = pipeline(lib, @"resolve");
+        green = pipeline(lib, @"xtGreen");
+        chroma = pipeline(lib, @"xtChroma");
         if (highlight && blur && resolve) queue = [device newCommandQueue];
     });
 }
@@ -223,6 +303,34 @@ int32_t lm_grade(const void *src, size_t count, uint64_t w, uint64_t h, const fl
         }
         memcpy(out, result.contents, n);
         if (trace) fprintf(stderr, "Hemolumen Metal completed %llux%llu\n", w, h);
+        return 1;
+    }
+}
+
+int lm_demosaic(const uint16_t *raw, size_t n, const Mosaic *p, uint16_t *rgb) {
+    const char *mode = getenv("HEMOLUMEN_RENDERER");
+    if (mode && !strcmp(mode,"cpu")) return 0;
+    @autoreleasepool {
+        prepare();
+        size_t pixels = (size_t)p->w * p->h;
+        if (!queue || !green || !chroma || pixels*6 > device.maxBufferLength) return 0;
+        Buffer input = upload(raw,n*2), guide = scratch(pixels*4);
+        Buffer result = [device newBufferWithLength:pixels*6 options:MTLResourceStorageModeShared];
+        if (!input || !guide || !result) return 0;
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        Encoder enc = [cmd computeCommandEncoder];
+        if (!enc) return 0;
+        [enc setBuffer:input offset:0 atIndex:0];
+        [enc setBuffer:guide offset:0 atIndex:1];
+        [enc setBytes:p length:sizeof *p atIndex:2];
+        dispatch(enc, green, p->w, p->h);
+        [enc setBuffer:result offset:0 atIndex:3];
+        dispatch(enc, chroma, p->w, p->h);
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return 0;
+        memcpy(rgb,result.contents,pixels*6);
         return 1;
     }
 }

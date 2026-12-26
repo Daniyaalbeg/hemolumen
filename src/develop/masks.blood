@@ -1,0 +1,169 @@
+namespace hemolumen
+
+// Vectors stay in the original upright photo's coordinates, independent of
+// viewport, export resolution, crop, straightening and subsequent rotations.
+@derive(Copy, std.Json)
+pub struct Dab {
+    pub x: f32, pub y: f32, pub start: bool = false, pub erase: bool = false, pub radius: f32 = 0.04
+}
+
+@derive(std.Json)
+pub struct Layer {
+    pub kind: str
+    pub enabled: bool = true
+    pub invert: bool = false
+    pub opacity: f32 = 100.0
+    pub feather: f32 = 60.0
+    pub exposure: f32 = 0.0
+    pub warmth: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub x: f32 = 0.5, pub y: f32 = 0.5
+    pub end_x: f32 = 0.75, pub end_y: f32 = 0.75
+    pub low: f32 = 40.0, pub high: f32 = 100.0
+    pub points: Vec<Dab> = []
+}
+
+pub struct Assets {
+    lut: Lut = Lut {}
+    layers: Vec<Layer> = []
+    overlay: Option<u64> = .None
+    preview: bool = false
+    deep: bool = false
+}
+
+priv struct LocalGrade {
+    layers: Vec<Layer> = []
+    overlay: Option<u64> = .None
+    crop: Crop = Crop {}
+    turns: u64 = 0
+}
+
+priv fn unframe(c: Crop, turns: u64, aspect: f32, u: f32, v: f32) -> (f32, f32) {
+    let (s, k) = lean(c.angle)
+    let dx = (u - 0.5) * c.w * aspect
+    let dy = (v - 0.5) * c.h
+    let x = c.x + (dx * k + dy * s) / aspect
+    let y = c.y + dy * k - dx * s
+    match turns % 4 { 1 => (y, 1.0 - x), 2 => (1.0 - x, 1.0 - y), 3 => (1.0 - y, x), _ => (x, y) }
+}
+
+// Rasterise only the bounding boxes of connected stroke segments. The
+// coverage plane is temporary. Every render starts from the vector data.
+priv const BRUSH_GRID: u64 = 1024
+
+priv fn strokes(layer: Layer, aspect: f32) -> Vec<f32> {
+    let n = BRUSH_GRID
+    let z = (n - 1).to_f32()
+    let mask = Vec.filled<f32>(n * n, 0.0)
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for j in 0..layer.points.len() {
+        let p = layer.points[j]
+        if j == 0 || p.start { x = p.x; y = p.y }
+        let dx = (p.x - x) * aspect
+        let dy = p.y - y
+        let inv = 1.0 / std.f32.max(dx * dx + dy * dy, 0.00000001)
+        let radius = p.radius
+        let x0 = std.f32.max((std.f32.min(x, p.x) - radius / aspect) * z, 0.0).to_u64()
+        let y0 = std.f32.max((std.f32.min(y, p.y) - radius) * z, 0.0).to_u64()
+        let x1 = std.f32.min((std.f32.max(x, p.x) + radius / aspect) * z + 1.0, n.to_f32()).to_u64()
+        let y1 = std.f32.min((std.f32.max(y, p.y) + radius) * z + 1.0, n.to_f32()).to_u64()
+        for row in y0..y1 {
+            for col in x0..x1 {
+                let a = (col.to_f32() / z - x) * aspect
+                let b = row.to_f32() / z - y
+                let t = std.f32.clamp((a * dx + b * dy) * inv, 0.0, 1.0)
+                let u = a - dx * t
+                let v = b - dy * t
+                let d = std.f32.sqrt(u * u + v * v) / radius
+                let f = 1.0 - smooth(1.0 - std.f32.max(0.01, layer.feather * 0.01), 1.0, d)
+                let at = row * n + col
+                mask[at] = if p.erase { std.f32.min(mask[at], 1.0 - f) } else { std.f32.max(mask[at], f) }
+            }
+        }
+        x = p.x
+        y = p.y
+    }
+    move mask
+}
+
+@inline(always)
+priv fn ink(grid: Vec<f32>, x: f32, y: f32) -> f32 {
+    let n = BRUSH_GRID
+    let u = std.f32.clamp(x, 0.0, 1.0) * (n - 1).to_f32()
+    let v = std.f32.clamp(y, 0.0, 1.0) * (n - 1).to_f32()
+    let col = std.num.min(u.to_u64(), n - 2)
+    let row = std.num.min(v.to_u64(), n - 2)
+    let i = row * n + col
+    let t = u - col.to_f32()
+    let a = grid[i] + t * (grid[i + 1] - grid[i])
+    let b = grid[i + n] + t * (grid[i + n + 1] - grid[i + n])
+    a + (b - a) * (v - row.to_f32())
+}
+
+priv fn apply_local(s: Scene, r: Recipe) -> Scene needs { std.tasks.Tasks } {
+    let part = r.part ?? [0.0, 0.0, s.w.to_f32(), s.h.to_f32()]
+    let c = r.local.crop
+    let turns = r.local.turns
+    let aspect = part[2] * c.h / (part[3] * c.w)
+    let shape = if turns % 2 == 0 { aspect } else { 1.0 / aspect }
+    let (ox, oy) = unframe(c, turns, aspect, (part[0] + 0.5) / part[2], (part[1] + 0.5) / part[3])
+    let (ax, ay) = unframe(c, turns, aspect, (part[0] + 0.5) / part[2] + 1.0, (part[1] + 0.5) / part[3])
+    let (bx, by) = unframe(c, turns, aspect, (part[0] + 0.5) / part[2], (part[1] + 0.5) / part[3] + 1.0)
+    let w = s.w
+    let px = s.px.clone()
+    for k in 0..r.local.layers.len() {
+        let m = r.local.layers[k]
+        if !m.enabled || m.opacity == 0.0 || m.kind == "brush" && m.points.is_empty() && !m.invert { continue }
+        let kind: u64 = match m.kind { "brush" => 0, "linear" => 1, "radial" => 2, _ => 3 }
+        let grid: Vec<f32> = if kind == 0 { strokes(m, shape) } else { [] }
+        let dx = (m.end_x - m.x) * shape
+        let dy = m.end_y - m.y
+        let inv = 1.0 / std.f32.max(dx * dx + dy * dy, 0.0000001)
+        let rx = shape / std.f32.max(std.f32.abs(dx), 0.002)
+        let ry = 1.0 / std.f32.max(std.f32.abs(dy), 0.002)
+        let feather = std.f32.max(0.005, m.feather * 0.01)
+        let ev = std.f32.exp2(m.exposure)
+        let warm = std.f32.exp2(m.warmth * 0.007)
+        let show = r.local.overlay == .Some(k)
+        std.tasks.par_for_chunks_mut(mut px, w * 4 * 16) { chunk, mut rows =>
+            for j in 0..rows.len() / (4 * w) {
+                let v = (chunk * 16 + j).to_f32() / part[3]
+                for i in 0..w {
+                    let u = i.to_f32() / part[2]
+                    let x = ox + (ax - ox) * u + (bx - ox) * v
+                    let y = oy + (ay - oy) * u + (by - oy) * v
+                    let at = (j * w + i) * 4
+                    let a = rows[at].to_f32()
+                    let b = rows[at + 1].to_f32()
+                    let d = rows[at + 2].to_f32()
+                    let gray = a * r.luma[0] + b * r.luma[1] + d * r.luma[2]
+                    let f = if kind == 0 { ink(grid, x, y) } else if kind == 1 {
+                        let t = ((x - m.x) * shape * dx + (y - m.y) * dy) * inv
+                        1.0 - smooth(0.5 - feather * 0.5, 0.5 + feather * 0.5, t)
+                    } else if kind == 2 {
+                        let tx = (x - m.x) * rx
+                        let ty = (y - m.y) * ry
+                        1.0 - smooth(1.0 - feather, 1.0, std.f32.sqrt(tx * tx + ty * ty))
+                    } else {
+                        let light = 100.0 * std.f32.sqrt(std.f32.clamp(gray, 0.0, 1.0))
+                        let width = feather * 20.0
+                        let lo = if m.low == 0.0 { 1.0 } else { smooth(m.low - width, m.low, light) }
+                        if m.high == 100.0 { lo } else { lo * (1.0 - smooth(m.high, m.high + width, light)) }
+                    }
+                    let t = (if m.invert { 1.0 - f } else { f }) * m.opacity * 0.01
+                    if t <= 0.0 { continue }
+                    let sat = m.saturation * 0.01
+                    let red = if show { 1.0 } else { (a + (a - gray) * sat) * ev * warm }
+                    let green = if show { 0.02 } else { (b + (b - gray) * sat) * ev }
+                    let blue = if show { 0.12 } else { (d + (d - gray) * sat) * ev / warm }
+                    let mix = if show { t * 0.52 } else { t }
+                    rows[at] = std.f32.clamp(a + mix * (red - a), -65504.0, 65504.0).to_f16()
+                    rows[at + 1] = std.f32.clamp(b + mix * (green - b), -65504.0, 65504.0).to_f16()
+                    rows[at + 2] = std.f32.clamp(d + mix * (blue - d), -65504.0, 65504.0).to_f16()
+                }
+            }
+        }
+    }
+    Scene { w, h: s.h, px: move px, cam: s.cam, white: s.white, noise: s.noise }
+}

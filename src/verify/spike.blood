@@ -199,8 +199,8 @@ priv fn camera(path: str, to: str) needs { std.sys.Fs, std.tasks.Tasks } fails {
 
 /// How far the finished RAW still is from the camera's JPEG, in pixels of a 6000-pixel photo: the middle
 /// patch of all of them, and the middle one of the outer third.
-priv fn still_off(path: str, s: hemolumen.Scene) -> str needs { hemolumen.Metal, std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } {
-    let done = try { hemolumen.act(hemolumen.Job { kind: .Flip, photo: 0, path: path.clone(), w: 1200, h: 1200 }, .Blood)? } catch { std.sys.IoError { .. } | hemolumen.Unreadable { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => hemolumen.Done.Failed { kind: .Flip, photo: 0 } }
+priv fn still_off(path: str, s: hemolumen.Scene) -> str needs { hemolumen.ImageWriter, hemolumen.Metal, std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } {
+    let done = try { hemolumen.act(hemolumen.Job { kind: .Flip, photo: 0, path: path.clone(), w: 1200, h: 1200 }, .Blood)? } catch { std.sys.IoError { .. } | hemolumen.Unreadable { .. } => hemolumen.Done.Failed { kind: .Flip, photo: 0 } }
     let .Pic { pic, .. } = move done else { return "" }
     let all: Vec<u64> = []
     let far: Vec<u64> = []
@@ -219,7 +219,7 @@ priv fn still_off(path: str, s: hemolumen.Scene) -> str needs { hemolumen.Metal,
 
 /// Whether the half-size and the full-size RAW are framed, corrected and exposed alike. If they weren't,
 /// the picture would jump when you zoom in, and an export wouldn't match the screen.
-priv fn agree(path: str) -> str needs { hemolumen.Metal, std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, hemolumen.Unreadable, image.Error } {
+priv fn agree(path: str) -> str needs { hemolumen.ImageWriter, hemolumen.Metal, std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, hemolumen.Unreadable } {
     let .Developed { scene: a, shot: p, base: x, .. } = hemolumen.act(hemolumen.Job { kind: .Half, photo: 0, path: path.clone() }, .Blood)? else { return "?" }
     let .Developed { scene: b, shot: q, base: y, .. } = hemolumen.act(hemolumen.Job { kind: .Full, photo: 0, path: path.clone() }, .Blood)? else { return "?" }
     let dw = b.w.to_i64() - a.w.to_i64() * 2
@@ -260,7 +260,7 @@ priv fn stages(path: str) -> str needs { std.sys.Fs, hemolumen.LibRaw, std.tasks
 }
 
 /// What the app does about a photo's lens.
-priv fn fixed(path: str) -> str needs { hemolumen.Metal, std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, hemolumen.Unreadable, image.Error } {
+priv fn fixed(path: str) -> str needs { hemolumen.ImageWriter, hemolumen.Metal, std.sys.Fs, hemolumen.LibRaw, std.tasks.Tasks } fails { std.sys.IoError, hemolumen.Unreadable } {
     let .Developed { scene, shot, took, .. } = hemolumen.act(hemolumen.Job { kind: .Half, photo: 0, path: path.clone() }, .Blood)? else { return "?" }
     "${shot.camera}: corrects ${shot.lens_data}, zoom ${shot.zoom}, ${ms(took)} ms${still_off(path, scene)}"
 }
@@ -290,13 +290,15 @@ priv fn glass(path: str) -> str needs { std.sys.Fs, hemolumen.LibRaw, std.tasks.
     move out
 }
 
-pub fn run(args: Vec<str>) needs { hemolumen.Metal, std.sys.Fs, std.sys.Stdio, hemolumen.LibRaw, std.tasks.Tasks } {
+pub fn run(args: Vec<str>) needs { hemolumen.ImageWriter, hemolumen.Metal, std.sys.Fs, std.sys.Stdio, hemolumen.LibRaw, std.tasks.Tasks } {
     let mode = args[0]
     for i in 1..args.len() {
         let said = try {
             match mode {
                 "--race" | "--same-values" => race(args[i], if mode == "--same-values" { 1 } else { 5 })?
                 "--bench" => bench(args[i], .LibRaw)?
+                "--bench-native" => bench(args[i], .Blood)?
+                "--raf-check" => hemolumen.raf_check(std.sys.Fs.read(args[i])?)
                 "--same" => same(args[i], 3)?
                 "--chew" => chew(args[i], 12)?
                 "--develop" if i == 1 && args.len() == 5 => { develop(args[1], args[2], std.num.parse_u64(args[3]) ?? 1, std.num.parse_u64(args[4]) ?? 1600)?; "done" }

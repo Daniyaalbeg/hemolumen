@@ -59,7 +59,7 @@ priv fn still_from(fd: std.os.Fd, mut head: Head, home: str, e: Edit, side: u64,
     let h = ready.scene.h
     let out = Still { shot: move ready.shot, id: head.id, w: ready.fw, h: ready.fh, shape: ready.shape, pic: Pic { w, h } }
     let detail = Detail {}
-    finish_frame(mut ready.scene, mut detail, .Release, e, ready.base, ready.fw, load_lut(home, e.lut)?, head.rgb is .Some(_), mut out.pic.px)
+    finish_frame(mut ready.scene, mut detail, .Release, e, ready.base, ready.fw, assets_for(home, e)?, head.rgb is .Some(_), mut out.pic.px)
     if aim is .Close { x, y } {
         let pw = std.num.min(side, w)
         let ph = std.num.min(side * 2 / 3, h)
