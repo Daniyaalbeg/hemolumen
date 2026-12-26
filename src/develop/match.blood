@@ -1,0 +1,34 @@
+namespace hemolumen
+
+// Regularised histogram matching. Keep one monotone, editable curve per
+// channel. A uniform prior anchors sparsely sampled shadows and whites so
+// unrelated subjects don't flatten the unused part of the tonal range.
+priv fn distribution(p: Pic, k: u64) -> Vec<f32> {
+    let bins = Vec.filled<f32>(256,0.0)
+    for j in 0..p.px.len()/4 { bins[p.px[j*4+k].to_u64()] += 1.0 }
+    let sum: f32 = 0.0
+    let scale = 0.75/std.f32.max((p.px.len()/4).to_f32(),1.0)
+    for i in 0..256u64 {
+        let mass = bins[i]*scale+0.25/256.0
+        bins[i] = sum+mass*0.5
+        sum += mass
+    }
+    move bins
+}
+
+priv fn matched(source: Pic, target: Pic) -> Curves {
+    let curves = Curves {}
+    for k in 0..3u64 {
+        let a = distribution(source,k)
+        let b = distribution(target,k)
+        let j: u64 = 0
+        for i in 0..5u64 {
+            let x = (i*255+2)/4
+            while j < 255 && b[j] < a[x] { j += 1 }
+            let delta = std.f32.clamp((j.to_f32()-x.to_f32())*100.0/255.0,-28.0,28.0)
+            let y = STRAIGHT[i] + 0.78*delta
+            curves.line[k+1][i] = std.f32.round(y*1000.0)/1000.0
+        }
+    }
+    curves
+}

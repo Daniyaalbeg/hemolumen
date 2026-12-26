@@ -2,8 +2,7 @@
 
 Hemolumen is one Blood package. The signed Mac app and the command line
 run the same binary. The window owns interactive state. Workers read
-originals, develop photos and write snapshots. The only third-party native
-library is LibRaw. Apple frameworks provide Metal compute and ImageIO export.
+originals, develop photos and write snapshots. LibRaw supplies sensor data. Little CMS handles print proofing. Apple frameworks provide Vision, Metal and ImageIO.
 
 ## Dependencies
 
@@ -60,6 +59,13 @@ changing the footprint of edits or pixel kernels.
    transform. A photo holds a 64-bit key for an immutable, versioned JSON
    snapshot. The editor writes it before changing the edit book. The undo
    stack and cached previews use the same key. Recipes omit it.
+   Vision selections and top-connected sky masks use a 512², six-bit alpha
+   plane with editable strokes. Repair brushes read unpainted neighbours on
+   the framed scene. Zoom retains full context when a repair is enabled.
+   The optional wavelet regressor uses signal-dependent noise estimates.
+   Refit its spline with `python scripts/train-denoise.py` using NumPy and Pillow.
+   It fits three CC0 reference photos with synthetic noise and reserves the
+   Canon for evaluation. The runtime only needs the gains in `core/denoise.blood`.
 3. [Colour](src/develop/develop.blood) builds a camera matrix, an 8,192-entry
    tone table and a 33³ colour table. Curves, looks and imported LUTs are
    composed in Blood. The output stage applies the matrix, optional diffusion,
@@ -77,7 +83,8 @@ changing the footprint of edits or pixel kernels.
    buffers and use the CPU SIMD path.
 6. [Export](src/host/export.blood) shares preparation and framing with
    stills. TIFF and PNG select a 16-bit CPU output before dither. The
-   [ImageIO writer](native/export.m) uses ColorSync for profile conversions,
+   linear gamut test runs in the destination primaries before output encoding.
+   The [ImageIO writer](native/export.m) tags those samples with their profile,
    copies selected EXIF fields on request and publishes with an exclusive
    rename to prevent overwriting an existing destination.
 
@@ -94,6 +101,13 @@ A cached preview from the old glow model is usable offline. Reconnecting
 the original lets current rendering replace it under a new key.
 
 ## Scheduling and persistence
+
+Culling is opt-in. The window queues one preview at a time after visible
+cells, stores only the scores and visual hash, and ranks in bounded time
+per frame with capture-time and hash-band indices. User marks remain
+independent. Full-resolution comparison and automatic selections use the
+heavy job queue. Folder rounds and request generations discard stale
+results. Reference matches also verify the starting edit before applying.
 
 [The window loop](src/desktop/window.blood) owns the mutable editor and
 its image handles. [The planner](src/editor/plan.blood) replaces outstanding
@@ -125,8 +139,8 @@ packages and verifies the signed app, then runs the following isolated suites.
 
 | Command | Checks |
 |---|---|
-| `make check-pictures` | Twelve camera references and seven CPU versus automatic renderer cases |
-| `make check-metal` | The same comparisons with mandatory Metal execution |
+| `make check-pictures` | Twelve camera references, seven CPU versus automatic renderer cases, and profile-tagged exports checked for colours outside sRGB |
+| `make check-metal` | Mandatory Metal execution, native RAF crops, Vision selections, culling and edit round trips |
 | `make check-window` | Mouse and key events, exports, restart, offline browsing, folder switching and live CLI commands |
 | `make check-performance` | Fresh 10,000-entry catalogue, 120 timed flips, slider interaction and autosave handoff |
 

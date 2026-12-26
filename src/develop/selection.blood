@@ -1,0 +1,66 @@
+namespace hemolumen
+
+pub const MATTE: u64 = 512
+
+pub fn Layer.automatic(m: Layer) -> bool { m.kind == "subject" || m.kind == "background" || m.kind == "sky" }
+pub fn Layer.repair(m: Layer) -> bool { m.kind == "heal" || m.kind == "remove" }
+pub fn Layer.paintable(m: Layer) -> bool { m.kind == "brush" || m.repair() || m.automatic() }
+
+// One printable character per sample, 64 alpha levels, excluding backslash.
+// No image pixels or paths end up in an automatic selection.
+priv fn pack_alpha(px: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.with_capacity(px.len())
+    for p in px {
+        let c = 48 + ((p.to_u64()*63+127)/255).to_u8()
+        out.push_byte(if c >= 92 { c+1 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn valid_alpha(data: str) -> bool {
+    if data.len() != MATTE*MATTE { return false }
+    for i in 0..data.len() {
+        let c = data.byte(i)
+        if c < 48 || c > 112 || c == 92 { return false }
+    }
+    true
+}
+
+priv fn alpha_at(data: str, i: u64) -> f32 {
+    let c = data.byte(i)
+    (if c > 92 { c-49 } else { c-48 }).to_f32()/63.0
+}
+
+// Sky candidates must be connected to daylight along the upper edge.
+// A soft colour boundary preserves wispy clouds and gaps in foliage.
+priv fn sky_alpha(pic: Pic) -> Vec<u8> {
+    let n = MATTE
+    let weights = Vec.filled<u8>(n*n,0)
+    let q: Vec<u64> = []
+    let seen = Vec.filled<bool>(n*n,false)
+    for y in 0..n {
+        let v = y.to_f32()/n.to_f32()
+        for x in 0..n {
+            let at = (y*pic.h/n*pic.w + x*pic.w/n)*4
+            let r = pic.px[at].to_f32()
+            let g = pic.px[at+1].to_f32()
+            let b = pic.px[at+2].to_f32()
+            let blue = smooth(3.0,32.0,b-r)*smooth(-8.0,22.0,b-g)*smooth(58.0,135.0,b)
+            let cloud = smooth(125.0,194.0,std.f32.min(r,std.f32.min(b,g)))*(1.0-smooth(6.0,30.0,r-b))*(1.0-smooth(8.0,24.0,g-b))
+            let value = std.f32.max(blue,cloud)*(1.0-smooth(0.63,0.93,v))
+            let i = y*n+x
+            weights[i] = (value*255.0).to_u8()
+            if y < 4 && value > 0.65 { q.push(i); seen[i] = true }
+        }
+    }
+    let cursor: u64 = 0
+    while cursor < q.len() {
+        let i = q[cursor]
+        cursor += 1
+        for j in [if i%n > 0 { i-1 } else { i }, if i%n < n-1 { i+1 } else { i }, if i>=n { i-n } else { i }, std.num.min(i+n,n*n-1)] {
+            if !seen[j] && weights[j] >= 65 { q.push(j); seen[j] = true }
+        }
+    }
+    for i in 0..weights.len() { if !seen[i] { weights[i] = 0 } }
+    move weights
+}

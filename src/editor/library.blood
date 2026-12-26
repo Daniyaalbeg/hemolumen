@@ -198,6 +198,7 @@ priv fn pinned(mut a: App, batch: u64, ok: bool) {
 }
 
 priv fn passes(a: App, i: u64) -> bool {
+    if !review_filter(a,i) { return false }
     if a.show is .Picks && !(a.photos[i].work.flag is .Pick) { return false }
     if a.lib.minimum == 0 && a.lib.album == "" && a.lib.tokens.is_empty() { return true }
     let n = a.photos[i].slot
@@ -294,7 +295,7 @@ priv fn add_album(mut a: App, name: str, remove: bool) {
 }
 
 priv fn pair_up(mut a: App) {
-    if a.lib.reference is .Some(_) { a.lib.reference = .None; unselect(mut a); a.replan = true; reveal(mut a); return }
+    if a.lib.reference is .Some(_) { a.lib.reference = .None; cull(mut a,.Fit); unselect(mut a); a.replan = true; reveal(mut a); return }
     if a.shown.len() < 2 { a.note = "Show at least two photos to compare"; return }
     let current = a.shown[a.at]
     let fixed = if a.at == 0 { a.shown[1] } else { a.shown[a.at - 1] }

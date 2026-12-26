@@ -4,6 +4,7 @@ namespace hemolumen
 // of both this index and the disposable JPEG cache.
 @derive(std.Json)
 pub struct Record {
+    analysis: Option<Assessment> = .None
     path: str = ""
     id: u64 = 0
     size: u64 = 0

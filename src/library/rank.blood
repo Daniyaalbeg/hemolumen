@@ -1,0 +1,99 @@
+namespace hemolumen
+
+@derive(Copy, std.Json)
+pub struct Assessment {
+    pub ready: bool = false
+    pub focus: i32 = 0, pub faces: i32 = -1, pub closed: i32 = 0
+    pub red: i32 = 0, pub green: i32 = 0, pub blue: i32 = 0
+    pub pattern: u64 = 0
+}
+
+pub fn Assessment.quality(s: Assessment) -> i32 {
+    std.num.max(0, s.focus - (if s.closed > 0 { 32 } else { 0 }))
+}
+
+@derive(Copy)
+pub struct Candidate {
+    pub signal: Assessment
+    pub camera: u64 = 0
+    pub time: u64 = 0
+    pub rejected: bool = false
+}
+
+@derive(Copy)
+pub struct Suggestion { pub group: u64 = 0, pub count: u64 = 0, pub best: bool = false, pub burst: bool = false }
+
+pub fn captured(date: str) -> u64 {
+    if date.len() != 19 { return 0 }
+    let day = std.hash.xxh64(date[0..date.floor_char_boundary(10)], 1) % 100000000
+    let sec: u64 = 0
+    for i in [11u64, 14, 17] {
+        let a = date.byte(i)
+        let b = date.byte(i + 1)
+        if a < '0' || a > '9' || b < '0' || b > '9' { return 0 }
+        sec = sec * 60 + (a - '0').to_u64() * 10 + (b - '0').to_u64()
+    }
+    day * 100000 + sec + 1
+}
+
+priv fn distance_bits(a: u64, b: u64) -> u64 {
+    let v = a ^ b
+    let n: u64 = 0
+    while v != 0 { v = v & (v - 1); n += 1 }
+    n
+}
+
+priv fn related(a: Candidate, b: Candidate, quick: bool) -> bool {
+    if !a.signal.ready || !b.signal.ready { return false }
+    let left = a.signal
+    let right = b.signal
+    let color = std.f32.abs(left.red.to_f32() - right.red.to_f32()) + std.f32.abs(left.green.to_f32() - right.green.to_f32()) + std.f32.abs(left.blue.to_f32() - right.blue.to_f32())
+    let bits = distance_bits(left.pattern, right.pattern)
+    if quick { return color <= 105.0 && bits <= 24 }
+    bits <= 7 && color <= 40.0
+}
+
+pub fn rank_photos(items: Vec<Candidate>) -> Vec<Suggestion> {
+    let out = Vec.filled<Suggestion>(items.len(), Suggestion {})
+    let winners: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let burst: Vec<bool> = []
+    // Eight hash bands find distant near duplicates in bounded work.
+    let recent: Map<u64,u64> = Map.new()
+    let times: Map<u64,u64> = Map.new()
+    for i in 0..items.len() {
+        let a = items[i]
+        if !a.signal.ready { continue }
+        let group = winners.len()
+        let fast = false
+        if a.time != 0 && a.camera != 0 {
+            for t in a.time - 1..a.time + 2 {
+                if times.lookup(a.camera ^ t) is .Some(j) && items[j].camera == a.camera && items[j].time == t && related(a, items[j], true) {
+                    group = out[j].group - 1
+                    fast = true
+                    break
+                }
+            }
+            times.insert(a.camera ^ a.time, i)
+        }
+        for band in 0..8u64 {
+            let key = (band << 8) | ((a.signal.pattern >> (band * 8).to_u32()) & 255)
+            if group == winners.len() && recent.lookup(key) is .Some(j) && related(a, items[j], false) { group = out[j].group - 1 }
+            recent.insert(key, i)
+        }
+        if group == winners.len() { winners.push(i); sizes.push(0); burst.push(false) }
+        let win = items[winners[group]]
+        if !a.rejected && (win.rejected || a.signal.quality() > win.signal.quality()) { winners[group] = i }
+        sizes[group] += 1
+        if fast { burst[group] = true }
+        out[i].group = group + 1
+    }
+    for i in 0..out.len() {
+        if out[i].group == 0 { continue }
+        let k = out[i].group - 1
+        out[i].count = sizes[k]
+        out[i].burst = burst[k]
+        out[i].best = winners[k] == i && !items[i].rejected && (sizes[k] > 1 || items[i].signal.quality() >= 24)
+    }
+    move out
+}

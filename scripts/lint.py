@@ -3,11 +3,12 @@ import json
 import re
 import subprocess
 
+# Edit holds four more f32s for camera primaries and learned denoising.
 # Immutable settings, snapshots or numeric kernels. Preserve cheap value
 # semantics at the call site. Blood function arguments borrow by default.
 limits = {
-    "Cell": 376, "Curves": 80, "Edit": 360, "Facts": 96, "Look": 188, "Sieve": 96,
-    "Work": 376, "Tile": 72, "Crx": 96, "Strip": 104, "Cut": 72,
+    "Cell": 392, "Curves": 80, "Edit": 376, "Facts": 96, "Look": 188, "Sieve": 96,
+    "Work": 392, "Tile": 72, "Crx": 96, "Strip": 104, "Cut": 72,
 }
 report = json.loads(subprocess.check_output(["blood", "lint", "--json"]))
 failed = False

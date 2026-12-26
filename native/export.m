@@ -1,5 +1,5 @@
-// ImageIO owns encoding and ColorSync handles conversion from the renderer's
-// sRGB output. All borrowed pixel and path buffers expire at the end of the call.
+// The renderer produces encoded samples in the requested output space.
+// ImageIO embeds the matching profile without a second conversion.
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -44,8 +44,8 @@ static void cameraProperties(NSMutableDictionary *out, NSString *path, NSString 
     out[(__bridge NSString *)kCGImagePropertyExifDictionary] = b;
 }
 
-static CGImageRef converted(const uint8_t *bytes, size_t length, size_t w, size_t h, int bits, int profile) {
-    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+static CGImageRef tagged(const uint8_t *bytes, size_t length, size_t w, size_t h, int bits, int profile) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(profile == 1 ? kCGColorSpaceDisplayP3 : profile == 2 ? kCGColorSpaceAdobeRGB1998 : kCGColorSpaceSRGB);
     CGDataProviderRef data = CGDataProviderCreateWithData(NULL, bytes, length, NULL);
     CGImageRef image = NULL;
     CGBitmapInfo format = (CGBitmapInfo)kCGImageAlphaNoneSkipLast;
@@ -55,19 +55,7 @@ static CGImageRef converted(const uint8_t *bytes, size_t length, size_t w, size_
                               NULL, false, kCGRenderingIntentRelativeColorimetric);
     if (data) CGDataProviderRelease(data);
     if (space) CGColorSpaceRelease(space);
-    if (!image || !profile) return image;
-    space = CGColorSpaceCreateWithName(profile == 1 ? kCGColorSpaceDisplayP3 : kCGColorSpaceAdobeRGB1998);
-    CGContextRef ctx = space ? CGBitmapContextCreate(NULL, w, h, bits, 0, space, format) : NULL;
-    if (space) CGColorSpaceRelease(space);
-    CGImageRef result = NULL;
-    if (ctx) {
-        CGContextSetRenderingIntent(ctx, kCGRenderingIntentRelativeColorimetric);
-        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
-        result = CGBitmapContextCreateImage(ctx);
-        CGContextRelease(ctx);
-    }
-    CGImageRelease(image);
-    return result;
+    return image;
 }
 
 int32_t lm_export(const uint8_t *px, size_t count, uint64_t width, uint64_t height,
@@ -87,7 +75,7 @@ int32_t lm_export(const uint8_t *px, size_t count, uint64_t width, uint64_t heig
         if (kind == 0 || kind == 3)
             opts[(__bridge NSString *)kCGImageDestinationLossyCompressionQuality] = @(quality / 100.0);
         if (metadata) cameraProperties(opts,from,string(model,nm),string(glass,ng),facts,width,height,profile);
-        CGImageRef image = converted(px,count,width,height,bits,profile);
+        CGImageRef image = tagged(px,count,width,height,bits,profile);
         if (!image) return 0;
         NSArray *types = @[@"public.jpeg", @"public.tiff", @"public.png", @"public.heic"];
         NSMutableData *data = [NSMutableData data];

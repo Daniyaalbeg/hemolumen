@@ -1,0 +1,70 @@
+namespace hemolumen
+
+pub const SCOPE_W: u64 = 560
+pub const SCOPE_H: u64 = 288
+
+// Accumulate channel density at each position. Use a bounded sample count
+// for large previews and sample a different horizontal phase on each row.
+pub fn scope_image(px: [u8], w: u64, mode: u64) -> Pic {
+    let out = Pic { w: SCOPE_W, h: SCOPE_H, px: Vec.filled<u8>(SCOPE_W*SCOPE_H*4,255) }
+    let bins = Vec.filled<u32>(SCOPE_W*SCOPE_H*3,0)
+    if w == 0 || px.len() < 4 { return move out }
+    let split = mode == 1
+    let vector = mode == 3
+    let step = std.num.max(px.len()/1600000,1)
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < px.len()/4 {
+        let x = at%w
+        let i = at*4
+        if vector {
+            let r = px[i].to_f32()
+            let g = px[i+1].to_f32()
+            let b = px[i+2].to_f32()
+            let y = r*0.2126 + g*0.7152 + b*0.0722
+            let u = (280.0 + 0.53891*(b-y)).to_u64()
+            let v = (144.0 - 0.635*(r-y)).to_u64()
+            for k in 0..3u64 { bins[(v*SCOPE_W+u)*3+k] += 1 + px[i+k].to_u32()/32 }
+        } else {
+            for k in 0..3u64 {
+                let u = if split { (k*w+x)*SCOPE_W/(w*3) } else { x*SCOPE_W/w }
+                let v = 271 - px[i+k].to_u64()
+                bins[(v*SCOPE_W+u)*3+k] += 1
+            }
+        }
+        count += 1
+        at += step
+        if step > 1 && at%w < step { at += 1 }
+    }
+    let gain = std.f32.clamp(1200000.0/count.to_f32(),0.7,40.0)
+    for y in 0..SCOPE_H {
+        for x in 0..SCOPE_W {
+            let i = y*SCOPE_W+x
+            let dx = x.to_f32()-280.0
+            let dy = y.to_f32()-144.0
+            let circle = std.f32.abs(dx*dx+dy*dy-16384.0)<155.0
+            let grid = if vector { circle || x == 280 || y == 144 } else { y%64 == 16 || y == 271 || split && x%187 == 0 }
+            for k in 0..3u64 {
+                let v = bins[i*3+k].to_f32()*gain
+                let level: f32 = if grid { 55.0 } else { 19.0 }
+                out.px[i*4+k] = (level+(255.0-level)*v/(v+8.0)).to_u8()
+            }
+        }
+    }
+    move out
+}
+
+@derive(Copy)
+pub struct Warnings { pub highlights: bool, pub shadows: bool }
+
+// Test the displayed channels after proofing. Never modify the stored photo.
+pub fn clipping(mut px: Vec<u8>, show: Warnings) {
+    for j in 0..px.len()/4 {
+        let i = j*4
+        if show.highlights && (px[i] == 255 || px[i+1] == 255 || px[i+2] == 255) {
+            px[i] = 255; px[i+1] = 40; px[i+2] = 24
+        } else if show.shadows && px[i] <= 1 && px[i+1] <= 1 && px[i+2] <= 1 {
+            px[i] = 30; px[i+1] = 95; px[i+2] = 255
+        }
+    }
+}

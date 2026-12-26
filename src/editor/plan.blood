@@ -36,6 +36,9 @@ priv fn plan(a: App, e: Eye, now: u64) -> Vec<Job> {
     let to: Vec<Job> = []
     let .Some(i) = a.current() else { return move to }
     if a.again { return move to }
+    if a.assist.photo == .Some(i) {
+        to.push(Job { kind: .Assist, operation: a.assist.operation.clone(), photo: i, path: a.photos[i].path.clone(), home: a.styles.home.clone(), round: a.round, batch: a.assist.serial, edit: a.assist.edit, to: a.assist.reference.clone() })
+    }
     if a.styles.sheet.open {
         if a.styles.sheet.pics.is_empty() && !a.styles.sheet.failed {
             to.push(Job { kind: .Contact, photo: i, path: a.photos[i].path.clone(), round: a.round, batch: a.styles.sheet.serial, home: a.styles.home.clone(), entries: a.styles.sheet.entries.clone() })
@@ -43,6 +46,16 @@ priv fn plan(a: App, e: Eye, now: u64) -> Vec<Job> {
         return move to
     }
     if a.lib.reference is .Some(fixed) {
+        if a.review.center is .Some((cx,cy)) {
+            for j in 0..2u64 {
+                let photo = if j == 0 { fixed } else { i }
+                if a.review.detail[j] == photo { continue }
+                let w = std.f32.max((a.w-44.0)*0.5*a.scale,1.0).to_u64()
+                let h = std.f32.max((a.h-202.0)*a.scale,1.0).to_u64()
+                to.push(Job { kind: .Detail, photo, path: a.photos[photo].path.clone(), home: a.styles.home.clone(), edit: a.photos[photo].work.edit, round: a.round, batch: a.review.generation, cx, cy, w, h })
+            }
+            return move to
+        }
         if e.flip(fixed) is .None || e.flips[e.flip(fixed) ?? 0].edit != a.photos[fixed].work.edit {
             let (w, h) = a.stage_px()
             want(mut to, a, .Flip, fixed, w, h)
@@ -56,6 +69,10 @@ priv fn plan(a: App, e: Eye, now: u64) -> Vec<Job> {
         for k in from..end { want_cell(mut to, a, e, k, true) }
         for k in from..end { want_cell(mut to, a, e, k, false) }
         want_flip(mut to, a, e, a.at)
+        if a.review.cursor < a.review.order.len() {
+            let k = a.review.order[a.review.cursor]
+            to.push(Job { kind: .Score, photo: k, path: a.photos[k].path.clone(), round: a.round })
+        }
         // Then further down, then back up.
         let (low, high) = a.nearby()
         for k in end..high { want_cell(mut to, a, e, k, false) }

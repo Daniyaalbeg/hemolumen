@@ -52,6 +52,8 @@ priv fn open_folder(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Sh
     a.lib.all = chosen == ""
     a.lib.selected = Set.new()
     a.lib.reference = .None
+    a.review = Review {}
+    a.assist = AssistantJob {}
     a.lib.pending = 0
     a.lib.caching = 0
     a.lib.anchor = 0

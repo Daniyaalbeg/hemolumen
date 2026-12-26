@@ -1,5 +1,4 @@
-# Hemolumen is written in Blood. LibRaw (brew install libraw) is its one outside library, and the app
-# carries its own copy of it and of the libraries LibRaw needs.
+# The app bundles LibRaw, Little CMS and their runtime dependencies.
 BREW ?= /opt/homebrew
 PYTHON ?= python3
 export MACOSX_DEPLOYMENT_TARGET := 26.0
@@ -24,6 +23,7 @@ app: build/hemolumen packaging/Info.plist
 	cp packaging/Info.plist $(APP)/Info.plist
 	cp build/hemolumen $(APP)/MacOS/Hemolumen
 	for l in $(LIBS); do cp -fL $(BREW)/opt/$$l $(APP)/Frameworks/ && chmod u+w $(APP)/Frameworks/$$(basename $$l); done
+	cp -f $(BREW)/opt/little-cms2/LICENSE $(APP)/Resources/LittleCMS-LICENSE
 	cp -f $(BREW)/opt/libraw/LICENSE.LGPL $(APP)/Resources/LibRaw-LICENSE.LGPL
 	cp -f $(BREW)/opt/libraw/COPYRIGHT $(APP)/Resources/LibRaw-COPYRIGHT
 	cp -f LICENSE LICENSES/CDDL-1.0.txt $(APP)/Resources/

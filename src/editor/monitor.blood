@@ -1,0 +1,136 @@
+namespace hemolumen
+
+@derive(Copy)
+pub enum MonitorAction { Toggle, Scope(u64), Space(i32), Highlights, Shadows, Print, Clear, Save, Apply, Reset, Match }
+
+priv struct Monitor {
+    open: bool = false
+    scope: u64 = 1
+    graph: ui.ImageId = ui.ImageId.none()
+    high: bool = false, low: bool = false
+    space: i32 = 0
+    name: str = ""
+    icc: Vec<u8> = []
+    request: Option<MonitorAction> = .None
+}
+
+priv fn monitor_action(mut a: App, action: MonitorAction) {
+    match action {
+        .Toggle => {
+            a.monitor.open = !a.monitor.open
+            a.styles.show = false
+            a.tools.open = false
+        }
+        .Scope(k) => a.monitor.scope = k
+        .Space(p) => a.monitor.space = p
+        .Highlights => a.monitor.high = !a.monitor.high
+        .Shadows => a.monitor.low = !a.monitor.low
+        .Clear => { a.monitor.name = ""; a.monitor.icc = [] }
+        .Reset => { checkpoint(mut a); change(mut a,Edit { primary: [0.0,0.0,0.0], ..a.edit() }) }
+        _ => a.monitor.request = .Some(action)
+    }
+    a.redraw = true
+    a.fresh = true
+}
+
+priv fn monitor_io(mut a: App) needs { ui.desktop.Host, std.sys.Fs, Imaging } {
+    if a.assist.photo is .Some(_) && (a.assist.photo != a.current() || !(a.mode is .Photo) || a.cropping || a.assist.operation != "match" && !a.tools.open) {
+        a.assist.photo = .None
+        a.note = ""
+        a.replan = true
+    }
+    if a.monitor.open && (a.cropping || a.styles.show || a.tools.open || !(a.mode is .Photo)) {
+        a.monitor.open = false
+        a.redraw = true
+    }
+    a.styles.table.profile = if a.monitor.open { a.monitor.space } else { 0 }
+    let .Some(action) = a.monitor.request else { return }
+    a.monitor.request = .None
+    let camera = a.shot.camera.clone()
+    match action {
+        .Match => {
+            let picked = ask_where(mut a,ui.desktop.OpenFileOptions { title: .Some("Match colours from a RAW, JPEG, HEIF, PNG or TIFF"), can_choose_files: true, can_choose_directories: false })
+            if picked is .Some(p) && !p.is_empty() { start_assist(mut a,"match",p[0]) }
+        }
+        .Print => {
+            let picked = ask_where(mut a, ui.desktop.OpenFileOptions { title: .Some("Select a printer and paper ICC profile"), allowed_extensions: ["icc","icm"], can_choose_files: true, can_choose_directories: false })
+            if picked is .Some(p) && !p.is_empty() {
+                let bytes = proof_data(p[0])
+                let sample: Vec<u8> = [128,128,128,255]
+                if bytes.is_empty() || Imaging.proof(mut sample.slice_mut(0,4),a.monitor.space,bytes) == 0 {
+                    a.note = "Cannot use this printer profile"
+                    return
+                }
+                a.monitor.icc = move bytes
+                a.monitor.name = std.path.file_name(p[0]) ?? p[0].clone()
+                a.note = ""
+            }
+        }
+        .Save => a.note = if save_calibration(a.styles.home, camera, a.edit()) { "Saved for $camera" } else { "Cannot save camera calibration" }
+        .Apply => {
+            if calibration(a.styles.home, camera) is .Some(primary) {
+                checkpoint(mut a)
+                change(mut a,Edit { primary, ..a.edit() })
+                a.note = "Applied $camera calibration"
+            } else { a.note = "No saved calibration for this camera" }
+        }
+        _ => ()
+    }
+    a.fresh = true
+    a.redraw = true
+}
+
+priv fn monitor_frame(mut a: App, mut sh: ui.Window, mut px: Vec<u8>, w: u64) needs { Imaging, ui.WindowHost } {
+    let graph = scope_image(px,w,a.monitor.scope)
+    a.monitor.graph = sh.replace_image(a.monitor.graph,graph.px,graph.w,graph.h)
+    let space = a.monitor.space
+    if space != 0 || !a.monitor.icc.is_empty() {
+        let size = px.len()
+        if Imaging.proof(mut px.slice_mut(0,size),space,a.monitor.icc) == 0 {
+            a.note = "Proof failed, reverting to sRGB"
+            if space != 0 { let _ = Imaging.proof(mut px.slice_mut(0,size),space,[]) }
+            a.monitor.space = 0
+            a.monitor.icc = []
+            a.monitor.name = ""
+            a.redraw = true
+        }
+    }
+    if a.monitor.high || a.monitor.low { clipping(mut px,Warnings { highlights: a.monitor.high, shadows: a.monitor.low }) }
+}
+
+priv fn monitor_panel(a: App, mut v: ui.View<Msg>) {
+    section(mut v, "scope", "Scopes") { mut v =>
+        if !a.monitor.graph.is_none() { v.image("plot",ui.Size { w: INSIDE, h: 144.0 }, a.monitor.graph) }
+        v.row("mode",ui.Box { gap: 2.0 }) { mut v =>
+            let labels = ["Parade","Waveform","Vectorscope"]
+            for i in 0..3u64 { tool(mut v,"plot$i",labels[i],a.monitor.scope == i+1,.Monitor(.Scope(i+1))) }
+        }
+        v.row("clip",ui.Box { gap: 4.0 }) { mut v =>
+            tool(mut v,"low","Shadows",a.monitor.low,.Monitor(.Shadows))
+            tool(mut v,"high","Highlights",a.monitor.high,.Monitor(.Highlights))
+        }
+    }
+    chip(mut v,"match","Match reference…",false,.Monitor(.Match))
+    section(mut v, "proof", "Soft proof") { mut v =>
+        v.row("output",ui.Box { gap: 2.0 }) { mut v =>
+            let labels = ["sRGB","Display P3","Adobe RGB"]
+            for i in 0..3u64 { tool(mut v,"space$i",labels[i],a.monitor.space == i.to_i32(),.Monitor(.Space(i.to_i32()))) }
+        }
+        v.row("paper",ui.Box { gap: 3.0 }) { mut v =>
+            tool(mut v,"load",if a.monitor.name == "" { "Choose printer ICC…" } else { shortened(a.monitor.name,23) },a.monitor.name != "",.Monitor(.Print))
+            if a.monitor.name != "" { tool(mut v,"off","Clear",false,.Monitor(.Clear)) }
+        }
+        words(mut v,"info","Preview only  ·  sRGB display",11.5,ui.FACE_REGULAR,SOFT)
+    }
+    section(mut v,"camera","Camera calibration") { mut v =>
+        for i in 49..52u64 { slider(a,a.edit(),mut v,i) }
+        v.row("profile",ui.Box { gap: 3.0 }) { mut v =>
+            if a.shot.camera != "" {
+                tool(mut v,"save","Save for model",false,.Monitor(.Save))
+                tool(mut v,"use","Apply",false,.Monitor(.Apply))
+            }
+            tool(mut v,"reset","Reset",false,.Monitor(.Reset))
+        }
+    }
+    chip(mut v,"done","Back to editing",false,.Monitor(.Toggle))
+}

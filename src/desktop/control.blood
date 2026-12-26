@@ -100,7 +100,9 @@ priv fn put_work(mut a: App, mut e: Eye, all: Vec<Edited>, home: str, label: str
     a.unsaved = true
     a.fresh = true
     a.replan = true
-    if marks && a.show is .Picks { a.refilter() }
+    if marks && a.review.open && a.review.cursor == a.review.order.len() { review_step(mut a) }
+    if marks && (a.show is .Picks || a.review.mode == 1) { a.refilter() }
+    if a.review.center is .Some((x,y)) { cull(mut a,.Magnify(x,y)) }
     a.note = if all.len() == 1 { "A command changed ${std.path.file_name(all[0].at) ?? "a photo"}" } else { "A command changed ${all.len()} photos" }
     if !save(mut a, mut e, home) { fail Refusal { code: "not-saved", message: "The edits couldn't be saved in $home. The disk may be full." } }
     if label != "" { note_down(home, label, all) }

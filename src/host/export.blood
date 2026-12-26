@@ -2,7 +2,11 @@ namespace hemolumen
 
 // The image writer accepts only a complete, developed frame. TIFF and PNG
 // consume little-endian RGBA16. JPEG and HEIC consume RGBA8.
-pub shareable extern service ImageWriter {
+pub shareable extern service Imaging {
+    fn proof(mut px: [u8], profile: i32, icc: [u8]) -> i32 = "lm_proof"
+    fn subject(px: [u8], w: u64, h: u64, mut out: [u8]) -> i32 = "lm_subject"
+    fn reference(path: [u8], mut out: [u8]) -> i32 = "lm_reference"
+    fn analyse(px: [u8], w: u64, h: u64, mut out: [i32]) -> i32 = "lm_analyse"
     fn write(px: [u8], width: u64, height: u64, original: [u8], output: [u8], camera: [u8], lens: [u8], facts: [f32],
         kind: i32, profile: i32, metadata: i32, quality: i32) -> i32 = "lm_export"
 }
@@ -23,7 +27,7 @@ pub fn Output.suffix(o: Output) -> str {
 pub fn Output.deep(o: Output) -> bool { o.kind == 1 || o.kind == 2 }
 
 pub fn export_photo(path: str, home: str, e: Edit, o: Output, to: str, decoder: Decoder) -> (u64, u64)
-    needs { ImageWriter, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+    needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
 {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -32,10 +36,11 @@ pub fn export_photo(path: str, home: str, e: Edit, o: Output, to: str, decoder: 
 }
 
 priv fn export_from(fd: std.os.Fd, mut head: Head, path: str, home: str, e: Edit, o: Output, to: str, decoder: Decoder) -> (u64, u64)
-    needs { ImageWriter, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+    needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
 {
     let assets = assets_for(home, e)?
     assets.deep = o.deep()
+    assets.profile = o.profile
     let ready = prepare_raw(fd, mut head, e, o.side, decoder)?
     let w = ready.scene.w
     let h = ready.scene.h
@@ -45,7 +50,13 @@ priv fn export_from(fd: std.os.Fd, mut head: Head, path: str, home: str, e: Edit
     detail = Detail {}
     let shot = ready.shot
     let facts: Vec<f32> = [shot.iso, shot.shutter, shot.aperture, shot.focal]
-    if ImageWriter.write(pixels, w, h, path, to, shot.camera, shot.lens, facts, o.kind, o.profile,
+    if Imaging.write(pixels, w, h, path, to, shot.camera, shot.lens, facts, o.kind, o.profile,
                            if o.metadata { 1 } else { 0 }, o.quality) == 0 { fail Unreadable {} }
     (w, h)
+}
+
+pub fn proof_data(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return [] }
+    if !(st.kind is .File) || st.len > 33554432 { return [] }
+    std.sys.Fs.read(path) ?? []
 }

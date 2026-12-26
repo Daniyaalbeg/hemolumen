@@ -1,0 +1,139 @@
+namespace hemolumen
+
+@derive(Copy)
+pub enum CullAction { Start, Close, Filter(u64), Group, Select, Magnify(f32,f32), Fit }
+
+priv fn unit_rect() -> (f32,f32,f32,f32) { (0.0,0.0,1.0,1.0) }
+
+priv struct Review {
+    open: bool = false
+    order: Vec<u64> = []
+    cursor: u64 = 0
+    mode: u64 = 0
+    rows: Vec<Suggestion> = []
+    missed: u64 = 0
+    center: Option<(f32,f32)> = .None
+    generation: u64 = 0
+    detail: [u64;2] = [std.u64.MAX, std.u64.MAX]
+    bounds: [(f32,f32,f32,f32);2] = [unit_rect(),unit_rect()]
+    widths: [f32;2] = [0.0,0.0]
+}
+
+priv fn signal_of(a: App, i: u64) -> Assessment {
+    let n = a.photos[i].slot
+    if n < a.lib.data.photos.len() { a.lib.data.photos[n].analysis ?? Assessment {} } else { Assessment {} }
+}
+
+priv fn review_step(mut a: App) {
+    while a.review.cursor < a.review.order.len() {
+        let i = a.review.order[a.review.cursor]
+        if !signal_of(a, i).ready {
+            if !a.photos[i].broken && !a.photos[i].offline { break }
+            a.review.missed += 1
+        }
+        a.review.cursor += 1
+    }
+    a.fresh = true
+    a.replan = true
+    if a.review.cursor < a.review.order.len() { return }
+    let items = Vec.filled<Candidate>(a.photos.len(), Candidate { signal: Assessment {} })
+    for i in a.review.order {
+        let r = a.lib.data.photos[a.photos[i].slot]
+        items[i] = Candidate { signal: signal_of(a, i), time: captured(r.date), camera: if r.camera == "" { 0 } else { std.hash.xxh64(r.camera, 31) }, rejected: a.photos[i].work.flag is .Reject }
+    }
+    a.review.rows = rank_photos(items)
+    a.note = if a.review.missed > 0 { "${a.review.missed} unavailable" } else { "" }
+}
+
+priv fn review_result(mut a: App, i: u64, value: Assessment) {
+    if !a.review.open || a.review.cursor >= a.review.order.len() || a.review.order[a.review.cursor] != i { return }
+    if value.ready {
+        a.lib.data.photos[a.photos[i].slot].analysis = .Some(value)
+        a.lib.dirty = true
+    } else { a.review.missed += 1 }
+    a.review.cursor += 1
+    review_step(mut a)
+}
+
+priv fn review_filter(a: App, i: u64) -> bool {
+    if !a.review.open || a.review.mode == 0 { return true }
+    if i >= a.review.rows.len() || a.review.rows[i].group == 0 { return false }
+    let r = a.review.rows[i]
+    let s = signal_of(a, i)
+    match a.review.mode {
+        1 => r.best && !(a.photos[i].work.flag is .Reject)
+        2 => r.count > 1
+        3 => s.focus < 24
+        4 => s.closed > 0
+        _ => r.group + 5 == a.review.mode
+    }
+}
+
+priv fn cull(mut a: App, action: CullAction) {
+    a.redraw = true
+    a.replan = true
+    a.fresh = true
+    match action {
+        .Start => {
+            if a.shown.is_empty() { a.note = "Choose photos to analyse"; return }
+            if a.scanning || a.lib.pending != 0 { a.note = "Wait for indexing to finish"; return }
+            a.review = Review { open: true, order: a.shown.clone() }
+            a.note = ""
+            review_step(mut a)
+        }
+        .Close => { a.note = ""; a.review = Review {}; a.refilter(); reveal(mut a) }
+        .Filter(k) => { a.review.mode = k; a.refilter(); reveal(mut a) }
+        .Group => {
+            let .Some(i) = a.current() else { return }
+            if i < a.review.rows.len() && a.review.rows[i].count > 1 {
+                a.review.mode = a.review.rows[i].group + 5
+                a.refilter()
+                reveal(mut a)
+            } else { a.note = "Choose a group of two or more" }
+        }
+        .Select => {
+            unselect(mut a)
+            for i in a.shown {
+                if i < a.review.rows.len() && a.review.rows[i].best && !(a.photos[i].work.flag is .Reject) { let _ = a.lib.selected.insert(i) }
+            }
+            a.note = "${a.lib.selected.len()} selected"
+        }
+        .Magnify(x,y) => {
+            let .Some(f) = a.lib.reference else { return }
+            let .Some(i) = a.current() else { return }
+            if a.photos[f].offline || a.photos[i].offline { a.note = "Reconnect originals for 1:1"; return }
+            a.review.center = .Some((x,y))
+            a.review.generation += 1
+            a.review.detail = [std.u64.MAX, std.u64.MAX]
+        }
+        .Fit => { a.review.center = .None; a.review.generation += 1; a.review.detail = [std.u64.MAX, std.u64.MAX] }
+    }
+}
+
+priv fn cull_label(a: App, i: u64) -> str {
+    if i >= a.review.rows.len() || a.review.rows[i].group == 0 { return shortened(a.photos[i].name, 19) }
+    let s = signal_of(a, i)
+    let r = a.review.rows[i]
+    let badge = if a.photos[i].work.flag is .Reject { "Reject" } else if s.closed > 0 { "Blink?" } else if s.focus < 24 { "Soft?" } else if r.best { "Best" } else { "Focus" }
+    let group = if r.count > 1 { "${if r.burst { "Burst" } else { "Set" }} ${r.group}  ·  " } else { "" }
+    "$group$badge ${s.focus}"
+}
+
+priv fn cull_bar(a: App, mut v: ui.View<Msg>) {
+    v.row("cullbar", ui.Box { w: .Fill, h: .Fixed(FILTER_H), align: .Center, gap: 4.0, pad: ui.Insets.all(6.0) }) { mut v =>
+        if a.review.cursor < a.review.order.len() {
+            words(mut v, "progress", "Analysing ${a.review.cursor} / ${a.review.order.len()}", 12.0, ui.FACE_MEDIUM, INK)
+            v.space()
+            chip(mut v, "stop", "Stop", false, .Cull(.Close))
+            return
+        }
+        let labels = ["All", "Best", "Groups", "Soft?", "Blink?"]
+        for i in 0..5u64 { tool(mut v, "mode$i", labels[i], a.review.mode == i, .Cull(.Filter(i))) }
+        tool(mut v, "group", "This group", a.review.mode > 5, .Cull(.Group))
+        v.space()
+        if a.lib.selected.len() > 0 { tool(mut v,"clear","${a.lib.selected.len()} selected ×",true,.Browse(.None)) }
+        else { tool(mut v, "select", "Select best", false, .Cull(.Select)) }
+        tool(mut v, "pair", "Compare", false, .Browse(.Pair))
+        tool(mut v, "close", "Done", true, .Cull(.Close))
+    }
+}

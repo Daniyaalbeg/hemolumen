@@ -1,0 +1,88 @@
+namespace hemolumen
+
+// Find clean pixels on both sides of the painted area. March exponentially
+// and bisect the last step so wide strokes do not cost one search per pixel.
+priv fn border_pixel(mask: Vec<u8>, w: u64, i: u64, dx: i64, dy: i64) -> (u64,f32) {
+    let x = (i%w).to_i64()
+    let y = (i/w).to_i64()
+    let h = (mask.len()/w).to_i64()
+    let wide = w.to_i64()
+    let step = dy*wide+dx
+    let lo: i64 = 0
+    let hi: i64 = 1
+    loop {
+        if x+dx*hi < 0 || y+dy*hi < 0 || x+dx*hi >= wide || y+dy*hi >= h { break }
+        if mask[(i.to_i64()+step*hi).to_u64()] == 0 { break }
+        lo = hi
+        hi *= 2
+    }
+    while hi-lo > 1 {
+        let k = (lo+hi)/2
+        if x+dx*k < 0 || y+dy*k < 0 || x+dx*k >= wide || y+dy*k >= h || mask[(i.to_i64()+step*k).to_u64()] == 0 { hi = k }
+        else { lo = k }
+    }
+    if x+dx*hi < 0 || y+dy*hi < 0 || x+dx*hi >= wide || y+dy*hi >= h { return (i,0.0) }
+    ((i.to_i64()+step*hi).to_u64(),hi.to_f32())
+}
+
+// Interpolate opposing samples. Removal favours pairs on the same side of
+// an edge. Healing takes a softer blend and borrows fine donor texture.
+// A source pixel is read only when its coverage is zero, so this is safe
+// in-place and never copies a whole additional linear RAW frame.
+priv fn fill_patch(mut px: Vec<f16>, mask: Vec<u8>, w: u64, heal: bool, opacity: f32) {
+    let axes: [(i64,i64);4] = [(1,0),(0,1),(1,1),(1,-1)]
+    for i in 0..mask.len() {
+        if mask[i] == 0 { continue }
+        let rgb: [f32;3] = [0.0,0.0,0.0]
+        let weight: f32 = 0.0
+        let best: f32 = 0.0
+        let donor = i
+        for axis in axes {
+            let (dx,dy) = axis
+            let (a,p) = border_pixel(mask,w,i,dx,dy)
+            let (b,q) = border_pixel(mask,w,i,-dx,-dy)
+            if p+q == 0.0 { continue }
+            let left = if p > 0.0 { a } else { b }
+            let right = if q > 0.0 { b } else { a }
+            let t = p/(p+q)
+            let distance = (p+q)*(if dx != 0 && dy != 0 { 1.4142 } else { 1.0 })
+            let score = (if p*q == 0.0 { 0.12 } else { 1.0 })/distance
+            if !heal {
+                let error: f32 = 0.0
+                for k in 0..3u64 {
+                    let diff = px[left*4+k].to_f32()-px[right*4+k].to_f32()
+                    error += diff*diff
+                }
+                score /= 0.001+error
+            }
+            for k in 0..3u64 { rgb[k] += score*((1.0-t)*px[left*4+k].to_f32()+t*px[right*4+k].to_f32()) }
+            weight += score
+            if heal && score > best {
+                best = score
+                let j = if p>0.0 { a } else { b }
+                let u = (j%w).to_i64()*2-(i%w).to_i64()
+                let v = (j/w).to_i64()*2-(i/w).to_i64()
+                if u>0 && v>0 && u+1<w.to_i64() && v+1<(mask.len()/w).to_i64() {
+                    let d = v.to_u64()*w+u.to_u64()
+                    if mask[d] == 0 && mask[d-1] == 0 && mask[d+1] == 0 && mask[d-w] == 0 && mask[d+w] == 0 { donor = d }
+                }
+            }
+        }
+        if weight == 0.0 { continue }
+        let amount = mask[i].to_f32()/255.0*opacity
+        for k in 0..3u64 {
+            let value = rgb[k]/weight
+            if donor != i {
+                let j = donor*4+k
+                value += 0.7*(px[j].to_f32()-0.25*(px[j-4].to_f32()+px[j+4].to_f32()+px[j-w*4].to_f32()+px[j+w*4].to_f32()))
+            }
+            let orig = px[i*4+k].to_f32()
+            px[i*4+k] = std.f32.clamp(orig+amount*(value-orig),-65504.0,65504.0).to_f16()
+        }
+    }
+}
+
+priv fn needs_context(layers: Vec<Layer>) -> bool {
+    for m in layers { if m.repair() && m.enabled && !m.points.is_empty() { return true } }
+    false
+}

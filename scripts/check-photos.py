@@ -230,6 +230,10 @@ def main():
             if name == "pictures":
                 pictures(app, photos, temp, args.require_metal)
                 subprocess.run([sys.executable, ROOT / "scripts/check-exports.py", app, photos[".RAF"]], check=True)
+                # Native foreground selection needs the local Vision model.
+                if args.require_metal:
+                    subprocess.run([sys.executable, ROOT / "scripts/check-assist.py", app,
+                                    photos[".RAF"], photos[".ARW"]], check=True)
             elif name == "performance":
                 performance(app, photos, temp, args.require_metal)
             else:

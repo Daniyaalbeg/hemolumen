@@ -1,6 +1,6 @@
 namespace hemolumen
 
-pub fn Edit.calm(e: Edit, scale: f32) -> Calm { Calm { light: e.noise, color: e.color_noise, scale } }
+pub fn Edit.calm(e: Edit, scale: f32) -> Calm { Calm { learned: e.denoise, light: e.noise, color: e.color_noise, scale } }
 
 /// Geometry always precedes detail. The editor borrows its source, while a
 /// one-shot export can move an uncropped, unscaled scene straight through.
@@ -58,4 +58,24 @@ pub fn finish_frame(mut plain: Scene, mut d: Detail, reuse: Reuse, e: Edit, base
     }
     if reuse is .Release { d.quiet = Scene {} }
     draw_frame(d.fit, r, mut out)
+}
+
+/// A rectangle with `m` pixels more on every side, as far as the photo goes.
+priv fn widened(x: u64, y: u64, w: u64, h: u64, m: u64, kw: u64, kh: u64) -> (u64, u64, u64, u64) {
+    let x0 = if x > m { x - m } else { 0 }
+    let y0 = if y > m { y - m } else { 0 }
+    (x0, y0, std.num.min(x + w + m, kw) - x0, std.num.min(y + h + m, kh) - y0)
+}
+
+// Noise and sharpening use their own halos. The editor and the two
+// comparison panes must sample identical pixels at the same magnification.
+priv fn quiet_region(s: Scene, frame: Crop, c: Calm, kw: u64, kh: u64, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    let (x0,y0,cw,ch) = widened(x,y,w,h,c.margin(),kw,kh)
+    let raw = cut(s,frame,x0,y0,cw,ch)
+    calm(raw,raw.noise,c,x-x0,y-y0,w,h)
+}
+
+priv fn render_area(e: Edit, a: Assets, x: u64, y: u64, w: u64, h: u64, kw: u64, kh: u64) -> (u64,u64,u64,u64) {
+    if e.masks != 0 && needs_context(a.layers) { (0u64,0u64,kw,kh) }
+    else { glow_area(e,x,y,w,h,kw,kh) }
 }

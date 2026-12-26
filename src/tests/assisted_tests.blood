@@ -1,0 +1,125 @@
+namespace hemolumen
+
+test "bursts favour open eyes and exclude rejects without changing marks" {
+    let s = Assessment { ready: true, focus: 82, faces: 1, pattern: 0x0f0f0f0f }
+    let a = Candidate { signal: s, time: captured("2025-03-23T10:00:59"), camera: 7 }
+    let b = Candidate { signal: Assessment { focus: 90, closed: 1, ..s }, time: captured("2025-03-23T10:01:00"), camera: 7 }
+    let c = Candidate { signal: Assessment { focus: 97, ..s }, rejected: true }
+    let other = Candidate { signal: Assessment { focus: 17, pattern: 0xffffffffffffffff, ..s } }
+    let missing = Candidate { signal: Assessment {} }
+    let r = rank_photos([b,other,c,a,missing])
+    assert r[0].burst && r[0].count == 3 && r[0].group == r[3].group
+    assert r[3].best && !r[0].best && !r[2].best
+    assert r[1].count == 1 && !r[1].best && r[4].group == 0
+}
+
+test "culling uses cached analysis and ignores an abandoned result" {
+    let a = example_library()
+    for i in 0..4u64 { a.lib.data.photos[i].analysis = .Some(Assessment { ready: true, focus: 30+i.to_i32(), pattern: 0x8ff12345678 }) }
+    a.photos[3].work.flag = .Reject
+    a.photos[1].offline = true
+    cull(mut a,.Start)
+    assert a.review.missed == 0 && a.review.cursor == 4
+    cull(mut a,.Filter(1))
+    assert a.shown.len() == 1 && a.current() == .Some(2)
+    cull(mut a,.Select)
+    assert a.lib.selected.len() == 1 && a.photos[2].work.flag is .None && a.photos[3].work.flag is .Reject
+    cull(mut a,.Close)
+    review_result(mut a,0,Assessment { ready: true, focus: 99 })
+    assert a.shown.len() == 4 && signal_of(a,0).focus == 30
+}
+
+test "target gamut preserves colours outside sRGB and a neutral ramp" {
+    let lab = to_lab(-0.1,0.9,0.1)
+    assert into_gamut(lab,0)[0] > -0.001
+    for space in [1i32,2] {
+        let wide = into_gamut(lab,space)
+        assert wide[0] < -0.08 && inside(destination(wide,space))
+        let white = destination([1.0,1.0,1.0],space)
+        for v in white { assert std.f32.abs(v-1.0) < 0.00001 }
+    }
+    assert std.f32.abs(transfer_out(0.18,2)-0.4585) < 0.001
+}
+
+test "camera calibration is keyed by model and frozen in the edit" {
+    provide { std.sys.MemFs } {
+        let e = Edit { primary: [24.0,-19.0,12.0], denoise: 35.0 }
+        assert save_calibration("/","Camera A",e)
+        assert calibration("/","Camera B") is .None
+        assert calibration("/","Camera A") == .Some(e.primary)
+        let line = std.bytes.Bytes.new()
+        write_line(mut line,"photo", Work { id: 1, edit: e })
+        let .Some(saved) = read_line(line.to_str() ?? "") else { assert false; return }
+        assert saved.1.edit == e
+        let m = camera_matrix([1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0],e.primary)
+        for i in [0u64,3,6] { assert std.f32.abs(m[i]+m[i+1]+m[i+2]-1.0) < 0.00001 }
+    }
+}
+
+test "scopes and clipping use independent preview samples" {
+    let px: Vec<u8> = [0,0,0,255,255,100,12,255,55,87,54,255]
+    let p = scope_image(px,3,1)
+    assert p.px[(271*SCOPE_W)*4] > 100
+    let q = scope_image(px,3,3)
+    assert q.px[(144*SCOPE_W+280)*4] > 100
+    clipping(mut px,Warnings { highlights: true, shadows: true })
+    assert px[2] == 255 && px[4] == 255 && px[5] == 40 && px[9] == 87
+}
+
+test "sky needs a top connection and can be refined and reloaded" {
+    let p = Pic { w: 8,h: 8,px: Vec.filled<u8>(8*8*4,255) }
+    for i in 16..32u64 { p.px[i*4+1] = 0; p.px[i*4+2] = 0 }
+    let m = Layer { kind: "sky", alpha: pack_alpha(sky_alpha(p)) }
+    let stack: Vec<Layer> = [m.clone()]
+    let data = std.json.encode(stack)
+    let restored = read_masks(data)?
+    assert alpha_at(restored[0].alpha,0) == 1.0 && alpha_at(restored[0].alpha,MATTE*MATTE/2) == 0.0
+    m.points.push(Dab { x: 0.5, y: 0.1, erase: true })
+    assert ink(strokes(m,1.0),0.5,0.1) < 0.01
+    stack[0].alpha = "invalid"
+    assert (try read_masks(std.json.encode(stack))) is .Err(_)
+}
+
+test "healing and removal use clean neighbours and respect opacity" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene { w: 51,h: 51,px: Vec.filled<f16>(51*51*4,0.25) }
+        let i: u64 = (25*51+25)*4
+        s.px[i] = 0.75
+        for kind in ["heal","remove"] {
+            let r = Recipe {}
+            r.local.layers.push(Layer { kind: kind.clone(), points: [Dab { x: 0.5,y: 0.5,radius: 0.12 }] })
+            assert apply_local(s,r).px[i] == 0.25
+            r.local.layers[0].opacity = 50.0
+            assert apply_local(s,r).px[i] == 0.5 && s.px[i] == 0.75
+        }
+    }
+}
+
+test "reference matching produces monotone curves and a neutral self match" {
+    let src = Pic { w: 16,h: 16,px: Vec.filled<u8>(1024,255) }
+    for i in 0..256u64 { for k in 0..3u64 { src.px[i*4+k] = i.to_u8() } }
+    assert matched(src,src) == Curves {}
+    let target = src.clone()
+    for i in 0..256u64 { target.px[i*4] = std.num.min(i+32,255).to_u8() }
+    let m = matched(src,target)
+    assert m.line[1][2] > 54.0 && m.line[2] == STRAIGHT
+    for i in 1..5u64 { assert m.line[1][i] >= m.line[1][i-1] }
+}
+
+test "learned denoising lowers measured noise and leaves an unmeasured frame unchanged" {
+    provide { std.tasks.PoolTasks } {
+        let s = grey_noise(400,400,0.2,0.006,false)
+        let c = Calm { learned: 100.0,scale: 2.0 }
+        let t = calm(s,s.noise,c,0,0,s.w,s.h)
+        let before: f32 = 0.0
+        let after: f32 = 0.0
+        for i in 0..s.w*s.h {
+            let a = s.px[i*4+1].to_f32()-0.2
+            let b = t.px[i*4+1].to_f32()-0.2
+            before += a*a
+            after += b*b
+        }
+        assert after < before*0.65
+        assert calm(s,Noise {},c,0,0,4,4).px[0] == s.px[0]
+    }
+}

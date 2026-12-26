@@ -24,11 +24,16 @@ pub enum Kind {
     /// The current photo through every film look.
     Looks
     Contact
+    Score
+    Assist
+    Detail
     Export
     Store
 }
 
 pub struct Job {
+    operation: str = ""
+    cx: f32 = 0.5, cy: f32 = 0.5
     output: Output = Output {}
     entries: Vec<Sample> = []
     batch: u64 = 0
@@ -53,7 +58,12 @@ pub struct Job {
 /// Something finished, with the folder it was for. Another folder may be open by the time it lands.
 pub struct Sent { pub round: u64, pub done: Done }
 
+pub enum Assistance { Selection(Layer), Grade(Curves), Unavailable }
+
 pub enum Done {
+    Assisted { photo: u64, serial: u64, result: Assistance }
+    Scored { photo: u64, value: Assessment }
+    Detail { photo: u64, generation: u64, pic: Pic, edit: Edit, bounds: (f32,f32,f32,f32) }
     Contact { photo: u64, serial: u64, pics: Vec<Pic> }
     Index(Vec<Indexed>)
     Stored { batch: u64, ok: bool }
@@ -97,16 +107,17 @@ priv fn take_task(mut d: Desk) -> Task {
     if move search is .Some(s) { return .Search { path: s.0.clone(), round: s.1 } }
     for i in 0..d.wants.len() {
         // One RAW at a time: each already uses every core.
-        let heavy = d.wants[i].kind is .Half | .Full | .Looks | .Contact
+        let heavy = d.wants[i].kind is .Half | .Full | .Looks | .Contact | .Detail | .Assist
         let clash = false
-        if heavy { for b in d.busy { if b.0 is .Half | .Full | .Looks | .Contact { clash = true } } }
+        if heavy { for b in d.busy { if b.0 is .Half | .Full | .Looks | .Contact | .Detail | .Assist { clash = true } } }
+        if d.wants[i].kind is .Detail { for b in d.busy { if b.0 is .Export { clash = true } } }
         if clash { continue }
         let job = d.wants.remove(i) ?? Job { kind: .Quick, photo: 0, path: "" }
         d.busy.push((job.kind, job.photo))
         return .Do(move job)
     }
     if d.exports.len() > 0 {
-        for b in d.busy { if b.0 is .Export { return .Rest } }
+        for b in d.busy { if b.0 is .Export | .Detail { return .Rest } }
         let job = d.exports.remove(0) ?? Job { kind: .Quick, photo: 0, path: "" }
         d.busy.push((.Export, job.photo))
         return .Do(move job)
@@ -133,7 +144,7 @@ priv fn take_task(mut d: Desk) -> Task {
 }
 
 /// One worker: runs until the token channel closes.
-pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32) needs { ImageWriter, Metal, std.sys.Fs, LibRaw, Bell, std.tasks.Tasks } {
+pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32) needs { Imaging, Metal, std.sys.Fs, LibRaw, Bell, std.tasks.Tasks } {
     loop {
         try { let _ = tokens.recv()? } catch { std.sync.ChannelClosed {} => return }
         loop {

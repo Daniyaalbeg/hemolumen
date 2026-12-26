@@ -22,7 +22,7 @@ pub enum Part {
 
 pub struct Word { pub name: str, pub group: str, pub is: Part, pub about: str }
 
-pub const WORDS: [Word; 63] = [
+pub const WORDS: [Word; 67] = [
     Word { name: "exposure", group: "light", is: .Slider(0), about: "Brightness in stops: 1 is twice the light" }
     Word { name: "contrast", group: "light", is: .Slider(1), about: "Difference between light and dark, around middle grey" }
     Word { name: "highlights", group: "light", is: .Slider(2), about: "The brighter tones; below 0 brings back a bright sky" }
@@ -81,6 +81,10 @@ pub const WORDS: [Word; 63] = [
     Word { name: "sharpen-radius", group: "detail", is: .Slider(41), about: "The size of the detail to sharpen, in pixels" }
     Word { name: "sharpen-masking", group: "detail", is: .Slider(42), about: "How much to leave smooth areas, such as sky and skin, alone" }
     Word { name: "noise", group: "detail", is: .Slider(44), about: "Noise reduction, which goes by how noisy the photo is" }
+    Word { name: "primary-red", group: "calibration", is: .Slider(49), about: "Red primary" }
+    Word { name: "primary-green", group: "calibration", is: .Slider(50), about: "Green primary" }
+    Word { name: "primary-blue", group: "calibration", is: .Slider(51), about: "Blue primary" }
+    Word { name: "denoise", group: "detail", is: .Slider(52), about: "AI denoise" }
     Word { name: "color-noise", group: "detail", is: .Slider(45), about: "The same for speckles of color" }
     Word { name: "lens", group: "lens", is: .Lens, about: "as-shot corrects what the camera's JPEG had corrected, full everything the file has data for, off nothing" }
     Word { name: "turns", group: "framing", is: .Turns, about: "Quarter turns clockwise" }

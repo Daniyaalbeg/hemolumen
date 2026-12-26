@@ -85,7 +85,10 @@ priv fn mask_action(mut a: App, move action: MaskAction) {
     let n = a.styles.table.layers.len()
     if action is .Add(kind) {
         if n >= 8 { a.note = "Up to eight masks per photo"; return }
-        a.styles.table.layers.push(Layer { kind: kind.clone(), exposure: 0.5 })
+        let m = Layer { kind: kind.clone(), exposure: 0.5 }
+        if m.automatic() { start_assist(mut a,kind,""); return }
+        if m.repair() { m.exposure = 0.0; m.feather = 20.0; a.tools.overlay = false }
+        a.styles.table.layers.push(move m)
         a.tools.selected = n
         a.tools.erase = false
         a.tools.dirty = true
@@ -101,6 +104,7 @@ priv fn mask_action(mut a: App, move action: MaskAction) {
         .End => { a.tools.pen = false; a.tools.slide = .None; return }
         .Delete => { let _ = (try a.styles.table.layers.remove(k)).ok() }
         .Enable => a.styles.table.layers[k].enabled = !a.styles.table.layers[k].enabled
+        .Invert if a.styles.table.layers[k].repair() => return
         .Invert => a.styles.table.layers[k].invert = !a.styles.table.layers[k].invert
         .Set { id, value, first } => {
             if first { a.tools.slide = .Some(id) }
@@ -125,7 +129,7 @@ priv fn mask_action(mut a: App, move action: MaskAction) {
             let px = std.f32.clamp(u, 0.0, 1.0)
             let py = std.f32.clamp(v, 0.0, 1.0)
             if a.styles.table.layers[k].kind == "luminosity" { return }
-            if a.styles.table.layers[k].kind == "brush" {
+            if a.styles.table.layers[k].paintable() {
                 if a.styles.table.layers[k].points.len() >= 4096 { a.note = "Start a new brush mask"; return }
                 a.styles.table.layers[k].points.push(Dab { x: px, y: py, start: first, erase: a.tools.erase, radius: a.tools.radius / 100.0 })
             } else {

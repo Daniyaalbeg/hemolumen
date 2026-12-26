@@ -100,7 +100,7 @@ priv fn keys(a: App, mut v: ui.View<Msg>) {
     v.key(.Home, ui.Mods {}, .Go(0))
     v.key(.End, ui.Mods {}, .Go(std.u32.MAX.to_u64()))
     v.key(.Enter, ui.Mods {}, if a.cropping { .CropDone } else { .See(.Photo) })
-    v.key(.Escape, ui.Mods {}, if a.cropping { .CropCancel } else if a.tools.open { .Mask(.Toggle) } else if a.lib.reference is .Some(_) { .Browse(.Pair) } else { .See(.Grid) })
+    v.key(.Escape, ui.Mods {}, if a.cropping { .CropCancel } else if a.monitor.open { .Monitor(.Toggle) } else if a.tools.open { .Mask(.Toggle) } else if a.lib.reference is .Some(_) { .Browse(.Pair) } else { .See(.Grid) })
     if a.mode is .Photo && !a.cropping && a.lib.reference is .None { v.key(letter('m'), ui.Mods {}, .Mask(.Toggle)) }
     v.key(letter('c'), ui.Mods {}, if a.cropping { .CropDone } else { .CropOpen })
     v.key(letter('g'), ui.Mods {}, .See(.Grid))
@@ -133,8 +133,10 @@ priv fn bar(a: App, mut v: ui.View<Msg>) {
             chip(mut v, "photo", "Edit", a.mode is .Photo, .See(.Photo))
             v.spacer("s0", .Fixed(8.0), .Fixed(1.0))
             if !a.cropping && !a.shown.is_empty() && a.lib.reference is .None { chip(mut v, "presets", "Recipes", a.mode is .Photo && a.styles.show, .Presets) }
-            if a.mode is .Photo && !a.cropping && a.lib.reference is .None { chip(mut v, "masks", "Masks", a.tools.open, .Mask(.Toggle)) }
-            if a.w >= 1150.0 || a.note == "" && a.exporting == 0 {
+            if a.mode is .Photo && !a.cropping && a.lib.reference is .None { chip(mut v, "masks", "Masks", a.tools.open, .Mask(.Toggle))
+                chip(mut v, "colour", "Colour", a.monitor.open, .Monitor(.Toggle))
+            }
+            if (a.w >= 1250.0 || a.mode is .Grid) && a.note == "" && a.exporting == 0 {
                 words(mut v, "folder", shortened(a.folder, if a.w < 1150.0 { 12 } else { 24 }), 12.0, ui.FACE_MEDIUM, INK)
             }
             let count = if a.shown.is_empty() { "0" } else { "${a.at + 1} of ${a.shown.len()}" }
@@ -218,8 +220,8 @@ priv fn cell(a: App, mut v: ui.View<Msg>, k: u64, w: f32, h: f32, named: bool) {
                 v.row("cap", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
                     dot(mut v, mark)
                     let stars = a.lib.data.photos[a.photos[i].slot].stars
-                    words(mut v, "name", shortened(a.photos[i].name, if stars > 0 { 14 } else { 23 }), 10.5, ui.FACE_REGULAR, if here { INK } else { SOFT })
-                    if stars > 0 { words(mut v, "rating", star_text(stars), 10.5, ui.FACE_REGULAR, 0xefc078) }
+                    words(mut v, "name", if a.review.open { cull_label(a, i) } else { shortened(a.photos[i].name, if stars > 0 { 14 } else { 23 }) }, 10.5, ui.FACE_REGULAR, if here { INK } else { SOFT })
+                    if stars > 0 && !a.review.open { words(mut v, "rating", star_text(stars), 10.5, ui.FACE_REGULAR, 0xefc078) }
                 }
             }
         }
@@ -379,7 +381,7 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
     }
     let e = a.edit()
     // Two names, so that each keeps its own place: the crop tools always start in view.
-    v.scroll(if a.cropping { "crop-panel" } else if a.styles.show { "saved-panel" } else { "panel" }, ui.Box { w: .Fixed(PANEL), h: .Fill, gap: 16.0, style: st }) { mut v =>
+    v.scroll(if a.cropping { "crop-panel" } else if a.styles.show { "saved-panel" } else if a.monitor.open { "monitor" } else if a.tools.open { "local-panel" } else { "panel" }, ui.Box { w: .Fixed(PANEL), h: .Fill, gap: 16.0, style: st }) { mut v =>
         v.col("top", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
             let round = v.style(ui.Style { radius: 6.0, bg: tone(0x181818) })
             if a.histo.is_none() { v.rect("histo", ui.Box { w: .Fixed(INSIDE), h: .Fixed(70.0), style: round }) }
@@ -395,6 +397,7 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
             tool(mut v, "reset", "Reset", false, if a.cropping { .CropReset } else { .Reset })
         }
         if a.cropping { crop_panel(a, e, mut v); return }
+        if a.monitor.open { monitor_panel(a, mut v); return }
         if a.tools.open { mask_panel(a, mut v); return }
         if a.styles.show { style_panel(a, mut v); return }
         films(a, e, mut v)
@@ -419,6 +422,7 @@ priv fn panel(a: App, mut v: ui.View<Msg>) {
         }
         section(mut v, "detail", "Detail") { mut v =>
             for id in 40..43u64 { slider(a, e, mut v, id) }
+            slider(a,e,mut v,52)
             for id in 44..46u64 { slider(a, e, mut v, id) }
             if !a.zoomed { words(mut v, "hint", "Press Z to zoom in and judge these.", 11.0, ui.FACE_REGULAR, FAINT) }
         }

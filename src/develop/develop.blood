@@ -49,6 +49,8 @@ pub struct Edit {
     /// How much noise to take out of the brightness and out of the colour. Both go by how noisy the
     /// photo turns out to be, so they do nothing to a clean one.
     pub noise: f32 = 40.0
+    pub primary: [f32;3] = [0.0,0.0,0.0]
+    pub denoise: f32 = 0.0
     pub color_noise: f32 = 50.0
     /// Which lens faults to correct.
     pub lens: Fix = .Camera
@@ -81,7 +83,7 @@ pub struct Recipe {
     luma: [f32; 3] = [0.2627, 0.6780, 0.0593]
     /// Linear light to a position along the cube's edge.
     tone: Vec<f32> = []
-    /// Four numbers a corner: sRGB from 0 to 255, then 255.
+    /// Four numbers a corner: output RGB from 0 to 255, then 255.
     cube: Vec<f32> = []
     bloom: f32 = 0.0
     halation: f32 = 0.0
@@ -129,6 +131,11 @@ pub fn recipe(e: Edit, cam: [f32; 9], scene_white: f32, base: f32) -> Recipe nee
 // The inverse tone curve for RGB8 was applied channel by channel in sRGB. Reapply
 // it in those same primaries or saturated colours change even with a neutral grade.
 priv fn color_recipe(e: Edit, cam: [f32; 9], scene_white: f32, base: f32, srgb: bool) -> Recipe needs { std.tasks.Tasks } {
+    target_recipe(e,cam,scene_white,base,srgb,0)
+}
+
+priv fn target_recipe(e: Edit, cam: [f32;9], scene_white: f32, base: f32, srgb: bool, profile: i32) -> Recipe needs { std.tasks.Tasks } {
+    let calibrated = camera_matrix(cam,e.primary)
     let own = LOOKS[std.num.min(e.look, LOOKS.len() - 1)].grain * e.strength * 0.01
     let r = Recipe { bloom: e.bloom, halation: e.halation, grain_size: e.grain_size, grain: std.f32.min(e.grain + own, 100.0), vignette: e.vignette }
     if srgb { r.luma = [0.2126, 0.7152, 0.0722] }
@@ -142,8 +149,8 @@ priv fn color_recipe(e: Edit, cam: [f32; 9], scene_white: f32, base: f32, srgb: 
     for c in 0..3u64 {
         for a in 0..3u64 {
             let sum: f32 = 0.0
-            if srgb { sum = cam[a * 3 + c] }
-            else { for b in 0..3u64 { sum += TO_2020[a * 3 + b] * cam[b * 3 + c] } }
+            if srgb { sum = calibrated[a * 3 + c] }
+            else { for b in 0..3u64 { sum += TO_2020[a * 3 + b] * calibrated[b * 3 + c] } }
             r.m[c * 4 + a] = sum * k[c]
         }
     }
@@ -154,7 +161,7 @@ priv fn color_recipe(e: Edit, cam: [f32; 9], scene_white: f32, base: f32, srgb: 
         let x = std.f32.from_bits(FLOOR_BITS + (i.to_u32() << 14)) - FLOOR
         r.tone.push(encode(film(bend(e, x), white, SLOPE)) * edge)
     }
-    r.cube = cube(e, SIDE, srgb)
+    r.cube = cube(e, SIDE, srgb,profile)
     r
 }
 
@@ -184,15 +191,16 @@ priv fn from_lab(c: Lab) -> [f32; 3] {
     [4.0767417 * l3 - 3.3077116 * m3 + 0.2309699 * s3, -1.2684380 * l3 + 2.6097574 * m3 - 0.3413194 * s3, -0.0041961 * l3 - 0.7034186 * m3 + 1.7076147 * s3]
 }
 
-/// Pull a colour toward grey of the same lightness until sRGB can show it.
-priv fn into_gamut(c: Lab) -> [f32; 3] {
+/// Pull a colour toward grey of the same lightness until the output space can show it.
+/// Return extended linear sRGB so film channel weights retain their meaning.
+priv fn into_gamut(c: Lab, profile: i32) -> [f32; 3] {
     let full = from_lab(c)
-    if inside(full) { return full }
+    if inside(destination(full,profile)) { return full }
     let lo: f32 = 0.0
     let hi: f32 = 1.0
     for _ in 0..9u64 {
         let k = (lo + hi) * 0.5
-        if inside(from_lab(Lab { l: c.l, a: c.a * k, b: c.b * k })) { lo = k } else { hi = k }
+        if inside(destination(from_lab(Lab { l: c.l, a: c.a * k, b: c.b * k }),profile)) { lo = k } else { hi = k }
     }
     from_lab(Lab { l: c.l, a: c.a * lo, b: c.b * lo })
 }
@@ -207,7 +215,7 @@ priv fn s_curve(x: f32, k: f32) -> f32 {
     if k >= 0.0 { t + (bent - t) * k } else { t + (0.5 + (t - 0.5) * 0.72 - t) * (- k) }
 }
 
-priv fn cube(e: Edit, side: u64, srgb: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+priv fn cube(e: Edit, side: u64, srgb: bool, profile: i32) -> Vec<f32> needs { std.tasks.Tasks } {
     let look = LOOKS[std.num.min(e.look, LOOKS.len() - 1)]
     let n = side
     let out = Vec.filled<f32>(n * n * n * 4, 255.0)
@@ -217,10 +225,10 @@ priv fn cube(e: Edit, side: u64, srgb: bool) -> Vec<f32> needs { std.tasks.Tasks
     std.tasks.par_for_chunks_mut(mut out, n * n * 4) { bi, mut plane =>
         for gi in 0..n {
             for ri in 0..n {
-                let c = grade(e, look, steps[ri], steps[gi], steps[bi], srgb)
+                let c = destination(grade(e, look, steps[ri], steps[gi], steps[bi], srgb, profile), profile)
                 let at = (gi * n + ri) * 4
                 let display: [f32; 3] = [0.0, 0.0, 0.0]
-                for k in 0..3u64 { display[k] = encode(std.f32.clamp(c[k], 0.0, 1.0)) }
+                for k in 0..3u64 { display[k] = transfer_out(std.f32.clamp(c[k], 0.0, 1.0), profile) }
                 if look.calibration { calibrate(mut display, look, e.strength * 0.01) }
                 for k in 0..3u64 { plane[at + k] = (if curved { mapped(e.curves, k, display[k]) } else { display[k] }) * 255.0 }
             }
@@ -230,7 +238,7 @@ priv fn cube(e: Edit, side: u64, srgb: bool) -> Vec<f32> needs { std.tasks.Tasks
 }
 
 /// Every colour decision, for one colour. Camera scenes arrive in linear Rec. 2020.
-priv fn grade(e: Edit, look: Look, r0: f32, g0: f32, b0: f32, srgb: bool) -> [f32; 3] {
+priv fn grade(e: Edit, look: Look, r0: f32, g0: f32, b0: f32, srgb: bool, profile: i32) -> [f32; 3] {
     let c = if srgb { to_lab(r0, g0, b0) } else {
         let r = FROM_2020[0] * r0 + FROM_2020[1] * g0 + FROM_2020[2] * b0
         let g = FROM_2020[3] * r0 + FROM_2020[4] * g0 + FROM_2020[5] * b0
@@ -269,15 +277,15 @@ priv fn grade(e: Edit, look: Look, r0: f32, g0: f32, b0: f32, srgb: bool) -> [f3
             c.l += w.light * 0.0014 * hold
         }
     }
-    let plain = into_gamut(Lab { l: std.f32.clamp(c.l, 0.0, 1.0), a: c.a, b: c.b })
+    let plain = into_gamut(Lab { l: std.f32.clamp(c.l, 0.0, 1.0), a: c.a, b: c.b }, profile)
     let k = std.f32.clamp(e.strength * 0.01, 0.0, 1.0)
     if e.look == 0 || k == 0.0 { return plain }
-    let filmed = through(look, c, plain)
+    let filmed = through(look, c, plain,profile)
     [plain[0] + (filmed[0] - plain[0]) * k, plain[1] + (filmed[1] - plain[1]) * k, plain[2] + (filmed[2] - plain[2]) * k]
 }
 
 /// Print a colour through a film look.
-priv fn through(look: Look, c0: Lab, plain: [f32; 3]) -> [f32; 3] {
+priv fn through(look: Look, c0: Lab, plain: [f32; 3], profile: i32) -> [f32; 3] {
     let c = c0
     if look.mono {
         let y = std.f32.max(look.mix[0] * plain[0] + look.mix[1] * plain[1] + look.mix[2] * plain[2], 0.0)
@@ -288,7 +296,7 @@ priv fn through(look: Look, c0: Lab, plain: [f32; 3]) -> [f32; 3] {
     let l = s_curve(l0, look.contrast)
     if look.shoulder > 0.0 { l = l - look.shoulder * 0.16 * smooth(0.62, 1.0, l0) * (1.0 - 0.75 * smooth(0.93, 1.0, l0)) }
     l = look.fade * 4.0 + l * (1.0 - look.fade * 4.0)
-    if look.mono { return into_gamut(Lab { l, a: 0.0, b: 0.0 }) }
+    if look.mono { return into_gamut(Lab { l, a: 0.0, b: 0.0 }, profile) }
     let chroma = std.f32.sqrt(c.a * c.a + c.b * c.b)
     let a = c.a
     let b = c.b
@@ -309,7 +317,7 @@ priv fn through(look: Look, c0: Lab, plain: [f32; 3]) -> [f32; 3] {
     let top = smooth(0.45, 0.90, l) * (1.0 - smooth(0.965, 1.0, l0))
     a += look.shadow[0] * low + look.high[0] * top
     b += look.shadow[1] * low + look.high[1] * top
-    into_gamut(Lab { l: std.f32.clamp(l, 0.0, 1.0), a, b })
+    into_gamut(Lab { l: std.f32.clamp(l, 0.0, 1.0), a, b }, profile)
 }
 
 // ---- Pixels ----

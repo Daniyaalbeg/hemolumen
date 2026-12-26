@@ -71,6 +71,9 @@ priv fn finished(d: Done) -> Option<(Kind, u64)> {
     match d {
         .Pic { kind, photo, .. } => .Some((kind, photo))
         .Developed { photo, full, .. } => .Some((if full { Kind.Full } else { Kind.Half }, photo))
+        .Assisted { photo, .. } => .Some((Kind.Assist,photo))
+        .Scored { photo, .. } => .Some((Kind.Score, photo))
+        .Detail { photo, .. } => .Some((Kind.Detail, photo))
         .Contact { photo, .. } => .Some((Kind.Contact, photo))
         .Looks { photo, .. } => .Some((Kind.Looks, photo))
         .Failed { kind, photo, .. } => .Some((kind, photo))
@@ -115,6 +118,18 @@ priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<
         return
     }
     match move done {
+        .Assisted { photo, serial, result } => finish_assist(mut a,photo,serial,move result)
+        .Scored { photo, value } => review_result(mut a,photo,value)
+        .Detail { photo, generation, pic, edit, bounds } => {
+            if a.review.center is .None || generation != a.review.generation || edit != a.photos[photo].work.edit { return }
+            let j: u64 = if a.lib.reference == .Some(photo) { 0 } else if a.current() == .Some(photo) { 1 } else { return }
+            a.lib.pair[j] = sh.replace_image(a.lib.pair[j],pic.px,pic.w,pic.h)
+            a.lib.sizes[j] = pic.w.to_f32()/pic.h.to_f32()
+            a.review.widths[j] = pic.w.to_f32()/a.scale
+            a.review.bounds[j] = bounds
+            a.review.detail[j] = photo
+            a.fresh = true
+        }
         .Contact { photo, serial, pics } => {
             if a.styles.sheet.open && serial == a.styles.sheet.serial && a.current() == .Some(photo) {
                 if pics.len() != a.styles.sheet.entries.len() { a.styles.sheet.failed = true; a.fresh = true }
@@ -202,6 +217,8 @@ priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<
         .Failed { kind, photo, missing } => {
             a.fresh = true
             match kind {
+                .Detail => { cull(mut a,.Fit); a.note = "Could not develop full resolution" }
+                .Score => review_result(mut a,photo,Assessment {})
                 .Quick => { let _ = e.no_quick.insert(photo) }
                 _ if missing && photo < a.photos.len() => {
                     a.photos[photo].offline = true

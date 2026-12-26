@@ -150,7 +150,7 @@ pub struct Param { pub id: u64, pub key: str, pub name: str, pub low: f32 = -100
 /// The straightening slider.
 pub const ANGLE: u64 = 43
 
-pub const PARAMS: [Param; 49] = [
+pub const PARAMS: [Param; 53] = [
     Param { id: 0, key: "exposure", name: "Exposure", low: -5.0, high: 5.0, decimals: 2 }
     Param { id: 1, key: "contrast", name: "Contrast" }
     Param { id: 2, key: "highlights", name: "Highlights" }
@@ -200,6 +200,10 @@ pub const PARAMS: [Param; 49] = [
     Param { id: 46, key: "bloom", name: "Bloom", low: 0.0 }
     Param { id: 47, key: "halation", name: "Halation", low: 0.0 }
     Param { id: 48, key: "grain-size", name: "Grain size", low: 1.0, high: 5.0, usual: 1.5, decimals: 1 }
+    Param { id: 49, key: "primary-red", name: "Red primary" }
+    Param { id: 50, key: "primary-green", name: "Green primary" }
+    Param { id: 51, key: "primary-blue", name: "Blue primary" }
+    Param { id: 52, key: "denoise", name: "AI denoise", low: 0.0 }
 ]
 
 pub fn param(e: Edit, id: u64) -> f32 {
@@ -219,6 +223,10 @@ pub fn param(e: Edit, id: u64) -> f32 {
         46 => e.bloom
         47 => e.halation
         48 => e.grain_size
+        49 => e.primary[0]
+        50 => e.primary[1]
+        51 => e.primary[2]
+        52 => e.denoise
         _ => 0.0
     }
 }
@@ -252,6 +260,10 @@ pub fn set_param(mut e: Edit, id: u64, to: f32) {
         45 => e.color_noise = v
         46 => e.bloom = v
         47 => e.halation = v
+        49 => e.primary[0] = v
+        50 => e.primary[1] = v
+        51 => e.primary[2] = v
+        52 => e.denoise = v
         48 => e.grain_size = v
         _ => ()
     }

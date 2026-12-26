@@ -18,6 +18,8 @@ Agents have a guide of their own, [SKILL.md](../skills/hemolumen/SKILL.md), whic
 | `library [QUERY...]` | Search the saved index across drives, including disconnected folders. Supports `--stars N`, `--collection NAME`, `--from` and `--limit` |
 | `presets [PHOTO]` | List, save, star, share or import recipes and 3D LUTs |
 | `list [FOLDER\|PHOTO...]` | Paths, dates, camera, ISO, marks and settings. 200 at a time unless `--limit` says otherwise |
+| `cull FOLDER` | Group bursts and near-duplicates, estimate focus and blinks, and suggest keepers |
+| `calibrate PHOTO` | Store the current primary adjustments for this camera model |
 | `info PHOTO...` | The same with lens, size and brightness, which takes developing it |
 | `render PHOTO [NAME=VALUE...]` | A JPEG to look at. Settings given here are tried out, not saved |
 | `sheet [FOLDER\|PHOTO...] [NAME=VALUE...]` | Many photos on one numbered JPEG. Use `--looks` or `--recipes` to compare styles on a single RAW |
@@ -77,6 +79,34 @@ and pixel size. The JSON result gives each tile's number, recipe name and settin
 `sheet PHOTO --looks` compares Natural and the 20 built-in looks.
 The original numeric IDs 0–15 still work. IDs 16–20 are Portra 400, Gold 200, Ektar 100, 800T and 50D.
 
+### Culling and colour
+
+`hemolumen cull FOLDER --json` returns a read-only analysis. For each analysed
+photo, `group` and `count` identify similar frames in this run. `burst` means
+there was also a close capture-time match. `focus` runs from 0 to 100. `faces`
+is −1 if Vision was unavailable. `closed` counts possible blinks, `soft` flags
+low sharpness and `score` includes a blink penalty. A reject never receives
+`best`. Review the suggested frames before changing marks.
+
+```sh
+hemolumen render A.RAF --scope parade
+hemolumen render A.RAF --scope waveform
+hemolumen render A.RAF --scope vectorscope
+hemolumen render A.RAF --clip
+hemolumen render A.RAF --profile p3 --proof paper.icc
+hemolumen set A.RAF primary-red=10 primary-blue=-4
+hemolumen calibrate A.RAF
+hemolumen set B.RAF --calibration
+hemolumen set B.RAF --match reference.jpg
+hemolumen render B.RAF --at 0.4,0.4 denoise=70
+```
+
+Scopes sample the selected output space. The proof is an sRGB preview.
+Clipping warnings apply after proofing. Matching sets the RGB curves and
+resets the master curve. It accepts a neutral RAW reference or an image
+readable by ImageIO. Apply the match as a separate edit. The denoise value
+blends the learned wavelet filter from 0 to 100 on RAWs with measured noise.
+
 ### Local masks
 
 ```sh
@@ -88,13 +118,20 @@ hemolumen render A.RAF
 hemolumen set A.RAF --masks original.json
 ```
 
+Use `hemolumen set A.RAF --auto subject` to append a foreground mask.
+Choose `background` for its complement or `sky` for daylight connected to
+the upper edge. The initial exposure change is +0.5 EV for subject and
+background and −0.5 EV for sky. Preserve the opaque `alpha` string when
+editing these masks. Use `points` for additions and erasures. Repair masks
+take points, feather and opacity. Inversion is disabled for repairs.
+
 `set --masks` replaces the entire stack. `[]` clears it. The maximum is eight layers.
 `masks PHOTO --json` wraps the array in the usual response object under `masks`.
 All positions refer to the upright original before rotation and cropping.
 
 | Field | Range and meaning |
 | --- | --- |
-| `kind` | `brush`, `linear`, `radial` or `luminosity` |
+| `kind` | `brush`, `linear`, `radial`, `luminosity`, `subject`, `sky`, `background`, `heal` or `remove` |
 | `enabled`, `invert` | Boolean switches, initially true and false respectively |
 | `x`, `y`, `end_x`, `end_y` | 0–1, top left origin. Linear start and end, or ellipse centre and bounding corner |
 | `low`, `high` | 0–100 brightness range, low first |
@@ -113,8 +150,8 @@ hemolumen export A.RAF --to phone --format heif --quality 90
 
 `--format` accepts `jpeg` (default), `tiff`, `png` or `heif`. TIFF and PNG retain
 16-bit precision. JPEG and HEIF accept `--quality` from 1 to 100, default 93.
-`--profile` accepts `srgb` (default), `p3` or `adobe-rgb`. The profile conversion
-starts with rendered sRGB colours. `--metadata` includes available camera and
+`--profile` accepts `srgb` (default), `p3` or `adobe-rgb`. The renderer maps
+colours into that gamut before encoding and embeds its profile. `--metadata` includes available camera and
 exposure fields and excludes GPS. Existing filenames get numeric suffixes.
 
 ## Settings

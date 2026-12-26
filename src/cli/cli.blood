@@ -7,21 +7,23 @@ namespace hemolumen.cli
 // 1 when it wasn't, 2 when the command itself made no sense, and 3 when it needs the window and that
 // isn't open.
 
-pub bundle Hands = { hemolumen.ImageWriter, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.tasks.Tasks, hemolumen.LibRaw }
+pub bundle Hands = { hemolumen.Imaging, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.tasks.Tasks, hemolumen.LibRaw }
 
 priv const VERSION: str = "0.1.0"
 
 priv struct Command { name: str, args: str, about: str, options: str = "", more: str = "" }
 
-priv const COMMANDS: [Command; 21] = [
+priv const COMMANDS: [Command; 23] = [
+    Command { name: "calibrate", args: "PHOTO", about: "Save the current primary adjustments for this camera model" }
+    Command { name: "cull", args: "PHOTO|FOLDER...", about: "Rank bursts and similar photos by focus and estimated blinks without changing flags" }
     Command { name: "masks", args: "PHOTO", about: "Print the local adjustment layers as JSON", more: "Save this array to a file and apply it with set --masks FILE." }
     Command { name: "library", args: "[QUERY...]", about: "Search the saved photo library, including offline drives", options: "stars collection from limit", more: "Combine filename, camera:sony, lens:35mm, date:2024-08, iso:200 and iso>=800. Quote terms containing > or <." }
     Command { name: "presets", args: "[PHOTO]", about: "List, save, star or share recipes and LUTs", options: "save import favorite unfavorite share output force favorites", more: "Use --save NAME PHOTO to save its current grade, --import FILE for a .cube or .hrecipe, or --share NAME -o FILE.hrecipe. Use --favorite NAME and --unfavorite NAME to change stars." }
     Command { name: "list", args: "[FOLDER|PHOTO...]", about: "Photos with their marks and settings", options: "picks rejects unmarked edited unedited from limit", more: "Without a folder this is the one open in the window, or the last one that was. It stops at 200 photos unless --limit says otherwise; --limit 0 is all of them." }
     Command { name: "info", args: "PHOTO...", about: "Everything about a photo: camera, lens, settings, and how bright it comes out", options: "picks rejects unmarked edited unedited from limit" }
-    Command { name: "render", args: "PHOTO [NAME=VALUE...]", about: "Make a JPEG of a photo to look at, and say how bright it is", options: "output force size before at preset", more: "It shows the photo as the window and an export would. Settings given here are tried out on top of the photo's own, not saved; with --before, on top of none. The file goes to a temporary folder unless -o says where." }
+    Command { name: "render", args: "PHOTO [NAME=VALUE...]", about: "Make a JPEG of a photo to look at, and say how bright it is", options: "output force size before at preset scope proof profile clip", more: "It shows the photo as the window and an export would. Settings given here are tried out on top of the photo's own, not saved; with --before, on top of none. The file goes to a temporary folder unless -o says where." }
     Command { name: "sheet", args: "[FOLDER|PHOTO...] [NAME=VALUE...]", about: "Many photos on one numbered JPEG", options: "picks rejects unmarked edited unedited from limit output force columns cell looks recipes favorites preset", more: "Preview settings without saving them. Use --looks for Natural and the 20 film looks, or --recipes to compare your grades on a single RAW. Photo and recipe sheets default to 24 cells. Use --from to skip cells." }
-    Command { name: "set", args: "PHOTO... [NAME=VALUE...]", about: "Change settings", options: "picks rejects unmarked edited unedited dry-run preset masks", more: "NAME+=VALUE and NAME-=VALUE add and subtract, and NAME=default puts one back. Run `hemolumen settings` for the names. Several settings are one change: all of them or none." }
+    Command { name: "set", args: "PHOTO... [NAME=VALUE...]", about: "Change settings", options: "picks rejects unmarked edited unedited dry-run preset masks auto match calibration", more: "NAME+=VALUE and NAME-=VALUE add and subtract, and NAME=default puts one back. Run `hemolumen settings` for the names. Several settings are one change: all of them or none." }
     Command { name: "reset", args: "PHOTO...", about: "Put every setting back, except turns", options: "picks rejects unmarked edited unedited dry-run" }
     Command { name: "copy", args: "FROM TO...", about: "Give photos the settings of another", options: "picks rejects unmarked edited unedited dry-run with-crop", more: "Masks stay with each photo. Use --with-crop to copy crop and turns." }
     Command { name: "pick", args: "PHOTO...", about: "Mark as picked", options: "unmarked edited unedited dry-run" }
@@ -39,10 +41,16 @@ priv const COMMANDS: [Command; 21] = [
 
 priv struct Option1 { name: str, value: str = "", about: str }
 
-priv const OPTIONS: [Option1; 35] = [
+priv const OPTIONS: [Option1; 41] = [
     Option1 { name: "format", value: "TYPE", about: "jpeg (default), tiff, png or heif" }
     Option1 { name: "profile", value: "SPACE", about: "srgb (default), p3 or adobe-rgb" }
     Option1 { name: "metadata", about: "Include camera and exposure EXIF without GPS" }
+    Option1 { name: "auto", value: "REGION", about: "Append a subject, background or sky selection to one photo" }
+    Option1 { name: "match", value: "FILE", about: "Match RGB curves to a reference image" }
+    Option1 { name: "calibration", about: "Apply the saved primary calibration for this model" }
+    Option1 { name: "scope", value: "KIND", about: "Render a parade, waveform or vectorscope" }
+    Option1 { name: "proof", value: "ICC", about: "Soft proof through a printer and paper profile" }
+    Option1 { name: "clip", about: "Show clipped highlights and shadows on the preview" }
     Option1 { name: "masks", value: "FILE", about: "Replace local adjustments with a JSON array (empty array clears)" }
     Option1 { name: "save", value: "NAME", about: "Save the photo's grade, without crop or rotation" }
     Option1 { name: "import", value: "FILE", about: "Add a .cube or .hrecipe" }
@@ -552,9 +560,12 @@ priv fn act(args: Vec<str>) needs { hemolumen.Metal, Hands } fails { hemolumen.R
         l.preset = preset.line.clone()
         l.lut = preset.lut
     }
+    if l.has("auto") || l.has("match") || l.has("calibration") { automatic_options(mut l,home)? }
     if l.has("masks") { l.masks = .Some(import_layers(l, home)?) }
     match l.verb {
         "masks" => print_layers(l, home)?
+        "calibrate" => save_camera(l,home)?
+        "cull" => do_cull(l, home)?
         "library" => do_library(l, home)?
         "presets" => do_presets(l, home)?
         "list" => do_list(l, home)?

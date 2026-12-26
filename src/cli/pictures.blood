@@ -13,8 +13,8 @@ priv fn numbers_text(n: hemolumen.Numbers) -> str {
 }
 
 /// Develop a photo, or say why not.
-priv fn develop(path: str, e: hemolumen.Edit, side: u64, aim: hemolumen.Aim) -> hemolumen.Still needs { hemolumen.Metal, std.sys.Fs, std.sys.Env, hemolumen.LibRaw, std.tasks.Tasks } fails { hemolumen.Refusal } {
-    try { hemolumen.still(path, e, side, aim, .Blood)? } catch {
+priv fn develop(path: str, e: hemolumen.Edit, side: u64, aim: hemolumen.Aim, profile: i32 = 0) -> hemolumen.Still needs { hemolumen.Metal, std.sys.Fs, std.sys.Env, hemolumen.LibRaw, std.tasks.Tasks } fails { hemolumen.Refusal } {
+    try { hemolumen.still(path, e, side, aim, .Blood, profile)? } catch {
         hemolumen.Unreadable { .. } if hemolumen.raw_suffix(path) => fail hemolumen.Refusal { code: "unreadable", message: "Unrecognized .raw image at $path. For packed 8-bit RGB, put WIDTH HEIGHT in a matching .size file." }
         std.sys.IoError { .. } | hemolumen.Unreadable { .. } => fail hemolumen.Refusal { code: "unreadable", message: "$path can't be developed." }
     }
@@ -117,8 +117,11 @@ priv fn do_render(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { h
     let what = std.bytes.Bytes.new()
     hemolumen.write_line(mut what, f.path, w)
     what.push_str("$side ${l.value("at")}")
+    what.push_str(" ${l.value("profile")} ${l.value("scope")} ${l.value("proof")} ${l.has("clip")}")
     let to = picture_place(l, stem_of(f.path), what.to_str() ?? "")?
-    let s = develop(f.path, w.edit, side, aim)?
+    let space = output_options(l,side)?.profile
+    let s = develop(f.path, w.edit, side, aim, space)?
+    monitor_preview(l,mut s.pic,space)?
     put_picture(s.pic, to, 92)?
     let n = hemolumen.numbers_of(s.pic)
     if l.has("json") {

@@ -1,6 +1,6 @@
 /// Hemolumen: a fast RAW photo editor. Blood owns the app, the colour pipeline and the
-/// preview reader. `native/libraw_shim.c` is a thin wrapper over LibRaw, the one
-/// external library, which unpacks sensor data.
+/// preview reader. `native/libraw_shim.c` is a thin wrapper over LibRaw.
+/// Little CMS handles print proofing, and Vision provides local image analysis.
 Package {
     name: "hemolumen"
     version: "0.1.0"
@@ -22,10 +22,10 @@ Package {
     ffi: Ffi {
         symbols: ["lm_*"]
         macos: Link {
-            c_sources: ["native/libraw_shim.c", "native/raf.c", "native/metal.m", "native/export.m"]
+            c_sources: ["native/libraw_shim.c", "native/raf.c", "native/metal.m", "native/export.m", "native/vision.m", "native/proof.m"]
             c_flags: ["-O3", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
-            frameworks: ["Foundation", "Metal", "ImageIO", "CoreGraphics"]
-            libs: ["raw_r"]
+            frameworks: ["Foundation", "Metal", "ImageIO", "CoreGraphics", "Vision", "CoreImage", "CoreVideo"]
+            libs: ["raw_r", "lcms2"]
             ld_flags: ["-L/opt/homebrew/lib"]
         }
     }

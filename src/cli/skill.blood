@@ -114,6 +114,11 @@ hemolumen sheet A.ARW B.ARW C.ARW D.ARW     # do they belong together? Compare t
 
 ## Culling
 
+Use `hemolumen cull FOLDER --json` for a read-only pass. Compare group, count,
+burst, focus (0–100), closed, soft, score and best. A face count of -1 means
+face analysis was unavailable. Skip unanalysed frames. Focus and blinks are
+estimates. Check important choices with `render --at` before recommending them.
+
 ```sh
 hemolumen pick A.ARW C.ARW
 hemolumen reject B.ARW          # only a mark: the file stays where it is
@@ -122,7 +127,25 @@ hemolumen list ~/Pictures/trip --picks
 
 Marks are the person's own choice. Suggest them, and only make them when asked to.
 
+## Colour and matching
+
+Inspect `render PHOTO --scope parade`, `--scope waveform` or `--scope vectorscope`.
+Use `render PHOTO --clip` to inspect clipped highlights in red and shadows in blue.
+Preview an output space and paper with `render PHOTO --profile p3 --proof PAPER.icc`.
+The JPEG preview uses sRGB. The export keeps its selected colour space.
+`set PHOTO --match REFERENCE.jpg` replaces the RGB and master curves in one edit.
+Try `render PHOTO denoise=65 --at 0.5,0.5` for learned RAW noise reduction.
+Use primary-red, primary-green and primary-blue for sensor calibration.
+`calibrate PHOTO` replaces this camera model’s saved calibration. Apply it to
+a single photo with `set PHOTO --calibration`.
+
 ## Local adjustments
+
+Append a selection with `set PHOTO --auto subject`, `--auto background` or
+`--auto sky`. The initial exposure change is +0.5 EV for subject and background
+and −0.5 EV for sky. Preserve the returned alpha string when adjusting these layers.
+For repair brushes, use kind heal for blemishes or remove for local inpainting.
+Use the same points and opacity as a brush, without inversion.
 
 Use `hemolumen masks PHOTO` to read the JSON array of local layers. Save it before
 replacing it. Use `hemolumen set PHOTO --masks layers.json --dry-run`, then apply without
@@ -130,7 +153,7 @@ replacing it. Use `hemolumen set PHOTO --masks layers.json --dry-run`, then appl
 keeps its masks when applying a preset or copying another grade.
 
 For a centre lift, start with `[{\"kind\":\"radial\",\"exposure\":0.5}]`. Other kinds
-are brush, linear and luminosity. Positions x, y, end_x and end_y range from 0 to 1
+include brush, linear and luminosity. Positions x, y, end_x and end_y range from 0 to 1
 on the upright original before edits. Brush points take x, y, radius, start and erase.
 Luminosity uses low and high from 0 to 100. Each layer accepts exposure in stops
 from -4 to 4, warmth and saturation from -100 to 100, feather and opacity from 0 to 100,

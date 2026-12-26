@@ -15,7 +15,8 @@ like. *Hemo* is blood, and a *lumen* is both a unit of light and the inside of a
   collect a selection and compare two shots side by side. Save previews before unplugging a drive.
 - **Recipes.** Import 3D `.cube` LUTs, save and share grades, star favourites and apply a grade
   to a selection or a whole shoot.
-- **Color grading.** Light, white balance, RGB curves, an 8-color mixer and three grading wheels.
+- **Colour grading.** Light, white balance, reference matching, RGB curves, an eight-colour mixer
+  and three grading wheels. Check results with scopes, clipping warnings and ICC soft proofing.
 - **20 film looks** inspired by Fujifilm simulations, Kodak and CineStill. Compare them on a contact sheet, adjust
   the strength and add bloom, halation, grain or a vignette.
 - **Crop and straighten**, freely or to a set shape.
@@ -23,9 +24,12 @@ like. *Hemo* is blood, and a *lumen* is both a unit of light and the inside of a
 - **Lens correction** for Sony and Canon: distortion, dark corners and color fringes, from the numbers
   the camera stores in the file.
 - **Sharpening** that can leave skies and skin alone.
-- **Local adjustments.** Paint a brush, drag a gradient or isolate a brightness range.
-- **Culling and export.** Pick or reject, then export one photo, a selection or every pick
-  as JPEG, 16-bit TIFF, 16-bit PNG or HEIF.
+- **Local adjustments.** Select a subject, sky or background, refine a mask with a brush, drag
+  a gradient, isolate a brightness range, heal a blemish or paint over a distraction.
+- **Culling.** Group bursts and similar shots, review sharpness and possible blinks, and compare
+  the same area of two images at 100%.
+- **Export.** Save one photo, a selection or every pick as JPEG, 16-bit TIFF, 16-bit PNG or HEIF
+  in sRGB, Display P3 or Adobe RGB.
 - **Works for agents too.** Use `hemolumen` to search, preview, grade and export.
 - **Never writes to your photos.** Edits and masks live in your Application Support folder.
 
@@ -43,10 +47,13 @@ A PowerShot G7 X Mark III photo as its lens drew it, and corrected:
 
 ## Build and run
 
-You need an Apple silicon Mac with macOS 26, Blood 0.0.23 and [LibRaw](https://www.libraw.org).
+Build on an Apple silicon Mac with Blood 0.0.23, [LibRaw](https://www.libraw.org)
+and [Little CMS](https://www.littlecms.com/). The application targets macOS 26.
+The libraries bundled from Homebrew also need to support the Mac you run it on.
+If you plan to distribute the bundle, check each library’s minimum OS version.
 
 ```sh
-brew install libraw
+brew install libraw little-cms2
 make run
 ```
 
@@ -86,7 +93,8 @@ and returns to the last photo you were viewing there. Use **Refresh** after reco
   **All photos** first to see members on different drives. Collections never move a file.
 - **Compare** pins one photo on the left. The right photo takes your rating, pick or rejection.
   With three or more photos selected, the arrows step through just those candidates. **Swap**
-  makes the candidate your new reference.
+  makes the candidate your new reference. Click either image to centre both
+  views at 100%. Click again to recenter or choose **Fit**. Both originals must be online.
 - **Save offline** queues a large preview for every photo shown by the current filters. Wait for
   **Previews ready offline** before unplugging the drive. Browsing also caches thumbnails and
   previews as time permits. You can search, rate, mark and compare saved previews offline.
@@ -101,6 +109,36 @@ edit history while you work. The app waits for pending saves when you switch fol
 With the app closed, you can remove that folder to reclaim space. Offline previews then need
 to be rebuilt from the originals.
 
+## Cull a shoot
+
+After indexing, choose **Cull** in the library. Analysis runs on the visible set on
+a background worker. **Stop** keeps completed scores in the catalogue. A changed
+file is scored again on the next pass. **Groups** shows related frames and **This
+group** isolates the current set. Use **Best** to review recommendations or
+**Select best** to select them. Your ratings, picks and rejects stay untouched.
+
+The app uses capture time, camera and visual similarity to group bursts, plus
+image fingerprints for near-duplicates. It estimates sharpness from a preview,
+favouring the largest detected face. **Blink?** uses eye landmarks. Low light,
+glasses, poses and intentional blur can fool these estimates. Check important
+frames in **Compare**. The CLI equivalent is `hemolumen cull FOLDER --json`.
+
+## Colour and reference matching
+
+**Edit → Colour** opens the RGB parade, waveform and vectorscope. They show
+the current developed view before display proofing. Highlight warnings mark
+a fully saturated channel in red. Shadow warnings mark near-black pixels in
+blue. Choose an output space and optionally a printer and paper ICC profile
+for relative colorimetric soft proofing with black point compensation.
+The preview stays within the sRGB canvas. Proofing and warnings never enter
+an export. Set the export colour space separately.
+
+Adjust the three primaries on top of the decoder’s camera matrix. **Save for model** stores one calibration per exact camera name in `camera-*.json`.
+**Apply** recalls it. The values are copied into the edit, so updating the
+profile leaves earlier edits alone. **Match reference** fits editable RGB
+curves to another RAW or a rendered image. This replaces the current curves
+in one undo step. Photos with similar subject matter give the best matches.
+
 ## Masks
 
 Open **Edit → Masks** or press **M**. Add up to eight layers. Paint directly on the
@@ -109,6 +147,18 @@ from full effect to clear, or drag **Radial** from the centre to the edge of its
 **Luminosity** selects a range of brightness. Toggle **Overlay** to see the selection.
 Adjust exposure, warmth and saturation, or change feather, opacity and inversion.
 Each stroke or slider drag takes one undo step. **Done** closes the panel.
+
+**Subject** and **Background** use local Apple Vision foreground detection.
+**Sky** follows blue and bright neutral regions connected to the upper edge.
+Each new selection starts with a half-stop change, darker for sky. Inspect
+the overlay, use Brush or Eraser to refine, then turn the overlay off to judge
+the result. **Heal** blends the surrounding colour and nearby texture for
+small blemishes. **Remove** interpolates across a painted object. It works
+best against simple backgrounds and cannot reconstruct hidden detail.
+
+**Detail → AI denoise** blends in a learned wavelet filter for RAWs with a
+measured noise profile. Zero keeps the previous noise reduction settings.
+Judge fine texture at 100%. The model runs locally. No photo is uploaded.
 
 The editor stores masks in the original photo’s coordinates so they follow crops,
 straightening and rotations. Applying a preset, pasting or grading a shoot keeps
@@ -119,9 +169,9 @@ the mask snapshots with the edit book. Older versions can still be referenced by
 
 Press **⌘E** for JPEG, TIFF, PNG or HEIF (.heic). Choose full resolution or a
 long-edge limit. JPEG and HEIF use 8-bit output and adjustable quality. TIFF and PNG
-use 16 bits per channel directly from the floating-point grade. The renderer works
-towards sRGB. ColorSync converts this result to Display P3 or Adobe RGB on request.
-Conversion preserves the appearance of the grade within its existing gamut.
+use 16 bits per channel directly from the floating-point grade. The renderer
+maps colours to the selected sRGB, Display P3 or Adobe RGB gamut before
+encoding. ImageIO embeds the matching profile.
 
 **Camera EXIF** is off by default. Turn it on for available camera, lens, capture date
 and exposure fields. GPS, camera serial numbers, maker notes and thumbnails are excluded.
@@ -337,7 +387,7 @@ python3 -m venv /tmp/hemolumen-checks
 make verify PYTHON=/tmp/hemolumen-checks/bin/python
 ```
 
-Add `REQUIRE_METAL=1` to require real GPU execution or `RAW_FIXTURES=/path/to/folder` to
+Add `REQUIRE_METAL=1` to check real GPU execution and on-device analysis or `RAW_FIXTURES=/path/to/folder` to
 use a local copy of the files in [the manifest](tests/photos/sources.tsv). For a specific check,
 use `make check-layers`, `make check-pictures`, `make check-window` or `make check-performance`.
 These last three run the signed bundle. The performance check uses 10,000 hard links.
@@ -368,6 +418,8 @@ and reading the lens numbers builds on [ExifTool](https://exiftool.org) and
 public domain samples from [raw.pixls.us](https://raw.pixls.us).
 
 ## License
+
+[Little CMS](https://www.littlecms.com/) provides print soft proofing. The app bundle includes its MIT license.
 
 [MIT](LICENSE) covers the project except for four files derived from LibRaw and covered by
 [CDDL 1.0](LICENSES/CDDL-1.0.txt). The CR3 decoder is in [crx.blood](src/decode/crx.blood)

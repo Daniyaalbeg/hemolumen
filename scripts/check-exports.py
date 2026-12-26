@@ -68,6 +68,30 @@ def main(app, raw, root):
     run("undo")
     assert json.loads(run("masks", raw)) == []
     assert ImageChops.difference(before, render("undo.jpg")).getbbox() is None
+    # Decode the actual profile-tagged samples back to extended linear sRGB.
+    # A writer that merely converts a clipped sRGB frame cannot pass this check.
+    run("set", raw, "saturation=80")
+    for profile in ("p3", "adobe-rgb"):
+        exported = json.loads(run("export", raw, "--to", root, "--size", "384", "--format", "png",
+                                  "--profile", profile, "--json"))
+        with Image.open(exported["files"][0]["file"]) as image:
+            assert image.info["icc_profile"]
+            outside = 0
+            values = [c / 255 for c in range(256)]
+            if profile == "p3":
+                lut = [x / 12.92 if x <= .04045 else ((x + .055) / 1.055) ** 2.4 for x in values]
+            else:
+                lut = [x ** (563 / 256) for x in values]
+            pixels = image.convert("RGB").tobytes()
+            for i in range(0, len(pixels), 3):
+                r, g, b = (lut[c] for c in pixels[i:i+3])
+                if profile == "p3":
+                    rgb = (1.22494*r - .22494*g, 1.042057*g - .042057*r, 1.098274*b - .019638*r - .078636*g)
+                else:
+                    rgb = (1.3983*r - .3983*g, g, 1.0429*b - .0429*g)
+                outside += min(rgb) < -.015 or max(rgb) > 1.015
+            assert outside > 500, (profile, outside)
+            print(f"{profile} preserves {outside} pixels beyond sRGB in the saturated Fuji test")
     print("Mask persistence, undo, export formats, profiles, privacy and collision checks passed.")
 
 

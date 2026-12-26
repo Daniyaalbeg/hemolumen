@@ -1,0 +1,21 @@
+namespace hemolumen
+
+// Predicted fraction of a wavelet coefficient belonging to the clean scene.
+// The spline was fit to noisy/clean patch pairs by scripts/train-denoise.py.
+@inline(always)
+priv fn learned_gain(energy: f32) -> f32 {
+    let knots: [f32;11] = [0.0,0.5,1.0,1.5,2.0,3.0,5.0,9.0,16.0,32.0,64.0]
+    let gains: [f32;11] = [0.0,0.116424,0.151350,0.227140,0.339425,0.552568,0.749018,0.873504,0.930451,0.958401,0.999917]
+    if energy >= 64.0 { return gains[10] }
+    let k: u64 = if energy < 2.0 { (energy*2.0).to_u64() } else if energy < 3.0 { 4 } else if energy < 5.0 { 5 } else if energy < 9.0 { 6 } else if energy < 16.0 { 7 } else if energy < 32.0 { 8 } else { 9 }
+    gains[k]+(gains[k+1]-gains[k])*(energy-knots[k])/(knots[k+1]-knots[k])
+}
+
+priv fn noise_band(c: Calm,j: u64) -> [f32;3] {
+    if c.learned <= 0.0 || j >= 3 { return [0.0,0.0,0.0] }
+    let t = std.f32.clamp(c.scale-1.0,0.0,1.0)
+    let scale = 6.0/std.f32.max(c.scale,2.0)
+    let light = (FULL_LIGHT[j]+(ALONE[j]-FULL_LIGHT[j])*t)*scale
+    let chroma = (FULL_COLOR[j]+(ALONE[j]-FULL_COLOR[j])*t)*scale
+    [light*light,chroma*chroma,c.learned*0.01]
+}

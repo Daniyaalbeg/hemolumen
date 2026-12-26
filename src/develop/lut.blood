@@ -79,7 +79,7 @@ priv fn lut_sample(l: Lut, p: [f32; 3]) -> [f32; 3] {
 
 // Compose into the existing 33³ table. No new pass over the image, even for full-size exports.
 priv fn styled(e: Edit, scene: Scene, base: f32, assets: Assets, srgb: bool) -> Recipe needs { std.tasks.Tasks } {
-    let r = color_recipe(e, scene.cam, scene.white, base, srgb)
+    let r = target_recipe(e, scene.cam, scene.white, base, srgb, assets.profile)
     r.deep = assets.deep
     if (e.masks != 0 || assets.preview) && !assets.layers.is_empty() {
         r.local = LocalGrade { layers: assets.layers.clone(), turns: e.turns, crop: e.crop, overlay: assets.overlay }

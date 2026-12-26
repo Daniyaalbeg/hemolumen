@@ -14,6 +14,8 @@ pub enum Mix { Hue, Sat, Light }
 pub enum Msg {
     Stock(bool)
     Mask(MaskAction)
+    Monitor(MonitorAction)
+    Cull(CullAction)
     Browse(Browse)
     CurveChannel(u64)
     CurvePoint { node: u64, value: f32, first: bool }
@@ -91,6 +93,9 @@ pub struct Photo {
 pub struct Past { pub photo: u64 = 0, pub back: Vec<Edit> = [], pub ahead: Vec<Edit> = [] }
 
 pub struct App {
+    assist: AssistantJob = AssistantJob {}
+    monitor: Monitor = Monitor {}
+    review: Review = Review {}
     stock: bool = false
     tools: MaskTools = MaskTools {}
     styles: Styles = Styles {}
@@ -276,7 +281,7 @@ pub fn App.refilter(mut a: App) {
         for i in a.shown { if a.lib.selected.contains(i) { let _ = kept.insert(i) } }
         a.lib.selected = move kept
     }
-    if a.lib.reference is .Some(f) && (!a.shown.contains(f) || a.current() == .Some(f)) { a.lib.reference = .None }
+    if a.lib.reference is .Some(f) && (!a.shown.contains(f) || a.current() == .Some(f)) { a.lib.reference = .None; cull(mut a, .Fit) }
     if was != a.current() { a.styles.sheet.open = false; a.shot = Shot {}; a.zoomed = false; leave_crop(mut a); a.before = false }
     if a.shown.is_empty() { a.mode = .Grid; a.styles.sheet.open = false }
     a.top = std.f32.clamp(a.top, 0.0, deepest(a))
@@ -291,6 +296,7 @@ priv fn go(mut a: App, to: u64) {
     a.heading = if next > a.at { 1 } else { -1 }
     a.styles.sheet.open = false
     a.at = next
+    if a.review.center is .Some(_) && a.photos[a.shown[next]].offline { cull(mut a, .Fit) }
     a.stock = a.edit().look >= 16
     a.zoomed = false
     a.before = false
@@ -338,7 +344,7 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let _ = cmds.is_empty()
     if a.current() is .Some(i) && a.photos[i].offline {
         match msg {
-            .Browse(_) | .Go(_) | .Step(_) | .See(_) | .Enter(_) | .Filter(_) | .Open | .Mark(_) | .Scroll(_) | .Save | .Woke | .Listen | .Resized(_) | .Settled | .Export | .Output(_) | .Copy => ()
+            .Cull(_) | .Browse(_) | .Go(_) | .Step(_) | .See(_) | .Enter(_) | .Filter(_) | .Open | .Mark(_) | .Scroll(_) | .Save | .Woke | .Listen | .Resized(_) | .Settled | .Export | .Output(_) | .Copy => ()
             _ => { a.note = "Reconnect the original to edit"; return }
         }
     }
@@ -369,10 +375,12 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Preset(k) => recall_style(mut a, k)
         .SavePreset => keep_style(mut a)
         .ForgetStyle(k) => { if (try a.styles.list.remove(k)).ok() is .Some(_) { a.styles.dirty = true } }
+        .Monitor(action) => monitor_action(mut a,action)
+        .Cull(action) => cull(mut a, action)
         .Browse(action) => library_action(mut a, move action)
         .Open => a.want_open = true
         .Go(k) => {
-            if a.lib.reference is .Some(_) { a.lib.reference = .None }
+            if a.lib.reference is .Some(_) { a.lib.reference = .None; cull(mut a, .Fit) }
             unselect(mut a)
             go(mut a, k)
         }
@@ -394,7 +402,8 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                     a.photos[k].touched = true
                 }
                 a.unsaved = true
-                if a.show is .Picks { a.refilter() }
+                if a.review.open && a.review.cursor == a.review.order.len() { review_step(mut a) }
+                if a.show is .Picks || a.review.mode == 1 { a.refilter() }
             }
         }
         .Grab { id, to } => {
@@ -528,6 +537,7 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Resized(info) => {
+            if a.review.center is .Some((x,y)) { cull(mut a, .Magnify(x,y)) }
             a.w = info.w
             a.h = info.h
             a.scale = info.scale
@@ -628,7 +638,7 @@ pub fn App.grab_at(a: App, x: f32, y: f32) -> Option<Grip> {
 priv fn see(mut a: App, m: Mode) {
     if a.shown.is_empty() { return }
     leave_crop(mut a)
-    a.lib.reference = .None
+    if a.lib.reference is .Some(_) { a.lib.reference = .None; cull(mut a,.Fit) }
     if m is .Grid { unselect(mut a) }
     a.styles.sheet.open = false
     a.mode = m

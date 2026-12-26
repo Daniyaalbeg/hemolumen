@@ -19,7 +19,7 @@ priv fn library_grid(a: App, mut v: ui.View<Msg>) {
     v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         if a.lib.sidebar { sources(a, mut v) }
         v.col("browser", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            search_bar(a, mut v)
+            if a.review.open { cull_bar(a, mut v) } else { search_bar(a, mut v) }
             if a.photos.is_empty() { welcome(a, mut v) }
             else if a.shown.is_empty() { nothing(a, mut v) }
             else { grid(a, mut v) }
@@ -42,6 +42,7 @@ priv fn search_bar(a: App, mut v: ui.View<Msg>) {
         tool(mut v, "minimum", if a.lib.minimum > 0 { "${a.lib.minimum}★ & up" } else { "Any rating" }, a.lib.minimum > 0, .Browse(.Minimum(next)))
         if a.lib.album != "" { tool(mut v, "album", shortened(a.lib.album, 14), true, .Browse(.Album(album_index(a)))) }
         if a.lib.selected.len() > 0 { tool(mut v, "release", "${a.lib.selected.len()} selected ×", true, .Browse(.None)) }
+        chip(mut v, "cull", "Cull", false, .Cull(.Start))
         chip(mut v, "pair", "Compare", false, .Browse(.Pair))
     }
 }
@@ -130,9 +131,21 @@ priv fn comparison(a: App, mut v: ui.View<Msg>, fixed: u64) {
             let i = if j == 0 { fixed } else { current }
             v.col_ix(j, ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 9.0 }) { mut v =>
                 let ratio = a.lib.sizes[j]
-                let w = std.f32.min((a.w - 44.0) * 0.5, (a.h - 200.0) * ratio)
+                let zoom = a.review.center is .Some(_)
+                let w = if zoom { a.review.widths[j] } else { std.f32.min((a.w - 44.0) * 0.5, (a.h - 200.0) * ratio) }
+                let (ox,oy,sx,sy) = if zoom { a.review.bounds[j] } else { unit_rect() }
                 v.col("frame", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    if !a.lib.pair[j].is_none() { v.image("image", ui.Size { w, h: w / ratio }, a.lib.pair[j]) }
+                    if !a.lib.pair[j].is_none() && (!zoom || a.review.detail[j] == i) {
+                        v.image("image", ui.Size { w, h: w / ratio }, a.lib.pair[j])
+                        v.on_input { move e =>
+                            if e.kind is .Down { button: .Left, .. } && w > 0.0 {
+                                let x = (e.x - e.rect.w * 0.5) / w + 0.5
+                                let y = (e.y - e.rect.h * 0.5) * ratio / w + 0.5
+                                if x >= 0.0 && y >= 0.0 && x <= 1.0 && y <= 1.0 { return .Send(.Cull(.Magnify(ox + sx*x,oy + sy*y))) }
+                            }
+                            .Pass
+                        }
+                    }
                     else { words(mut v, "message", if a.photos[i].broken { "Preview unavailable" } else { "Loading preview…" }, 12.0, ui.FACE_REGULAR, SOFT) }
                 }
                 v.row("caption", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
@@ -146,6 +159,8 @@ priv fn comparison(a: App, mut v: ui.View<Msg>, fixed: u64) {
     }
     v.row("actions", ui.Box { w: .Fill, h: .Fixed(44.0), justify: .Center, align: .Center, gap: 8.0 }) { mut v =>
         chip(mut v, "done", "Done", true, .Browse(.Pair))
+        let zoom = a.review.center is .Some(_)
+        chip(mut v, "zoom", if zoom { "Fit" } else { "1:1" }, zoom, .Cull(if zoom { .Fit } else { .Magnify(0.5,0.5) }))
         chip(mut v, "swap", "Swap", false, .Browse(.Swap))
         chip(mut v, "prev", "← Previous", false, .Step(-1))
         chip(mut v, "next", "Next →", false, .Step(1))

@@ -44,7 +44,7 @@ pub fn numbers_of(p: Pic) -> Numbers {
 
 /// Whether a crop shows the same part of a photo on the camera's preview, which you flip through, as
 /// on the RAW: the shift, in preview pixels, at which the two pictures agree best.
-pub fn crop_lines_up(path: str, crop: Crop, turns: u64) -> str needs { ImageWriter, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+pub fn crop_lines_up(path: str, crop: Crop, turns: u64) -> str needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
     let edit = Edit { crop, turns }
     let .Pic { pic, .. } = act(Job { kind: .Flip, photo: 0, path: path.clone(), edit, w: 900, h: 900 }, .Blood)? else { return "no preview" }
     let .Developed { scene, base, .. } = act(Job { kind: .Half, photo: 0, path: path.clone(), edit }, .Blood)? else { return "no RAW" }

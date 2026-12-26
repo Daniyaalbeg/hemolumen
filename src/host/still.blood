@@ -22,11 +22,11 @@ pub enum Aim { All, Close { x: f32, y: f32 } }
 
 /// Develop a photo from its RAW, no longer than `side` pixels, or at full size when that is 0. The
 /// steps and their order are those of the window and of an export, so what you see is what you get.
-pub fn still(path: str, e: Edit, side: u64, aim: Aim, decoder: Decoder) -> Still needs { Metal, std.sys.Fs, std.sys.Env, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+pub fn still(path: str, e: Edit, side: u64, aim: Aim, decoder: Decoder, profile: i32 = 0) -> Still needs { Metal, std.sys.Fs, std.sys.Env, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let head = read_head(fd, path)?
-    still_from(fd, mut head, home_dir(), e, side, aim, decoder)?
+    still_from(fd, mut head, home_dir(), e, side, aim, decoder, profile)?
 }
 
 priv struct Prepared {
@@ -51,7 +51,7 @@ priv fn prepare_raw(fd: std.os.Fd, mut head: Head, e: Edit, side: u64, decoder: 
     }
 }
 
-priv fn still_from(fd: std.os.Fd, mut head: Head, home: str, e: Edit, side: u64, aim: Aim, decoder: Decoder) -> Still
+priv fn still_from(fd: std.os.Fd, mut head: Head, home: str, e: Edit, side: u64, aim: Aim, decoder: Decoder, profile: i32 = 0) -> Still
     needs { Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
 {
     let ready = prepare_raw(fd, mut head, e, if aim is .All { side } else { 0 }, decoder)?
@@ -59,7 +59,9 @@ priv fn still_from(fd: std.os.Fd, mut head: Head, home: str, e: Edit, side: u64,
     let h = ready.scene.h
     let out = Still { shot: move ready.shot, id: head.id, w: ready.fw, h: ready.fh, shape: ready.shape, pic: Pic { w, h } }
     let detail = Detail {}
-    finish_frame(mut ready.scene, mut detail, .Release, e, ready.base, ready.fw, assets_for(home, e)?, head.rgb is .Some(_), mut out.pic.px)
+    let assets = assets_for(home,e)?
+    assets.profile = profile
+    finish_frame(mut ready.scene, mut detail, .Release, e, ready.base, ready.fw, assets, head.rgb is .Some(_), mut out.pic.px)
     if aim is .Close { x, y } {
         let pw = std.num.min(side, w)
         let ph = std.num.min(side * 2 / 3, h)

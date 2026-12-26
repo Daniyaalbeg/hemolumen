@@ -1,0 +1,44 @@
+namespace hemolumen
+
+pub fn assess(path: str) -> Assessment needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = read_head(fd, path)?
+    let p = camera_pic(fd, mut h, 1024, 640, 0, 1024, 1024)?
+    if p.w == 0 { p = still_from(fd, mut h, "", Edit { sharpen: 0.0 }, 1024, .All, .Blood)?.pic }
+    let v = Vec.filled<i32>(10, 0)
+    if Imaging.analyse(p.px, p.w, p.h, mut v.slice_mut(0, 10)) == 0 { fail Unreadable {} }
+    let key = v[3].to_u64() | (v[4].to_u64() << 16) | (v[5].to_u64() << 32) | (v[6].to_u64() << 48)
+    Assessment { ready: true, focus: v[7], faces: v[8], closed: v[9], red: v[0], green: v[1], blue: v[2], pattern: key }
+}
+
+// Decode at native resolution, then restrict expensive detail and colour
+// work to the pane plus the support required by each active filter.
+priv fn compare_detail(fd: std.os.Fd, mut head: Head, job: Job, decoder: Decoder) -> Done
+    needs { Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+{
+    let edit = job.edit
+    let assets = assets_for(job.home,edit)?
+    let (scene,base,shot) = develop_raw(fd,mut head,edit,true,decoder)?
+    let frame = edit.crop.onto(scene.w.to_f32()/scene.h.to_f32())
+    let (w,h) = frame.size(scene.w,scene.h)
+    let (pw,ph) = (std.num.min(job.w,w),std.num.min(job.h,h))
+    let left = std.num.min(std.f32.max(job.cx*w.to_f32() - pw.to_f32()*0.5, 0.0).to_u64(), w-pw)
+    let top = std.num.min(std.f32.max(job.cy*h.to_f32() - ph.to_f32()*0.5, 0.0).to_u64(), h-ph)
+    let (x,y,width,height) = render_area(edit,assets,left,top,pw,ph,w,h)
+    let edge = edit.edge(1.0)
+    let (x0,y0,cw,ch) = widened(x,y,width,height,edge.margin(),w,h)
+    let quiet = quiet_region(scene,frame,edit.calm(1.0),w,h,x0,y0,cw,ch)
+    let part = sharpen(quiet,edge,base,x-x0,y-y0,width,height)
+    let r = styled(edit,part,base,assets,shot.rgb is .Some(_))
+    r.part = .Some([x.to_f32(),y.to_f32(),w.to_f32(),h.to_f32()])
+    let result = Pic { w: width,h: height }
+    draw_frame(part,r,mut result.px)
+    if width != pw || height != ph {
+        let pane = Pic { w: pw,h: ph,px: Vec.filled<u8>(pw*ph*4,255) }
+        paste(mut pane,result,left-x,top-y,0,0,pw,ph)
+        result = move pane
+    }
+    let bounds = (left.to_f32()/w.to_f32(),top.to_f32()/h.to_f32(),pw.to_f32()/w.to_f32(),ph.to_f32()/h.to_f32())
+    .Detail { photo: job.photo,generation: job.batch,pic: move result,edit,bounds }
+}

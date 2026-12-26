@@ -17,10 +17,10 @@ pub fn Noise.none(n: Noise) -> bool { n.floor[1] <= 0.0 && n.slope[1] <= 0.0 }
 /// What to take out, 0 to 100 each, and how large a pixel of the scene at hand is: 1 for a full-size
 /// photo, 2 for a half-size one, more for one that has been shrunk.
 @derive(Copy, Eq)
-pub struct Calm { pub light: f32 = 0.0, pub color: f32 = 0.0, pub scale: f32 = 1.0 }
+pub struct Calm { pub learned: f32 = 0.0, pub light: f32 = 0.0, pub color: f32 = 0.0, pub scale: f32 = 1.0 }
 
 
-pub fn Calm.idle(c: Calm) -> bool { c.light <= 0.0 && c.color <= 0.0 }
+pub fn Calm.idle(c: Calm) -> bool { c.learned <= 0.0 && c.light <= 0.0 && c.color <= 0.0 }
 
 priv const LAYERS: u64 = 5
 /// Two pixels a layer at spacings of 1, 2, 4, 8 and 16, and one for looking around.
@@ -126,7 +126,7 @@ pub fn calm(s: Scene, n: Noise, c: Calm, x0: u64, y0: u64, w: u64, h: u64) -> Sc
         let done = std.tasks.par_map_dynamic(which, 1, { i =>
             let tx = i % across * TILE
             let ty = top + i / across * TILE
-            calm_tile(s, sieve, x0 + tx, y0 + ty, std.num.min(TILE, w - tx), std.num.min(TILE, h - ty))
+            calm_tile(s, sieve, c, x0 + tx, y0 + ty, std.num.min(TILE, w - tx), std.num.min(TILE, h - ty))
         })
         std.tasks.par_for_chunks_mut(mut px.slice_mut(top * w * 4, end * w * 4), w * 4 * 32) { k, mut rows =>
             for r in 0..rows.len() / (w * 4) {
@@ -177,7 +177,7 @@ pub fn sieve_of(n: Noise, c: Calm) -> Sieve {
 }
 
 @overflow(wrap)
-priv fn calm_tile(s: Scene, p: Sieve, x0: u64, y0: u64, w: u64, h: u64) -> Vec<f16> {
+priv fn calm_tile(s: Scene, p: Sieve, c: Calm, x0: u64, y0: u64, w: u64, h: u64) -> Vec<f16> {
     // The tile with everything around it that matters, less at the edges of the photo.
     let left = std.num.min(x0, REACH)
     let up = std.num.min(y0, REACH)
@@ -206,7 +206,8 @@ priv fn calm_tile(s: Scene, p: Sieve, x0: u64, y0: u64, w: u64, h: u64) -> Vec<f
             smooth_down(now, tw, th, y, d, mut side.slice_mut(0, tw * 4))
             smooth_across(side, d, mut next.slice_mut(y * tw * 4, (y + 1) * tw * 4))
         }
-        thin(now, next, tw, th, up, left, w, h, p, j, mut detail, mut power, mut sum.slice_mut(0, w * h * 4))
+        let learned = noise_band(c,j)
+        thin(now, next, tw, th, up, left, w, h, p, j, learned, mut detail, mut power, mut sum.slice_mut(0, w * h * 4))
         std.mem.swap(mut now, mut next)
     }
     let px = Vec.filled<f16>(w * h * 4, 0.0)
@@ -274,7 +275,7 @@ priv fn smooth_down(from: [f32], w: u64, h: u64, y: u64, d: u64, mut out: [f32])
 /// Add one layer's detail to `sum`, less what the noise accounts for. How strong a detail is counts
 /// together with the eight around it, so that a line stays whole and a lone speck goes.
 @overflow(wrap)
-priv fn thin(fine: [f32], soft: [f32], tw: u64, th: u64, up: u64, left: u64, w: u64, h: u64, p: Sieve, j: u64, mut detail: Vec<f32>, mut power: Vec<f32>, mut sum: [f32]) {
+priv fn thin(fine: [f32], soft: [f32], tw: u64, th: u64, up: u64, left: u64, w: u64, h: u64, p: Sieve, j: u64, learned: [f32;3], mut detail: Vec<f32>, mut power: Vec<f32>, mut sum: [f32]) {
     let n = w * 4
     let cut = std.simd.f32x4.from_array([p.cut[j][0] * p.cut[j][0], p.cut[j][1] * p.cut[j][1], p.cut[j][2] * p.cut[j][2], 0.0]) * std.simd.f32x4.splat(9.0)
     let slope = std.simd.f32x4.from_array([p.slope[0], p.slope[1], p.slope[2], 0.0]) * cut
@@ -304,7 +305,21 @@ priv fn thin(fine: [f32], soft: [f32], tw: u64, th: u64, up: u64, left: u64, w: 
             let more = l.lane(3)
             let noise = slope * std.simd.f32x4.splat(std.f32.max(l.lane(0), 0.0) * more) + floor * std.simd.f32x4.splat(more * more)
             let share = std.simd.f32x4.max(strong - noise, zero) / (strong + tiny)
-            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, at + i) + std.simd.f32x4.load_slice(d, i) * (share + (std.simd.f32x4.splat(1.0) - share) * keep), mut sum, at + i)
+            let gain = share + (std.simd.f32x4.splat(1.0) - share) * keep
+            if learned[2] > 0.0 {
+                let light = std.f32.max(l.lane(0),0.0) * more
+                let black = more * more
+                let v = gain.to_array()
+                for k in 0..3u64 {
+                    let variance = (p.slope[k]*light + p.floor[k]*black)*learned[if k == 0 { 0 } else { 1 }]
+                    if variance > 0.00000000001 {
+                        let weight = learned_gain(strong.lane(k)/variance)
+                        v[k] += (weight - v[k]) * learned[2]
+                    }
+                }
+                gain = std.simd.f32x4.from_array(v)
+            }
+            std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, at + i) + std.simd.f32x4.load_slice(d, i) * gain, mut sum, at + i)
             i += 4
         }
     }

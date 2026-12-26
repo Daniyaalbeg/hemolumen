@@ -33,7 +33,7 @@ jobs:
           echo "BLOOD_STD_STORE=$RUNNER_TEMP/toolchain/std-store" >> "$GITHUB_ENV"
       - name: Install photo dependencies
         run: |
-          brew install libraw python@3.14
+          brew install libraw little-cms2 python@3.14
           "$(brew --prefix python@3.14)/bin/python3.14" -m venv "$RUNNER_TEMP/photos"
           "$RUNNER_TEMP/photos/bin/python" -m pip install Pillow==13.0.0
           blood pkg fetch

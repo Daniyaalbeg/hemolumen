@@ -1,0 +1,46 @@
+namespace hemolumen
+
+priv fn sample_raw(path: str, home: str, edit: Edit, side: u64) -> Pic
+    needs { Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+{
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_head(fd,path)?
+    still_from(fd,mut head,home,edit,side,.All,.Blood)?.pic
+}
+
+pub fn auto_mask(path: str, kind: str) -> Layer
+    needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+{
+    let m = Layer { kind: kind.clone(), exposure: if kind == "sky" { -0.5 } else { 0.5 } }
+    if !m.automatic() { fail Unreadable {} }
+    let pic = sample_raw(path,"",Edit { sharpen: 0.0 },1024)?
+    let n = MATTE*MATTE
+    let px = if kind == "sky" { sky_alpha(pic) } else {
+        let buf = Vec.filled<u8>(n,0)
+        if Imaging.subject(pic.px,pic.w,pic.h,mut buf.slice_mut(0,n)) == 0 { fail Unreadable {} }
+        move buf
+    }
+    let covered: u64 = 0
+    for p in px { if p > 128 { covered += 1 } }
+    if covered < n/1000 || covered > n-n/1000 { fail Unreadable {} }
+    m.alpha = pack_alpha(px)
+    move m
+}
+
+pub fn match_grade(path: str, home: str, e: Edit, reference: str) -> Curves
+    needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+{
+    let source = sample_raw(path,home,Edit { curves: Curves {}, ..e },768)?
+    let target = if is_raw(reference) { sample_raw(reference,home,Edit {},768)? } else {
+        let n: u64 = 512*512*4
+        let buf = Vec.filled<u8>(n,255)
+        if Imaging.reference(reference,mut buf.slice_mut(0,n)) == 0 { fail Unreadable {} }
+        Pic { px: move buf, w: 512, h: 512 }
+    }
+    matched(source,target)
+}
+
+pub fn match_settings(c: Curves) -> Vec<str> {
+    ["curve=default","red-curve=${curve_text(c.line[1])}","green-curve=${curve_text(c.line[2])}","blue-curve=${curve_text(c.line[3])}"]
+}

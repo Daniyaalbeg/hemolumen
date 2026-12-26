@@ -3,12 +3,13 @@ namespace hemolumen
 // ---- Drawing the photo ----
 
 /// Show `px` on the stage, `w` by `h` points.
-priv fn put_up(mut a: App, mut e: Eye, mut sh: ui.Window, pw: u64, ph: u64, w: f32, h: f32) needs { ui.WindowHost } {
+priv fn put_up(mut a: App, mut e: Eye, mut sh: ui.Window, pw: u64, ph: u64, w: f32, h: f32) needs { Imaging, ui.WindowHost } {
+    histogram(e.out, mut e.histo)
+    if a.monitor.open { monitor_frame(mut a,mut sh,mut e.out,pw) }
     e.screen = sh.replace_image(e.screen, e.out, pw, ph)
     a.image = e.screen
     a.image_w = w
     a.image_h = h
-    histogram(e.out, mut e.histo)
     a.histo = sh.replace_image(a.histo, e.histo, HISTO_W, HISTO_H)
 }
 
@@ -113,18 +114,9 @@ priv fn zoom_in(mut e: Eye, now: Cut, edge: Edge, calmer: Calm, base: f32, kw: u
     e.close_calm = calmer
 }
 
-/// A rectangle with `m` pixels more on every side, as far as the photo goes.
-priv fn widened(x: u64, y: u64, w: u64, h: u64, m: u64, kw: u64, kh: u64) -> (u64, u64, u64, u64) {
-    let x0 = if x > m { x - m } else { 0 }
-    let y0 = if y > m { y - m } else { 0 }
-    (x0, y0, std.num.min(x + w + m, kw) - x0, std.num.min(y + h + m, kh) - y0)
-}
-
-/// A rectangle of the kept part, without its noise.
 priv fn quiet_part(e: Eye, now: Cut, calmer: Calm, kw: u64, kh: u64, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
-    let (x0, y0, cw, ch) = widened(x, y, w, h, calmer.margin(), kw, kh)
-    let raw = if now.full { cut(e.full.scene, now.crop, x0, y0, cw, ch) } else { cut(e.half.scene, now.crop, x0, y0, cw, ch) }
-    calm(raw, raw.noise, calmer, x - x0, y - y0, w, h)
+    if now.full { quiet_region(e.full.scene,now.crop,calmer,kw,kh,x,y,w,h) }
+    else { quiet_region(e.half.scene,now.crop,calmer,kw,kh,x,y,w,h) }
 }
 
 /// And sharpened.
@@ -142,11 +134,12 @@ priv fn put_part(mut to: Scene, x: u64, y: u64, from: Scene, fx: u64, fy: u64, w
     }
 }
 
-priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { Metal, ui.WindowHost, std.tasks.Tasks } {
+priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { Imaging, Metal, ui.WindowHost, std.tasks.Tasks } {
     a.redraw = false
     a.fresh = true
     let .Some(i) = a.current() else { a.image = ui.ImageId.none(); return }
     if a.lib.reference is .Some(fixed) {
+        if a.review.center is .Some(_) { return }
         for j in 0..2u64 {
             let n = if j == 0 { fixed } else { i }
             let old = a.lib.pair[j]
@@ -196,7 +189,7 @@ priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { Metal, ui.Windo
         let base = if full { e.full.base } else { e.half.base }
         let edge = edit.edge(1.0 / times.to_f32())
         let calmer = edit.calm(times.to_f32())
-        let (left, top, width, height) = glow_area(edit, x, y, vw, vh, kw, kh)
+        let (left, top, width, height) = render_area(edit,a.styles.table,x,y,vw,vh,kw,kh)
         let now = Cut { photo: i, full, crop: c, x: left, y: top, w: width, h: height }
         if e.close_for != now || e.close_edge != edge || e.close_calm != calmer { zoom_in(mut e, now, edge, calmer, base, kw, kh) }
         let r = styled(edit, e.close, base, a.styles.table, e.half.shot.rgb is .Some(_))

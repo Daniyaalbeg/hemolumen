@@ -271,6 +271,7 @@ pub fn Trial.library(mut t: Trial, mut a: App, e: Eye, sh: ui.Window) needs { ui
         if t.step != 2 && !grid_ready(a) { return }
         match t.step {
             0 => {
+                t.check("analysis survives disconnecting the drive",signal_of(a,1).ready)
                 t.check("ratings and collection survived going offline", a.lib.data.photos[1].stars == 4 && a.lib.data.photos[1].albums.contains("Shortlist"))
                 t.check("the library loads cached thumbnails offline", a.thumbs.len() >= 4 && !a.photos[0].broken)
                 let _ = sh.screenshot("${t.to}/offline.png")
@@ -472,6 +473,42 @@ pub fn Trial.library(mut t: Trial, mut a: App, e: Eye, sh: ui.Window) needs { ui
         33 => {
             if a.lib.caching > 0 { return }
             t.check("the edited preview is saved for offline comparison", a.lib.misses == 0 && a.note == "Previews ready offline")
+            cull(mut a,.Start)
+        }
+        34 => {
+            if a.review.cursor < a.review.order.len() { return }
+            if t.kept != 10.0 { t.kept = 10.0; return }
+            t.check("each visible RAW has a focus score", a.review.rows.len() == a.photos.len() && a.review.missed == 0 && signal_of(a,1).ready)
+            let _ = sh.screenshot("${t.to}/cull.png")
+            library_action(mut a,.Pair)
+            a.fresh = true
+        }
+        35 => {
+            if t.kept == 10.0 {
+                if a.lib.pair[0].is_none() || a.lib.pair[1].is_none() { return }
+                t.kept = 10.5
+                click(sh,328.0,345.0)
+                t.wait = 0
+                return
+            }
+            if a.review.center is .Some(_) && (a.review.detail[0] == std.u64.MAX || a.review.detail[1] == std.u64.MAX) { return }
+            if t.kept != 11.0 { t.kept = 11.0; return }
+            t.check("both 1:1 views load matching centres", a.review.center is .Some(_) && a.lib.reference == .Some(a.review.detail[0]) && a.current() == .Some(a.review.detail[1]) && a.review.widths[1] > 0.0)
+            let _ = sh.screenshot("${t.to}/details.png")
+            library_action(mut a,.Pair)
+            cull(mut a,.Close)
+            see(mut a,.Photo)
+            monitor_action(mut a,.Toggle)
+            monitor_action(mut a,.Space(1))
+        }
+        36 => {
+            if e.grade < 3 || a.monitor.graph.is_none() { return }
+            if t.kept != 12.0 { t.kept = 12.0; return }
+            t.check("the colour panel displays a parade and Display P3 proof",a.monitor.open && a.monitor.space == 1)
+            let _ = sh.screenshot("${t.to}/colour.png")
+            monitor_action(mut a,.Toggle)
+            see(mut a,.Grid)
+            a.lib.dirty = true
         }
         _ => { t.over = true }
     }

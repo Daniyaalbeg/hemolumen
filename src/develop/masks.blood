@@ -10,6 +10,7 @@ pub struct Dab {
 @derive(std.Json)
 pub struct Layer {
     pub kind: str
+    pub alpha: str = ""
     pub enabled: bool = true
     pub invert: bool = false
     pub opacity: f32 = 100.0
@@ -28,6 +29,7 @@ pub struct Assets {
     layers: Vec<Layer> = []
     overlay: Option<u64> = .None
     preview: bool = false
+    profile: i32 = 0
     deep: bool = false
 }
 
@@ -52,9 +54,15 @@ priv fn unframe(c: Crop, turns: u64, aspect: f32, u: f32, v: f32) -> (f32, f32) 
 priv const BRUSH_GRID: u64 = 1024
 
 priv fn strokes(layer: Layer, aspect: f32) -> Vec<f32> {
-    let n = BRUSH_GRID
+    let n = if layer.automatic() { MATTE } else { BRUSH_GRID }
     let z = (n - 1).to_f32()
     let mask = Vec.filled<f32>(n * n, 0.0)
+    if layer.automatic() && layer.alpha.len() == n*n {
+        for i in 0..n*n {
+            let a = alpha_at(layer.alpha,i)
+            mask[i] = if layer.kind == "background" { 1.0-a } else { a }
+        }
+    }
     let x: f32 = 0.0
     let y: f32 = 0.0
     for j in 0..layer.points.len() {
@@ -89,7 +97,7 @@ priv fn strokes(layer: Layer, aspect: f32) -> Vec<f32> {
 
 @inline(always)
 priv fn ink(grid: Vec<f32>, x: f32, y: f32) -> f32 {
-    let n = BRUSH_GRID
+    let n = if grid.len() == MATTE*MATTE { MATTE } else { BRUSH_GRID }
     let u = std.f32.clamp(x, 0.0, 1.0) * (n - 1).to_f32()
     let v = std.f32.clamp(y, 0.0, 1.0) * (n - 1).to_f32()
     let col = std.num.min(u.to_u64(), n - 2)
@@ -115,8 +123,25 @@ priv fn apply_local(s: Scene, r: Recipe) -> Scene needs { std.tasks.Tasks } {
     for k in 0..r.local.layers.len() {
         let m = r.local.layers[k]
         if !m.enabled || m.opacity == 0.0 || m.kind == "brush" && m.points.is_empty() && !m.invert { continue }
-        let kind: u64 = match m.kind { "brush" => 0, "linear" => 1, "radial" => 2, _ => 3 }
+        let kind: u64 = if m.paintable() { 0 } else { match m.kind { "linear" => 1, "radial" => 2, _ => 3 } }
         let grid: Vec<f32> = if kind == 0 { strokes(m, shape) } else { [] }
+        if m.repair() && r.local.overlay != .Some(k) {
+            if m.points.is_empty() { continue }
+            let mask = Vec.filled<u8>(w*s.h,0)
+            std.tasks.par_for_chunks_mut(mut mask,w*16) { chunk, mut rows =>
+                for j in 0..rows.len()/w {
+                    let v = (chunk*16+j).to_f32()/part[3]
+                    for i in 0..w {
+                        let u = i.to_f32()/part[2]
+                        let x = ox+(ax-ox)*u+(bx-ox)*v
+                        let y = oy+(ay-oy)*u+(by-oy)*v
+                        rows[j*w+i] = (255.0*ink(grid,x,y)).to_u8()
+                    }
+                }
+            }
+            fill_patch(mut px,mask,w,m.kind == "heal",m.opacity*0.01)
+            continue
+        }
         let dx = (m.end_x - m.x) * shape
         let dy = m.end_y - m.y
         let inv = 1.0 / std.f32.max(dx * dx + dy * dy, 0.0000001)

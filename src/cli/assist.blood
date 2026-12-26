@@ -1,0 +1,40 @@
+namespace hemolumen.cli
+
+priv fn automatic_options(mut l: Line, home: str) needs { Hands, hemolumen.Metal } fails { hemolumen.Refusal } {
+    let f = one(l,home)?
+    if l.has("auto") {
+        if l.has("masks") { fail usage("Choose --auto or --masks for this edit.") }
+        let kind = l.value("auto")
+        let layers = hemolumen.load_masks(home,f.work.edit.masks) ?? { fail usage("Cannot read the existing masks.") }
+        if layers.len() >= 8 { fail usage("This photo already has eight masks.") }
+        let m = hemolumen.auto_mask(f.path,kind) ?? { fail usage("Could not isolate the region. Choose subject, sky or background on a photo with a clear region.") }
+        layers.push(move m)
+        if l.has("dry-run") { l.masks = .Some(hemolumen.mask_key(std.json.encode(layers))) }
+        else {
+            try {
+                std.sys.Fs.make_dir_all(home)?
+                l.masks = .Some(hemolumen.store_masks(home,layers)?)
+            } catch { std.sys.IoError { .. } => fail usage("Could not save the new selection.") }
+        }
+    }
+    if l.has("match") {
+        if l.has("preset") || l.has("masks") || l.has("auto") || !l.set.is_empty() || l.has("calibration") {
+            fail usage("Match the current grade in a separate edit.")
+        }
+        let curves = hemolumen.match_grade(f.path,home,f.work.edit,hemolumen.absolute(l.value("match"))) ?? { fail usage("Cannot develop the photo or read its reference.") }
+        l.set = hemolumen.match_settings(curves)
+    }
+    if l.has("calibration") {
+        let .Some(p) = hemolumen.calibration(home,f.card.camera) else { fail usage("No calibration saved for this model.") }
+        l.set.push("primary-red=${p[0]}")
+        l.set.push("primary-green=${p[1]}")
+        l.set.push("primary-blue=${p[2]}")
+    }
+}
+
+priv fn save_camera(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
+    let f = one(l,home)?
+    try { std.sys.Fs.make_dir_all(home)? } catch { std.sys.IoError { .. } => fail usage("Cannot open the app folder.") }
+    if !hemolumen.save_calibration(home,f.card.camera,f.work.edit) { fail usage("Could not save calibration. Choose a RAW with a camera model.") }
+    if l.has("json") { answer(l,"\"camera\":${quote(f.card.camera)}") } else { tell("Saved for ${f.card.camera}") }
+}

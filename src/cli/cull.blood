@@ -1,0 +1,46 @@
+namespace hemolumen.cli
+
+priv fn do_cull(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
+    if l.words.is_empty() { fail usage("Choose photos or a folder.") }
+    let b = gather(l, l.words, home, 0, 0)?
+    let items: Vec<hemolumen.Candidate> = []
+    for f in b.photos {
+        let signal = hemolumen.assess(f.path) ?? hemolumen.Assessment {}
+        let camera = if f.card.camera == "" { 0 } else { std.hash.xxh64(f.card.camera,31) }
+        items.push(hemolumen.Candidate { signal, camera, time: hemolumen.captured(f.card.taken), rejected: f.work.flag is .Reject })
+    }
+    let rows = hemolumen.rank_photos(items)
+    let all: Vec<str> = []
+    for i in 0..rows.len() {
+        let f = b.photos[i]
+        let r = rows[i]
+        let s = items[i].signal
+        if l.has("json") {
+            all.push(photo_json(f, f.work, ",\"analysed\":${s.ready},\"group\":${r.group},\"count\":${r.count},\"burst\":${r.burst},\"focus\":${s.focus},\"faces\":${s.faces},\"closed\":${s.closed},\"soft\":${s.ready && s.focus < 24},\"score\":${s.quality()},\"best\":${r.best}"))
+        } else {
+            let badge = if !s.ready { "Unavailable" } else if s.closed > 0 { "Blink?" } else if s.focus < 24 { "Soft?" } else { "" }
+            tell("${r.group}  ${if r.best { "★" } else { " " }}  ${s.focus}  $badge  ${f.path}")
+        }
+    }
+    if l.has("json") { answer(l, "\"photos\":[${std.text.join(all, ",")}]${skipped_json(b)}") }
+}
+
+priv fn monitor_preview(l: Line, mut pic: hemolumen.Pic, space: i32) needs { Hands } fails { hemolumen.Refusal } {
+    if l.has("scope") {
+        if l.has("clip") || l.has("proof") { fail usage("Choose the scope or the proof preview separately.") }
+        let mode: u64 = match l.value("scope") {
+            "parade" => 1, "waveform" => 2, "vectorscope" => 3
+            _ => fail usage("Choose parade, waveform or vectorscope.")
+        }
+        pic = hemolumen.scope_image(pic.px,pic.w,mode)
+        return
+    }
+    if space != 0 || l.has("proof") {
+        let bytes: Vec<u8> = if l.has("proof") { hemolumen.proof_data(l.value("proof")) } else { [] }
+        let n = pic.px.len()
+        if l.has("proof") && bytes.is_empty() || hemolumen.Imaging.proof(mut pic.px.slice_mut(0,n),space,bytes) == 0 {
+            fail usage("Unable to soft proof. Choose a valid ICC profile.")
+        }
+    }
+    if l.has("clip") { hemolumen.clipping(mut pic.px,hemolumen.Warnings { highlights: true, shadows: true }) }
+}
