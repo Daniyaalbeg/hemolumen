@@ -1,0 +1,83 @@
+namespace hemolumen
+
+// Pictures for someone without the window: a photo the way the window shows it, several side by side,
+// and what can be said about one in numbers.
+
+/// A finished picture, and what is known about the photo.
+pub struct Still {
+    pub pic: Pic = Pic {}
+    pub shot: Shot = Shot {}
+    pub id: u64 = 0
+    /// The size of the whole photo as it would be exported, which can be a pixel more: some RAWs have an
+    /// odd number, and half of those is all that may have been read.
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// Width over height before cropping.
+    pub shape: f32 = 1.5
+}
+
+/// Which part to show: all of it, or a piece at full size around a point, as shares of the photo.
+@derive(Copy)
+pub enum Aim { All, Close { x: f32, y: f32 } }
+
+/// Develop a photo from its RAW, no longer than `side` pixels, or at full size when that is 0. The
+/// steps and their order are those of the window and of an export, so what you see is what you get.
+pub fn still(path: str, e: Edit, side: u64, aim: Aim, decoder: Decoder) -> Still needs { Metal, std.sys.Fs, std.sys.Env, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_head(fd, path)?
+    still_from(fd, mut head, home_dir(), e, side, aim, decoder)?
+}
+
+priv struct Prepared {
+    scene: Scene, shot: Shot, base: f32, shape: f32, fw: u64, fh: u64
+}
+
+/// A tight crop can require a full decode even at contact-sheet sizes.
+priv fn prepare_raw(fd: std.os.Fd, mut head: Head, e: Edit, side: u64, decoder: Decoder) -> Prepared
+    needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+{
+    let full = side == 0
+    loop {
+        let (scene, base, shot) = develop_raw(fd, mut head, e, full, decoder)?
+        let shape = scene.w.to_f32() / std.num.max(scene.h, 1).to_f32()
+        let c = e.crop.onto(shape)
+        let times = if full { 1 } else { shot.preview_scale() }
+        let (kw, kh) = c.size(scene.w, scene.h)
+        if times > 1 && side > std.num.max(kw, kh) { full = true; continue }
+        let (fw, fh) = c.size(scene.w * times, scene.h * times)
+        let (w, h) = if side > 0 { fit_in(kw, kh, side, side) } else { (kw, kh) }
+        return Prepared { scene: take_frame(move scene, c, w, h), shot: move shot, base, shape, fw, fh }
+    }
+}
+
+priv fn still_from(fd: std.os.Fd, mut head: Head, home: str, e: Edit, side: u64, aim: Aim, decoder: Decoder) -> Still
+    needs { Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+{
+    let ready = prepare_raw(fd, mut head, e, if aim is .All { side } else { 0 }, decoder)?
+    let w = ready.scene.w
+    let h = ready.scene.h
+    let out = Still { shot: move ready.shot, id: head.id, w: ready.fw, h: ready.fh, shape: ready.shape, pic: Pic { w, h } }
+    let detail = Detail {}
+    finish_frame(mut ready.scene, mut detail, .Release, e, ready.base, ready.fw, load_lut(home, e.lut)?, head.rgb is .Some(_), mut out.pic.px)
+    if aim is .Close { x, y } {
+        let pw = std.num.min(side, w)
+        let ph = std.num.min(side * 2 / 3, h)
+        let left = std.num.min(std.f32.max(x * w.to_f32() - pw.to_f32() * 0.5, 0.0).to_u64(), w - pw)
+        let top = std.num.min(std.f32.max(y * h.to_f32() - ph.to_f32() * 0.5, 0.0).to_u64(), h - ph)
+        let part = Pic { w: pw, h: ph, px: Vec.filled<u8>(pw * ph * 4, 255) }
+        paste(mut part, out.pic, left, top, 0, 0, pw, ph)
+        out.pic = move part
+    }
+    move out
+}
+
+/// Width over height of a photo as it is turned now, before cropping. That takes developing it, as the
+/// border some cameras trim is only known then.
+pub fn shape_when(path: str, e: Edit, decoder: Decoder) -> f32 needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = read_head(fd, path)?
+    let (s, _, _) = develop_raw(fd, mut head, e, false, decoder)?
+    s.w.to_f32() / std.num.max(s.h, 1).to_f32()
+}

@@ -1,0 +1,336 @@
+namespace hemolumen
+
+// Working the app from outside, for the command line and the agents that use it.
+//
+// One program at a time may write the saved edits: whoever holds `lock` in the app's folder. The window
+// holds it for as long as it is open and answers on a socket next to it, so a command sends its changes
+// there and they show up on screen. With no window open, the command takes the lock for a moment and
+// changes the file itself. Either way it is `carry_out` that does it.
+
+// ---- Changing photos ----
+
+/// One photo's work before and after. `photo` is its place in the window's list, when it is open there.
+priv struct Edited { photo: Option<u64> = .None, at: str, was: Work, now: Work }
+
+priv fn alike(a: Work, b: Work) -> bool { a.edit == b.edit && a.flag == b.flag }
+
+/// What a photo's work becomes.
+pub fn Ask.outcome(q: Ask, was: Work, t: Target) -> Work fails { Refusal } {
+    let w = was
+    w.id = t.id
+    if q.base != "" {
+        let .Some(from) = read_line(q.base) else { fail Refusal { code: "internal", message: "The edit to copy can't be read." } }
+        let e = from.1.edit
+        w.edit = if q.frame { e } else { Edit { turns: was.edit.turns, crop: was.edit.crop, ..e } }
+    }
+    if q.lut != 0 { w.edit.look = 0; w.edit.lut = q.lut; w.edit.strength = 100.0 }
+    if q.reset { w.edit = Edit { turns: w.edit.turns } }
+    let shape = t.shape
+    for s in q.set { let c = read_change(s)?; c.make(mut w.edit, mut shape)? }
+    match q.flag { "pick" => w.flag = .Pick, "reject" => w.flag = .Reject, "none" => w.flag = .None, _ => () }
+    w
+}
+
+/// The saved work for a photo, and the place to file it under. A photo that was moved brings its edits
+/// along; a copy next to the original doesn't take them.
+pub fn Book.find(b: Book, t: Target) -> (str, Work) needs { std.sys.Fs } {
+    let at = place(t.path)
+    if b.exactly(t.id, at) is .Some(w) { return (move at, w) }
+    if t.real != "" && t.real != t.path { let real = place(t.real); if b.exactly(t.id, real) is .Some(w) { return (move real, w) } }
+    if b.of_photo.lookup(t.id) is .Some(old) {
+        let folder = std.path.parent(t.path) ?? ""
+        let beside = place(folder) == (std.path.parent(old) ?? "") && (std.sys.Fs.exists(std.path.join(folder, std.path.file_name(old) ?? "?")) ?? false)
+        if !beside { if b.exactly(t.id, old) is .Some(w) { return (move at, w) } }
+    }
+    (move at, Work { id: t.id })
+}
+
+/// Do what was asked about photos. A command without a window comes with an `App` that has no photos
+/// open, so that everything goes by the saved file.
+pub fn carry_out(mut a: App, mut e: Eye, q: Ask, home: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if !e.can_save { return refuse("unreadable", "The saved edits in $home can't be read, so nothing was changed.") }
+    if a.drag is .Some(_) { return refuse("busy", "A slider is being dragged in the window.") }
+    try { if q.act == "undo" { take_back(mut a, mut e, home)? } else { change_photos(mut a, mut e, q, home)? } }
+    catch { Refusal { code, message } => refuse(code, message) }
+}
+
+/// Which of the open photos is where.
+priv fn open_places(a: App) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..a.photos.len() { out.insert(place(a.photos[i].path), i) }
+    move out
+}
+
+priv fn change_photos(mut a: App, mut e: Eye, q: Ask, home: str) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let open = open_places(a)
+    let all: Vec<Edited> = []
+    let same: u64 = 0
+    for t in q.photos {
+        let photo = open.lookup_str(place(t.path))
+        if photo is .None && t.real != "" { photo = open.lookup_str(place(t.real)) }
+        let (at, was) = if photo is .Some(i) {
+            identify(mut a, mut e, i, t.id)
+            if a.photos[i].work.id != t.id { fail Refusal { code: "replaced", message: "${t.path} is another photo now than when its folder was opened. Open the folder again." } }
+            (place(a.photos[i].path), a.photos[i].work)
+        } else { e.book.find(t) }
+        let now = q.outcome(was, t)?
+        if alike(now, was) { same += 1; continue }
+        all.push(Edited { photo, at: move at, was, now })
+    }
+    if !q.dry && all.len() > 0 { put_work(mut a, mut e, all, home, q.label)? }
+    Reply { changed: all.len(), same }
+}
+
+/// Make changes, save them, and note how to take them back. All of them or none.
+priv fn put_work(mut a: App, mut e: Eye, all: Vec<Edited>, home: str, label: str) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let marks = false
+    for x in all {
+        if x.photo is .Some(i) { if a.cropping && a.current() == .Some(i) && (x.now.edit.crop != x.was.edit.crop || x.now.edit.turns != x.was.edit.turns) {
+            fail Refusal { code: "busy", message: "${a.photos[i].name} is being cropped in the window." }
+        } }
+    }
+    for x in all {
+        if x.now.flag != x.was.flag { marks = true }
+        let .Some(i) = x.photo else { e.book.keep(x.at, x.now); continue }
+        if a.current() == .Some(i) && x.now.edit != x.was.edit { a.styles.sheet.open = false; checkpoint(mut a); change(mut a, x.now.edit) }
+        a.photos[i].work = x.now
+        a.photos[i].touched = true
+    }
+    a.unsaved = true
+    a.fresh = true
+    a.replan = true
+    if marks && a.show is .Picks { a.refilter() }
+    a.note = if all.len() == 1 { "A command changed ${std.path.file_name(all[0].at) ?? "a photo"}" } else { "A command changed ${all.len()} photos" }
+    if !save(mut a, mut e, home) { fail Refusal { code: "not-saved", message: "The edits couldn't be saved in $home. The disk may be full." } }
+    if label != "" { note_down(home, label, all) }
+}
+
+// ---- Taking things back. `undo.tsv` has a line for each command that changed something, then two lines
+// in the form of the saved file for each photo: how it was, and how it became.
+
+priv const KEEP: u64 = 100
+priv const KEEP_BYTES: u64 = 16000000
+
+priv fn read_notes(home: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(home, "undo.tsv")) ?? "" }
+
+priv fn note_down(home: str, label: str, all: Vec<Edited>) needs { std.sys.Fs, std.sys.Clock } {
+    let new = std.bytes.Bytes.new()
+    new.push_str("#\t${std.sys.Clock.wall().ns / 1000000000}\t${label.replace("\t", " ").replace("\n", " ")}\n")
+    for x in all { write_line(mut new, x.at, x.was); write_line(mut new, x.at, x.now) }
+    let old = read_notes(home)
+    let lines = old.lines()
+    let starts: Vec<u64> = []
+    for i in 0..lines.len() { if lines[i].starts_with("#\t") { starts.push(i) } }
+    // Forget the oldest when there are many, or when they take a lot of room.
+    let from = if starts.len() >= KEEP { starts[starts.len() + 1 - KEEP] } else { 0 }
+    let out = std.bytes.Bytes.new()
+    if old.len() < KEEP_BYTES { for i in from..lines.len() { out.push_str(lines[i]); out.push_byte('\n') } }
+    out.push_bytes(new)
+    // Being unable to undo is no reason to fail what has already been done and saved.
+    let _ = std.sys.Fs.write_atomic(std.path.join(home, "undo.tsv"), out) ?? ()
+}
+
+/// Undo the last command, except on photos that have been changed again since.
+priv fn take_back(mut a: App, mut e: Eye, home: str) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let lines = read_notes(home).lines()
+    let from = lines.len()
+    while from > 0 && !lines[from - 1].starts_with("#\t") { from -= 1 }
+    if from == 0 { fail Refusal { code: "nothing-to-undo", message: "No command has changed anything that can be undone." } }
+    let head = lines[from - 1].split("\t")
+    let label = if head.len() > 2 { head[2].clone() } else { "" }
+    let open = open_places(a)
+    let all: Vec<Edited> = []
+    let left: u64 = 0
+    let i = from
+    while i + 1 < lines.len() {
+        let before = read_line(lines[i])
+        let after = read_line(lines[i + 1])
+        i += 2
+        let .Some(was) = before else { continue }
+        let .Some(became) = after else { continue }
+        let photo = open.lookup_str(was.0)
+        if photo is .Some(k) { identify(mut a, mut e, k, was.1.id) }
+        let now = if photo is .Some(k) { a.photos[k].work } else { e.book.exactly(was.1.id, was.0) ?? Work { id: was.1.id } }
+        if now.id != was.1.id || !alike(now, became.1) { left += 1; continue }
+        all.push(Edited { photo, at: was.0.clone(), was: now, now: was.1 })
+    }
+    if all.len() > 0 { put_work(mut a, mut e, all, home, "")? }
+    let out = std.bytes.Bytes.new()
+    for k in 0..from - 1 { out.push_str(lines[k]); out.push_byte('\n') }
+    try { std.sys.Fs.write_atomic(std.path.join(home, "undo.tsv"), out)? } catch { std.sys.IoError { .. } => fail Refusal { code: "not-saved", message: "It was undone, but that couldn't be noted down in $home." } }
+    Reply { changed: all.len(), same: left, message: label }
+}
+
+// ---- The window's side ----
+
+/// Answer one call. What needs the window itself is left in `want_path` and `want_quit` for the loop.
+priv fn answer(mut a: App, mut e: Eye, q: Ask, home: str) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if q.v != SPEECH { return refuse("outdated", "The open window is another version of Hemolumen. Quit it and open it again.") }
+    match q.act {
+        "status" => a.report()
+        "library" => { save_library(mut a, home); if a.lib.dirty || !a.lib.writable { refuse("not-saved", "The library could not be saved.") } else { a.report() } }
+        "save" => if save(mut a, mut e, home) { a.report() } else { refuse("not-saved", "The window's edits couldn't be saved in $home.") }
+        "recipe" => recipe_command(mut a, home, q)
+        "change" | "undo" => carry_out(mut a, mut e, q, home)
+        "open" => { a.want_path = .Some(q.path.clone()); Reply {} }
+        "show" => {
+            for i in 0..a.photos.len() {
+                if a.photos[i].path != q.path && a.photos[i].path != q.real { continue }
+                if !(a.shown.contains(i)) { clear_filters(mut a) }
+                for k in 0..a.shown.len() { if a.shown[k] == i { go(mut a, k); break } }
+                see(mut a, .Photo)
+                a.fresh = true
+                return a.report()
+            }
+            a.want_path = .Some(q.path.clone())
+            Reply {}
+        }
+        "quit" => { a.want_quit = true; Reply {} }
+        _ => refuse("usage", "The window doesn't know how to do \"${q.act}\".")
+    }
+}
+
+pub fn App.report(a: App) -> Reply {
+    Reply {
+        folder: a.folder_path.clone()
+        photo: if a.current() is .Some(i) { a.photos[i].path.clone() } else { "" }
+        photos: a.photos.len(), shown: a.shown.len(), grid: a.mode is .Grid, picks_only: a.show is .Picks, scanning: a.scanning, exporting: a.exporting
+    }
+}
+
+
+/// How long a caller may take to say something, in nanoseconds, and how much they may say.
+priv const PATIENCE: u64 = 3000000000
+priv const MOST: u64 = 64000000
+priv const CALLERS: u64 = 16
+
+/// Answer everyone who has finished asking. This runs on the main thread, so it never waits: whoever
+/// is still talking is looked at again a moment later.
+pub fn hear(ear: std.os.Fd, mut a: App, mut e: Eye, home: str, mut writes: SaveState, replies: std.sync.Channel<WriteResult>) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    while a.callers.len() < CALLERS {
+        let line = try { std.sys.Unix.accept(ear)? } catch { std.sys.IoError { .. } => break }
+        // The socket is in a folder that is yours, but it costs nothing to ask who it is.
+        let who = try { Option<u32>.Some(std.sys.Unix.peer(line)?.uid()) } catch { std.sys.IoError { .. } => .None }
+        let ready = try { std.sys.Net.set_nonblocking(line, true)?; true } catch { std.sys.IoError { .. } => false }
+        if who == std.os.current_euid() && ready { a.callers.push(Caller { line: std.os.into_raw(move line), since: std.sys.Clock.now(), said: std.bytes.Bytes.new() }) } else { std.sys.Fs.close_quiet(move line) }
+    }
+    let still: Vec<Caller> = []
+    for c in std.mem.replace(mut a.callers, []) {
+        let line = std.os.from_raw(c.line)
+        let said = move c.said
+        let state = take_in(line, mut said, 1000000)
+        if state is .Talking && std.sys.Clock.now() - c.since < PATIENCE && said.len() < MOST {
+            still.push(Caller { line: std.os.into_raw(move line), since: c.since, said: move said })
+            continue
+        }
+        if state is .Done {
+            let reply = try {
+                let q = std.json.decode_bytes<Ask>(said)?
+                if q.act == "library" || q.act == "save" || q.act == "change" || q.act == "undo" { drain_writes(mut a, mut writes, replies) }
+                answer(mut a, mut e, q, home)
+            } catch { std.json.Bad { .. } => refuse("outdated", "The open window can't read that. It may be another version of Hemolumen.") }
+            let _ = std.sys.Net.send(line, "${std.json.encode(reply)}\n") ?? ()
+        }
+        std.sys.Fs.close_quiet(move line)
+    }
+    a.callers = move still
+}
+
+/// Hang up on whoever is left.
+pub fn hang_up(mut a: App) needs { std.sys.Fs } { for c in std.mem.replace(mut a.callers, []) { std.sys.Fs.close_quiet(std.os.from_raw(c.line)) } }
+
+@derive(Copy)
+priv enum Said { Talking, Done, Gone }
+
+/// Take in what there is. A long message comes a little at a time, so more is waited for as long as
+/// the last bit is no older than `pause` nanoseconds, though never for more than a frame or two. A
+/// message ends with its line: JSON has no line breaks inside.
+priv fn take_in(line: std.os.Fd, mut said: std.bytes.Bytes, pause: u64) -> Said needs { std.sys.Net, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let last = began
+    loop {
+        let n = try { Option<u64>.Some(std.sys.Net.recv_upto(line, mut said, 262144)?) } catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, std.sys.IoError { .. } => return .Gone }
+        let .Some(k) = n else {
+            let now = std.sys.Clock.now()
+            if now - last >= pause || now - began > 30000000 { return .Talking }
+            std.sys.Clock.sleep(std.time.Duration { ns: 20000 })
+            continue
+        }
+        last = std.sys.Clock.now()
+        if k == 0 { return .Gone }
+        if said.view_of()[said.len() - 1] == '\n' { return .Done }
+        if said.len() >= MOST { return .Gone }
+    }
+}
+
+// ---- The command's side ----
+
+pub fn socket_of(home: str) -> str { std.path.join(home, "control.sock") }
+
+/// Ask the open window. Nothing when there is none, or when it closed before it got to this: it
+/// answers as soon as something is done, so then nothing was.
+pub fn call(home: str, q: Ask) -> Option<Reply> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let line = try { std.sys.Unix.connect(socket_of(home))? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move line)
+    let silence = refuse("no-answer", "The Hemolumen window is open but didn't answer.")
+    try { std.sys.Net.send(line, "${std.json.encode(q)}\n")?; std.sys.Net.set_nonblocking(line, true)? } catch { std.sys.IoError { .. } => return .None }
+    let said = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    loop {
+        match take_in(line, mut said, 0) {
+            .Done => break
+            .Gone => return .None
+            .Talking => if std.sys.Clock.now() - began > 20000000000 { return .Some(silence) }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000 })
+    }
+    try { Option<Reply>.Some(std.json.decode_bytes<Reply>(said)?) } catch { std.json.Bad { .. } => .Some(refuse("outdated", "The open window is another version of Hemolumen. Quit it and open it again.")) }
+}
+
+/// Take the lock, or nothing when someone else has it. Closing the file gives it back, and so does
+/// the end of the program, however it comes.
+pub fn try_lock(home: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    let f = std.sys.Fs.open(std.path.join(home, "lock"), .ReadWriteCreate)?
+    let mine = try { std.sys.Fs.lock(f, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+    if mine { return .Some(move f) }
+    std.sys.Fs.close_quiet(move f)
+    .None
+}
+
+/// How long to wait for another command to finish, in nanoseconds.
+priv const TURN: u64 = 5000000000
+
+/// Have something done, by the window if it is open and here if it isn't.
+pub fn ask(home: str, q: Ask) -> Reply needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    loop {
+        let lock = try { try_lock(home)? } catch {
+            // Nothing can be written there, as in a sandbox. The window may be able to, and looking needs no lock.
+            std.sys.IoError { .. } => {
+                if call(home, q) is .Some(r) { return r }
+                if q.act == "save" { return Reply {} }
+                if q.act == "change" || q.act == "undo" || q.act == "recipe" { return refuse("not-saved", "Can't write in $home, where edits are kept.") }
+                return refuse("not-running", "Hemolumen isn't open, or can't be reached from here.")
+            }
+        }
+        if move lock is .Some(f) {
+            defer std.sys.Fs.close_quiet(move f)
+            if q.act == "save" { return Reply {} }
+            if q.act == "recipe" {
+                let a = App {}
+                load_styles(mut a, home)
+                return recipe_command(mut a, home, q)
+            }
+            if q.act != "change" && q.act != "undo" { return refuse("not-running", "Hemolumen isn't open. Run `hemolumen open FOLDER`.") }
+            let a = App {}
+            let e = Eye {}
+            load_book(mut e, mut a, home)
+            return carry_out(mut a, mut e, q, home)
+        }
+        let r = call(home, q)
+        if r is .Some(x) { if x.code != "busy" || std.sys.Clock.now() - began > TURN { return x } }
+        else if std.sys.Clock.now() - began > TURN { return refuse("busy", "Something else is using the saved edits in $home.") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}

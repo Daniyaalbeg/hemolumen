@@ -9,18 +9,22 @@ like. *Hemo* is blood, and a *lumen* is both a unit of light and the inside of a
 
 ## What it does
 
-- **Flips through RAW photos instantly.** The camera's own preview shows within a frame. The full RAW
-  replaces it about a third of a second after you stop.
-- **Color grading.** Light, white balance, an 8-color mixer, three grading wheels, grain and vignette.
-- **15 film looks** in the style of Fujifilm's simulations, each with a strength slider. They are
-  recipes made for this app, not Fujifilm's data, and won't match a camera exactly.
+- **Fast RAW browsing.** Hemolumen loads nearby camera previews as you move, then develops the RAW
+  when you stop.
+- **Searchable library.** Return to a folder where you left off, search across drives, rate photos,
+  collect a selection and compare two shots side by side. Save previews before unplugging a drive.
+- **Recipes.** Import 3D `.cube` LUTs, save and share grades, star favourites and apply a grade
+  to a selection or a whole shoot.
+- **Color grading.** Light, white balance, RGB curves, an 8-color mixer and three grading wheels.
+- **15 film looks** inspired by Fujifilm's simulations. Compare them on a contact sheet, adjust
+  the strength and add bloom, halation, grain or a vignette.
 - **Crop and straighten**, freely or to a set shape.
 - **Noise reduction** that measures how noisy each photo is, so a clean one is left alone.
 - **Lens correction** for Sony and Canon: distortion, dark corners and color fringes, from the numbers
   the camera stores in the file.
 - **Sharpening** that can leave skies and skin alone.
-- **Culling.** Pick or reject, then export one photo or every pick as JPEG.
-- **Works for agents too.** One command, `hemolumen`, does everything the window does.
+- **Culling.** Pick or reject, then export one photo, a selection or every pick as JPEG.
+- **Works for agents too.** Use `hemolumen` to search, preview, grade and export.
 - **Never writes to your photos.** Edits are kept in one text file in your Library folder.
 
 ![The crop tool](docs/crop.jpg)
@@ -37,7 +41,7 @@ A PowerShot G7 X Mark III photo as its lens drew it, and corrected:
 
 ## Build and run
 
-You need an Apple silicon Mac with macOS 26, Blood 0.0.19 and [LibRaw](https://www.libraw.org).
+You need an Apple silicon Mac with macOS 26, Blood 0.0.23 and [LibRaw](https://www.libraw.org).
 
 ```sh
 brew install libraw
@@ -51,15 +55,106 @@ Then click **Open** and choose a folder or a single photo.
 | ← → | Previous and next photo |
 | Return or E / Escape or G | Edit / library |
 | C | Crop. Return finishes, Escape cancels |
+| ⌘-click / Shift-click / ⌘A | Toggle a photo in the selection / select a range / select all shown |
+| 1–5 / 0 | Rate the selection / clear its rating |
+| B | Compare two photos. Use the arrows to change the candidate and Escape to finish |
 | P / X | Pick / reject. **Picks** at the top shows only picks |
 | Space, Z or double-click | Zoom to 1:1, then drag to look around |
 | \ | Before and after |
 | R | Rotate |
 | ⌘C / ⌘V | Copy edits to another photo. Its crop stays as it is |
 | ⌘Z / ⇧⌘Z | Undo / redo |
-| ⌘E | Export JPEG. With **Picks** showing, exports all of them |
+| ⌘E | Export the selection as JPEG. With no selection, export the current photo or all visible **Picks** |
 
 Double-click a slider or color wheel to reset it.
+
+## Browse a library
+
+Open any folder. The grid appears while Hemolumen reads the camera, lens, date and ISO in the
+background. **Folders** lists recent folders and their parent paths, including external drives.
+**All photos** searches across folders you've opened. Opening a folder again scans it for new files
+and returns to the last photo you were viewing there. Use **Refresh** after reconnecting a drive.
+
+- Type a filename or part of a camera or lens name. Click **Search ›** to cycle through individual
+  fields, or combine terms such as `camera:sony lens:35mm date:2018-03 iso>=400`. Missing camera
+  tags remain blank. Click **Any rating** to raise the minimum rating, or **Clear** to reset filters.
+- Select photos, open **Folders**, enter a collection name and click **Create**. Use **+** or **−**
+  to add or remove the selection. Click the collection name to filter the current folder. Use
+  **All photos** first to see members on different drives. Collections never move a file.
+- **Compare** pins one photo on the left. The right photo takes your rating, pick or rejection.
+  With three or more photos selected, the arrows step through just those candidates. **Swap**
+  makes the candidate your new reference.
+- **Save offline** queues a large preview for every photo shown by the current filters. Wait for
+  **Previews ready offline** before unplugging the drive. Browsing also caches thumbnails and
+  previews as time permits. You can search, rate, mark and compare saved previews offline.
+  Editing and JPEG export require the original. Run **Save offline** again after changing grades.
+
+The library lives under `~/Library/Application Support/Hemolumen` (or `HEMOLUMEN_HOME`).
+Back up `library.json` for ratings, collections and paths, `edits.tsv` for edits and picks,
+and `presets.json` plus `lut-*.bin` for custom looks. Paths in the library are absolute.
+The `previews-v1` folder contains disposable JPEGs. Automatic caching pauses around 2 GiB.
+**Save offline** can go beyond that limit. A background writer saves the catalogue and
+edit history while you work. The app waits for pending saves when you switch folders or quit.
+With the app closed, you can remove that folder to reclaim space. Offline previews then need
+to be rebuilt from the originals.
+
+## Film looks and recipes
+
+Open a photo and click **Recipes → Contact sheet**. Switch to **Film looks** to compare Natural
+and the 15 simulations with the same framing and other edits. The sheet develops the RAW once
+per lens correction setting on each page. Use the arrow keys to page through six previews at a
+time. Click one to apply it, or press Escape to keep the current grade. **Save page** writes a
+numbered JPEG.
+
+![Six film looks on one developed Sony RAW](docs/film.jpg)
+
+In **Edit → Tone curve**, drag one of the five points up or down. **RGB** changes all channels
+together. Red, Green and Blue fine-tune each channel after that. Double-click a point to return
+it to the diagonal, or click **Reset** to straighten the active curve. Under **Film effects**,
+**Bloom** spreads a soft glow around highlights and **Halation** adds a warm fringe to bright
+edges. Both spread light before the tone curve, so bright highlights keep their influence.
+Hemolumen uses Metal when available and falls back to the CPU automatically. Use **Grain**
+for the amount and **Grain size** for the texture. Press Z to inspect it.
+
+- **Save and compare.** Open **Recipes** from the library or editor, name the grade and click
+  **Save**. Click ☆ to put a recipe first. **Favourites** filters both the list and the contact
+  sheet. The first tile on the recipe sheet shows the current grade.
+- **Import and share.** **Share** writes a portable `.hrecipe` file with the grade and any LUT it
+  uses. The original image, its path, marks and framing stay private. **Import .cube or .hrecipe**
+  adds the look and applies it to the open photo. Click **×** to remove it from the list. Existing
+  edits keep working.
+- **Grade a shoot.** Filter the library or select the photos you want, open **Recipes**, then
+  choose a grade. Check the count under **Current grade**. **Apply** replaces the grades on the
+  selection, or on **all shown** when there is no selection. Each photo keeps its crop, rotation,
+  straightening, rating and marks. Wait for indexing to finish and reconnect offline originals first.
+- **Undo a batch.** Press ⌘Z immediately or click **Undo batch**. The app remembers the last batch
+  until you apply another, change folders or quit. Undo skips photos whose grades have since changed.
+
+A standalone LUT replaces the film look and starts at 100% **Strength**. Hemolumen keeps its
+own copy. Use a display RGB 3D cube with red varying fastest, 2–65 samples per axis and a file
+size up to 24 MB. `DOMAIN_MIN` and `DOMAIN_MAX` are optional. The importer doesn't handle 1D
+shapers or automatically convert from log.
+
+### Matching Fujifilm JPEGs
+
+Standard, Vivid, Soft, Chrome and Cinema were tuned against the camera JPEGs inside 18 CC0
+Fujifilm RAFs from [raw.pixls.us](https://raw.pixls.us). The corresponding camera modes were
+Provia, Velvia, Astia, Classic Chrome and Eterna. The other ten simulations are hand-tuned.
+The results are approximations. Camera settings, lighting and the RAW development pipeline
+all affect the match.
+
+To repeat the comparison, save the files listed in [check-fuji.py](scripts/check-fuji.py)
+as `3069.RAF`, `3914.RAF` and so on in one folder. With Pillow 13 installed, run
+
+```sh
+python3 scripts/check-fuji.py /path/to/RAFs --app build/hemolumen
+```
+
+The script compares averaged RGB patches away from the borders and accounts for the two
+Adobe RGB references. It fits corrections on 13 photos. The other five helped choose which
+corrections to keep, so their scores measure tuning on these examples. The two Eterna
+captures also show a similar scene. Use `--fit` with an uncalibrated build to see the suggested
+chroma and tone adjustments. Vivid and Soft use only the chroma adjustment.
 
 ## For agents and scripts
 
@@ -71,6 +166,8 @@ make install-cli                                      # links `hemolumen` into ~
 hemolumen sheet ~/Pictures/trip                       # 24 photos on one numbered JPEG
 hemolumen render A.ARW exposure=0.4 look=chrome       # try settings without saving them
 hemolumen set A.ARW exposure=0.4 look=chrome
+hemolumen presets --save Summer A.ARW
+hemolumen sheet A.ARW --recipes --json
 hemolumen copy A.ARW B.ARW C.ARW
 hemolumen undo
 hemolumen export ~/Pictures/trip --picks --to ~/Desktop/trip
@@ -107,10 +204,28 @@ That covers Sony's lossy compressed ARW and Canon's CR2 and CR3. Lossless and un
 oldest Sony DSLRs, reduced-size sRAW, a few PowerShots and every other brand go through LibRaw. You can
 switch decoders at the bottom of the edit panel.
 
+## Opening .raw files
+
+Hemolumen opens supported camera `.raw` files through LibRaw. It also reads headerless images
+with three 8-bit sRGB bytes per pixel in red, green, blue order and no padding between rows.
+The limit for these images is 32 megapixels and 32,768 pixels per side.
+
+For an exact size, put a plain text file named `image.size` beside `image.raw`. Write the width
+and height in pixels on one line, for example `1320 396`, then click **Refresh**. Without that
+file, Hemolumen estimates the dimensions when there is a clear match and labels them in **Edit**.
+If the dimensions are ambiguous, add the size file. Other headerless pixel formats need conversion.
+
 ## How fast
 
-An M4 Pro Mac, 10,000 photos on the internal drive, with other work running. The photos are
-copies of six files, so a cold external drive will be slower the first time.
+In two runs of the packaged app with the persistent library, the first screen of thumbnails was
+sharp in 179 ms with a fresh library and 83 ms on reopening. At 30 photos per second, the median
+time to show a preview was 5.9 ms in both runs. The timing starts in the window loop. Metadata
+indexing continues in the background. This test used 10,000 hard links to four RAW files on the
+internal drive, so it benefits from repeated reads of the same data. An external SSD with unique
+photos will have different timings.
+
+The earlier measurements below predate the persistent library. They used 10,000 copies of six
+files on the internal drive of an M4 Pro Mac with other work running.
 
 | | |
 |---|---|
@@ -124,8 +239,8 @@ copies of six files, so a cold external drive will be slower the first time.
 | Move a noise slider at 1:1 | about 35 ms |
 
 - **Flipping never waits for RAW.** Background threads decode the previews of the photos around you.
-- **Every color adjustment becomes one matrix, one curve and one color cube.** A slider costs the
-  same however many others are in use.
+- **Color adjustments share one matrix, one curve and one color cube.** RGB curves and imported
+  LUTs are folded into that cube. Glow effects add a separate pass only when enabled.
 - **Noise reduction, sharpening and cropping are kept.** They run before color, so they aren't redone
   while you grade.
 
@@ -149,29 +264,32 @@ and within about 6 near the edges.
 
 ## Not yet
 
-Masks, `.cube` files, correcting a lens by hand, export formats other than JPEG, and camera details in
+Masks, correcting a lens by hand, export formats other than JPEG, and camera details in
 exported files.
 
 ## The code
 
-| File | Does |
-|---|---|
-| `preview.blood` | Finds the JPEGs inside a RAW file |
-| `sensor.blood`, `crx.blood` | Blood's own decoders: Sony compressed ARW, Canon CR2 and CR3 |
-| `raw.blood`, `native/libraw_shim.c` | LibRaw, the one outside library |
-| `scene.blood` | Black level, white balance, highlight recovery, demosaic |
-| `lens.blood`, `gauge.blood` | Lens correction, and measuring a RAW against its JPEG |
-| `frame.blood`, `noise.blood`, `sharpen.blood` | Crop, straighten, noise reduction and sharpening |
-| `develop.blood`, `look.blood` | Sliders, color and the film looks |
-| `desk.blood`, `host.blood` | Background work, caches, the window loop |
-| `app.blood`, `view.blood` | State and interface |
-| `cli.blood`, `words.blood`, `skill.blood` | The command, the names of its settings, and the guide for agents |
-| `control.blood` | Changing photos from outside: the lock, the socket and undo |
-| `still.blood` | Pictures without a window: renders, sheets and their numbers |
-| `store.blood` | Saved edits: `~/Library/Application Support/Hemolumen/edits.tsv` |
+See the [architecture guide](ARCHITECTURE.md) for the compiler layers, renderer, job scheduling,
+persistence and tests. The app and CLI share a binary. Both use the same RAW development,
+film simulation and export code.
+
+`make check` needs the normal build tools and Python 3.11 or later. The full verification
+suite also needs Pillow. Its first run downloads about 102 MiB of checksum-verified, public
+domain RAW files from [raw.pixls.us](https://raw.pixls.us). It uses isolated libraries.
 
 ```sh
-make check                                       # types, lint, unit tests
+python3 -m venv /tmp/hemolumen-checks
+/tmp/hemolumen-checks/bin/python -m pip install Pillow==13.0.0
+make verify PYTHON=/tmp/hemolumen-checks/bin/python
+```
+
+Add `REQUIRE_METAL=1` to require real GPU execution or `RAW_FIXTURES=/path/to/folder` to
+use a local copy of the files in [the manifest](tests/photos/sources.tsv). For a specific check,
+use `make check-layers`, `make check-pictures`, `make check-window` or `make check-performance`.
+These last three run the signed bundle. The performance check uses 10,000 hard links.
+
+```sh
+make check                                       # build, types, dependencies, lint, tests, agent guide
 make check-live PHOTOS=FOLDER                    # commands against an open window
 build/hemolumen --race FILE...                   # LibRaw against Blood, with every value compared
 build/hemolumen --same FILE...                   # the same, from file to finished scene
@@ -183,6 +301,7 @@ build/hemolumen --noise FILE...                  # how noisy a photo is
 build/hemolumen --tour FOLDER OUTPUT/live        # timings in a real window
 build/hemolumen --tour FOLDER OUTPUT/pictures    # the screenshots above
 build/hemolumen --try FOLDER OUTPUT/try          # real mouse and key events, checked
+build/hemolumen --try FOLDER OUTPUT/library      # library and LUT checks, use a scratch HEMOLUMEN_HOME
 build/hemolumen --try FOLDER OUTPUT/swap         # switch folders while they load
 ```
 
@@ -196,7 +315,8 @@ public domain samples from [raw.pixls.us](https://raw.pixls.us).
 
 ## License
 
-[MIT](LICENSE), apart from two files that were written from LibRaw's code and are under its
-[CDDL 1.0](LICENSES/CDDL-1.0.txt): `src/crx.blood`, the CR3 decoder, and `native/masked_border.h`, a few
-lines that find the covered edge of a Canon sensor. If you share a changed version of either, share its
-source under the same license.
+[MIT](LICENSE) covers the project except for three files derived from LibRaw and covered by
+[CDDL 1.0](LICENSES/CDDL-1.0.txt). The CR3 decoder is in [crx.blood](src/decode/crx.blood)
+and [crx_lossy.blood](src/decode/crx_lossy.blood). [masked_border.h](native/masked_border.h)
+finds the covered edge of a Canon sensor. If you distribute changes to these files, share
+their source under the same license.

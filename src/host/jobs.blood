@@ -1,0 +1,112 @@
+namespace hemolumen
+
+pub fn act(job: Job, decoder: Decoder) -> Done needs { Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, image.Error, Unreadable } {
+    if job.kind is .Contact {
+        let pics = contact_pics(job.path, job.home, job.entries, 640, decoder) ?? []
+        return .Contact { photo: job.photo, serial: job.batch, pics: move pics }
+    }
+    if job.offline {
+        if cached_result(job, job.known, true) is .Some(d) { return move d }
+        fail Unreadable {}
+    }
+    let fd = std.sys.Fs.open(job.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // A matching index entry avoids reading the half-megabyte RAW header on every cache hit.
+    if job.known != 0 && job.size > 0 && job.kind is .Thumb | .Flip | .Store {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.len == job.size && source_stamp(job.path, st.modified.ns) == job.modified && cached_result(job, job.known, false) is .Some(d) {
+            return move d
+        }
+    }
+    let head = read_head(fd, job.path)?
+    let id = head.id
+    let photo = job.photo
+    let turns = job.edit.turns
+    match job.kind {
+        .Contact => fail Unreadable {}
+        .Quick => {
+            let pic = if head.tables.pick(1) is .Some(j) && j.w > 0 && j.w <= 700 { camera_pic(fd, mut head, 1, 1, turns, job.w, job.h)? } else { Pic {} }
+            if pic.w == 0 { fail Unreadable {} }
+            trim_bars(mut pic)
+            if !job.edit.crop.whole() { pic = framed(pic, job.edit.as_shot(), Lens {}, Lut {}, false) }
+            .Pic { kind: job.kind, photo, id, edit: job.edit, pic: move pic }
+        }
+        .Thumb | .Flip | .Store => {
+            if job.cache != "" && (job.known != id || job.size == 0) && cached_result(job, id, false) is .Some(d) { return move d }
+            let lut = load_lut(job.home, job.edit.lut)?
+            // A thumbnail can come from any picture with enough detail. Flipping wants about a
+            // screen's worth, and the medium preview decodes ten times faster than the full one.
+            // A cropped one starts from a larger picture, so that what is kept still has the detail.
+            let c = job.edit.crop
+            let least: u32 = if job.kind is .Thumb { 400 } else { 1000 }
+            let edge = std.f32.min(least.to_f32() / std.f32.max(c.w, c.h), 60000.0).to_u32()
+            let minimum: u64 = if job.cache == "" { 0 } else if job.kind is .Thumb { 400 } else { 1600 }
+            let room_w = (std.num.max(job.w, minimum).to_f32() / c.w).to_u64()
+            let room_h = (std.num.max(job.h, minimum).to_f32() / c.h).to_u64()
+            let pic = camera_pic(fd, mut head, edge, least, turns, room_w, room_h)?
+            if pic.w == 0 {
+                // No usable picture inside, as in some DNGs and scans: develop one.
+                let (scene, base, shot) = develop_raw(fd, mut head, job.edit, false, decoder)?
+                let crop = c.onto(scene.w.to_f32() / scene.h.to_f32())
+                let (kw, kh) = crop.size(scene.w, scene.h)
+                let (fw, _) = crop.size(scene.w * shot.preview_scale(), 1)
+                let (w, h) = fit_in(kw, kh, std.num.max(job.w, minimum), std.num.max(job.h, minimum))
+                let plain = take_frame(move scene, crop, w, h)
+                pic = Pic { w, h }
+                let detail = Detail {}
+                finish_frame(mut plain, mut detail, .Release, job.edit, base, fw, lut, head.rgb is .Some(_), mut pic.px)
+            } else {
+                let lens = if head.rgb is .None && job.edit.lens is .Always { preview_lens(fd, head, pic)? } else { Lens {} }
+                if !job.edit.untouched() || !c.whole() || !lens.idle() { pic = framed(pic, job.edit, lens, lut, head.rgb is .Some(_)) }
+            }
+            if job.kind is .Store {
+                if store_picture(job, id, pic) == 0 { fail Unreadable {} }
+                return .Stored { batch: job.batch, ok: true }
+            }
+            .Pic { kind: job.kind, photo, id, edit: job.edit, pic: move pic, fresh: job.cache != "" }
+        }
+        .Half | .Full => {
+            let full = job.kind is .Full
+            let t0 = std.perf.now_ns()
+            let (scene, base, shot) = develop_raw(fd, mut head, job.edit, full, decoder)?
+            .Developed { photo, id, turns, lens: job.edit.lens, full, scene: move scene, base, shot: move shot, took: std.perf.now_ns() - t0 }
+        }
+        .Looks => {
+            let pic = camera_pic(fd, mut head, 400, 400, turns, LOOK_W, LOOK_H)?
+            if pic.w == 0 { fail Unreadable {} }
+            let s = jpeg_scene(pic)
+            let pics: Vec<Pic> = []
+            for i in 0..LOOKS.len() {
+                let px: Vec<u8> = []
+                draw_frame(s, color_recipe(Edit { look: i, turns, ..Edit {} }, s.cam, s.white, 1.0, head.rgb is .Some(_)), mut px)
+                pics.push(Pic { w: s.w, h: s.h, px: move px })
+            }
+            .Looks { photo, edit: job.edit, pics: move pics }
+        }
+        .Export => {
+            let done = still_from(fd, mut head, job.home, job.edit, 0, .All, decoder)?
+            let jpeg = image.jpeg_encode(image.Image { w: done.pic.w.to_u32(), h: done.pic.h.to_u32(), pixels: move done.pic.px }, 93)?
+            std.sys.Fs.write_atomic(job.to, jpeg)?
+            .Exported { path: job.to.clone(), ok: true }
+        }
+    }
+}
+
+/// The camera's picture with an edit's crop and colours. It isn't sharpened: the camera has done that.
+priv fn framed(p: Pic, e: Edit, lens: Lens, lut: Lut, srgb: bool) -> Pic needs { Metal, std.tasks.Tasks } {
+    let c = e.crop.onto(p.w.to_f32() / std.num.max(p.h, 1).to_f32())
+    let s = jpeg_scene(p)
+    if !lens.idle() { s = correct(s, lens) }
+    let (w, h) = c.size(s.w, s.h)
+    s = take_frame(move s, c, w, h)
+    let out = Pic { w: s.w, h: s.h }
+    draw_frame(s, styled(e, s, 1.0, lut, srgb), mut out.px)
+    out
+}
+
+/// A small picture as the library shows it, from the camera's own JPEG with the edit on top. Empty when
+/// the file can't be read.
+pub fn thumbnail(home: str, path: str, e: Edit, w: u64, h: u64) -> Pic needs { Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } {
+    let done = try { act(Job { kind: .Thumb, photo: 0, home: home.clone(), path: path.clone(), edit: e, w, h }, .Blood)? } catch { std.sys.IoError { .. } | Unreadable { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Done.Failed { kind: .Thumb, photo: 0 } }
+    if move done is .Pic { pic, .. } { move pic } else { Pic {} }
+}

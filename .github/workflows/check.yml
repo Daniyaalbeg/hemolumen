@@ -1,0 +1,41 @@
+name: Hemolumen checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install verified Blood 0.0.23 for Apple silicon
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          name=blood-0.0.23-macos-arm64.tar.gz
+          curl -fsSL --retry 3 --proto '=https' -o "$name" "https://github.com/anomalyco/blood/releases/download/v0.0.23/$name"
+          echo "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  $name" | shasum -a 256 -c -
+          mkdir toolchain
+          tar -xzf "$name" -C toolchain
+          chmod +x toolchain/blood
+          echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"
+          echo "BLOOD_STD_STORE=$RUNNER_TEMP/toolchain/std-store" >> "$GITHUB_ENV"
+      - name: Install photo dependencies
+        run: |
+          brew install libraw python@3.14
+          "$(brew --prefix python@3.14)/bin/python3.14" -m venv "$RUNNER_TEMP/photos"
+          "$RUNNER_TEMP/photos/bin/python" -m pip install Pillow==13.0.0
+          blood pkg fetch
+      - name: Compile layers, test, sign, compare RAWs and measure the editor
+        run: make verify PYTHON="$RUNNER_TEMP/photos/bin/python"

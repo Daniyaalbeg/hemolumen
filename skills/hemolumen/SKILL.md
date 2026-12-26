@@ -6,8 +6,7 @@ license: MIT
 
 # Hemolumen
 
-Hemolumen is a RAW photo editor. The `hemolumen` command does what its window does, on this Mac alone:
-nothing is uploaded. Commands work whether or not the window is open. When it is, the person sees every
+Hemolumen is a local RAW photo editor. The `hemolumen` command searches, previews, grades and exports photos on this Mac. Nothing is uploaded. Commands work whether or not the window is open. When it is, the person sees every
 change as you make it, and can undo it there.
 
 Photo files are never written to. Settings are kept apart from them, and `hemolumen undo` takes back
@@ -35,6 +34,24 @@ If that isn't found, the command is inside the app: `Hemolumen.app/Contents/MacO
 4. **Save.** Give the same settings to `set`:
    `hemolumen set PHOTO exposure=0.4 look=chrome temperature=8`
 5. **Check** with another `render`, and go on in small steps with `+=` and `-=`.
+
+## Library and custom looks
+
+- Search the saved index with `hemolumen library camera:sony date:2024 --stars 3 --json` or
+  `hemolumen library --collection Shortlist --json`. Paths may be offline. Connect the originals
+  before rendering or exporting.
+- `hemolumen presets --json` lists imported LUTs and saved grades by name. Try one with
+  `hemolumen render PHOTO --preset Summer` or `hemolumen sheet FOLDER --preset Summer`.
+  Save with `hemolumen set PHOTO --preset Summer`. A grade preserves the target's framing.
+  A LUT replaces the film look. Use `look=natural` to clear it.
+- Use `hemolumen presets --save Summer PHOTO` to save the current grade. Import with
+  `hemolumen presets --import FILE` (.cube or .hrecipe). Star a saved grade with
+  `hemolumen presets --favorite Summer`. Export a recipe with its LUT using
+  `hemolumen presets --share Summer -o Summer.hrecipe`.
+- Compare a single developed RAW with `hemolumen sheet PHOTO --recipes --json`. Add
+  `--favorites` to narrow the sheet. The first cell shows the current grade.
+- Try `curve=3,21,50,79,98` or `red-curve`, `green-curve` and `blue-curve` with five output
+  percentages. For highlight glow and texture try `bloom=12 halation=15 grain=10 grain-size=2`.
 
 ## Which photos
 

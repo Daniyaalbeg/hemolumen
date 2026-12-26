@@ -1,0 +1,18 @@
+namespace hemolumen
+
+/// Add quarter turns to an EXIF orientation.
+pub fn add_turns(turn: u8, turns: u64) -> u8 {
+    let t = match turn { 2 => 1, 4 => 3, 5 => 6, 7 => 8, _ => turn }
+    for _ in 0..turns % 4 { t = match t { 1 => 6, 6 => 3, 3 => 8, _ => 1 } }
+    t
+}
+
+/// Which corrections to make.
+@derive(Copy, Eq)
+pub enum Fix {
+    /// What the camera did in its own JPEG, so that the two line up.
+    Camera
+    /// Everything the file has numbers for.
+    Always
+    Never
+}

@@ -1,0 +1,80 @@
+namespace hemolumen
+
+/// A picture in numbers, from 0 to 255 as in the finished file.
+@derive(Copy)
+pub struct Numbers {
+    /// How bright the darkest twentieth, the middle and the brightest twentieth are.
+    pub dark: u64 = 0
+    pub middle: u64 = 0
+    pub bright: u64 = 0
+    /// The average red, green and blue.
+    pub mean: [f32; 3] = [0.0, 0.0, 0.0]
+    /// How much of the picture is pure black, and has red, green or blue at its limit, in percent.
+    pub black: f32 = 0.0
+    pub blown: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+pub fn numbers_of(p: Pic) -> Numbers {
+    let n = p.w * p.h
+    let out = Numbers {}
+    if n == 0 || p.px.len() < n * 4 { return out }
+    let bins = Vec.filled<u64>(256, 0)
+    let sum: [u64; 3] = [0, 0, 0]
+    let blown: [u64; 3] = [0, 0, 0]
+    let black: u64 = 0
+    for i in 0..n {
+        let c = p.px.view_of()[i * 4..i * 4 + 4]
+        for k in 0..3u64 { sum[k] += c[k].to_u64(); if c[k] >= 254 { blown[k] += 1 } }
+        if c[0] <= 1 && c[1] <= 1 && c[2] <= 1 { black += 1 }
+        bins[(c[0].to_u64() * 2126 + c[1].to_u64() * 7152 + c[2].to_u64() * 722 + 5000) / 10000] += 1
+    }
+    let share = 100.0 / n.to_f32()
+    out.black = black.to_f32() * share
+    for k in 0..3u64 { out.mean[k] = sum[k].to_f32() / n.to_f32(); out.blown[k] = blown[k].to_f32() * share }
+    let seen: u64 = 0
+    for b in 0..256u64 {
+        let before = seen
+        seen += bins[b]
+        if before * 20 < n { out.dark = b }
+        if before * 2 < n { out.middle = b }
+        if before * 20 < n * 19 { out.bright = b }
+    }
+    out
+}
+
+/// Whether a crop shows the same part of a photo on the camera's preview, which you flip through, as
+/// on the RAW: the shift, in preview pixels, at which the two pictures agree best.
+pub fn crop_lines_up(path: str, crop: Crop, turns: u64) -> str needs { Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, image.Error, Unreadable } {
+    let edit = Edit { crop, turns }
+    let .Pic { pic, .. } = act(Job { kind: .Flip, photo: 0, path: path.clone(), edit, w: 900, h: 900 }, .Blood)? else { return "no preview" }
+    let .Developed { scene, base, .. } = act(Job { kind: .Half, photo: 0, path: path.clone(), edit }, .Blood)? else { return "no RAW" }
+    let c = Crop { shape: scene.w.to_f32() / scene.h.to_f32(), ..crop }.within(scene.w.to_f32() / scene.h.to_f32())
+    let (w, h) = c.size(scene.w, scene.h)
+    let s = shrink(cut(scene, c, 0, 0, w, h), pic.w, pic.h)
+    let px: Vec<u8> = []
+    render(s, recipe(edit, s.cam, s.white, base), mut px)
+    let best: f64 = 0.0
+    let at: (i64, i64) = (99, 99)
+    for dy in -8..9i64 { for dx in -8..9i64 {
+        let n: f64 = 0.0
+        let a: f64 = 0.0
+        let b: f64 = 0.0
+        let aa: f64 = 0.0
+        let bb: f64 = 0.0
+        let ab: f64 = 0.0
+        let y: i64 = 10
+        while y + 10 < pic.h.to_i64() {
+            let x: i64 = 10
+            while x + 10 < pic.w.to_i64() {
+                let p = pic.px[(y.to_u64() * pic.w + x.to_u64()) * 4 + 1].to_f64()
+                let q = px[((y + dy).to_u64() * pic.w + (x + dx).to_u64()) * 4 + 1].to_f64()
+                n += 1.0; a += p; b += q; aa += p * p; bb += q * q; ab += p * q
+                x += 3
+            }
+            y += 3
+        }
+        let r = (ab - a * b / n) / std.f64.sqrt(std.f64.max((aa - a * a / n) * (bb - b * b / n), 1.0))
+        if r > best { best = r; at = (dx, dy) }
+    } }
+    "${pic.w}x${pic.h}, best match ${best} at shift ${at.0}, ${at.1}"
+}

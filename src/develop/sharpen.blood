@@ -1,0 +1,127 @@
+namespace hemolumen
+
+// Sharpening. It works on brightness alone, measured in stops, so it can't shift colours and bright
+// and dark edges are treated alike. It runs before the colour work and its result is kept, so moving
+// any other slider costs the same as if it weren't there.
+
+/// How to sharpen: `amount` and `masking` from 0 to 100, `radius` in pixels of the scene at hand.
+@derive(Copy, Eq)
+pub struct Edge { pub amount: f32 = 0.0, pub radius: f32 = 1.0, pub masking: f32 = 0.0 }
+
+/// An edit's sharpening for a picture shown at `scale` times its full size. Fine detail vanishes when
+/// a photo is shrunk, and so does what sharpening does to it.
+pub fn Edit.edge(e: Edit, scale: f32) -> Edge { Edge { amount: e.sharpen, radius: e.radius * scale, masking: e.masking } }
+
+/// Below this radius a pixel's neighbours count for so little that nothing would change.
+pub fn Edge.idle(k: Edge) -> bool { k.amount <= 0.0 || k.radius < 0.28 }
+
+/// How many pixels around a part have to be there for it to come out as it would in the whole.
+pub fn Edge.margin(k: Edge) -> u64 { if k.idle() { 0 } else { std.f32.ceil(k.radius * 2.5).to_u64() + 1 } }
+
+priv const DEEP: f32 = 0.012
+
+/// Sharpen the `w` by `h` part of `s` at (x0, y0). `base` is the exposure the photo is shown at,
+/// which decides what counts as shadow: noise there is left alone.
+pub fn sharpen(s: Scene, k: Edge, base: f32, x0: u64, y0: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    if k.idle() || w == 0 || h == 0 || x0 + w > s.w || y0 + h > s.h { return crop(s, x0, y0, w, h) }
+    let sw = s.w
+    let sh = s.h
+    let c = s.cam
+    let y: [f32; 3] = [
+        (0.2126 * c[0] + 0.7152 * c[3] + 0.0722 * c[6]) * base
+        (0.2126 * c[1] + 0.7152 * c[4] + 0.0722 * c[7]) * base
+        (0.2126 * c[2] + 0.7152 * c[5] + 0.0722 * c[8]) * base
+    ]
+    let reach = std.num.min(std.f32.ceil(k.radius * 2.5).to_u64(), 8)
+    let g: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let sum: f32 = 0.0
+    for i in 0..reach + 1 {
+        let d = i.to_f32() / k.radius
+        g[i] = std.f32.exp2(- 0.7213475 * d * d)
+        sum += if i == 0 { g[i] } else { 2.0 * g[i] }
+    }
+    for i in 0..reach + 1 { g[i] = g[i] / sum }
+    // Each row holds its brightness in stops, then the same blurred sideways.
+    let stops = Vec.filled<f32>(sw * sh * 2, 0.0)
+    let src = s.px.view_of()
+    std.tasks.par_for_chunks_mut(mut stops, sw * 2 * 16) { i, mut rows =>
+        for r in 0..rows.len() / (sw * 2) { stops_row(src, (i * 16 + r) * sw * 4, sw, y, g, reach, mut rows[r * sw * 2..(r + 1) * sw * 2]) }
+    }
+    let px = Vec.filled<f16>(w * h * 4, 0.0)
+    let lit = stops.view_of()
+    std.tasks.par_for_chunks_mut(mut px, w * 4 * 16) { i, mut rows =>
+        let soft = Vec.filled<f32>(w, 0.0)
+        for r in 0..rows.len() / (w * 4) { sharp_row(src, lit, sw, sh, x0, y0 + i * 16 + r, y, k, g, reach, mut soft, mut rows[r * w * 4..(r + 1) * w * 4]) }
+    }
+    Scene { w, h, px: move px, cam: s.cam, white: s.white, noise: s.noise }
+}
+
+
+/// 2 to the power `x`, for `x` between -1 and 1, within 0.0001.
+@inline(always)
+priv fn quick_exp2(x: f32) -> f32 { 1.0 + x * (0.6931472 + x * (0.2402265 + x * (0.0555041 + x * (0.0096181 + x * 0.0013333)))) }
+
+@overflow(wrap)
+priv fn stops_row(src: [f16], at: u64, w: u64, y: [f32; 3], g: [f32; 9], reach: u64, mut row: [f32]) {
+    for x in 0..w {
+        let v = src[at + x * 4].to_f32() * y[0] + src[at + x * 4 + 1].to_f32() * y[1] + src[at + x * 4 + 2].to_f32() * y[2]
+        row[x] = quick_log2(std.f32.max(v, 0.0) + DEEP)
+    }
+    let x: u64 = 0
+    while x < w {
+        if x >= reach && x + reach + 8 <= w {
+            let v = std.simd.f32x8.load_slice(row, x) * std.simd.f32x8.splat(g[0])
+            for i in 1..reach + 1 { v = v + (std.simd.f32x8.load_slice(row, x - i) + std.simd.f32x8.load_slice(row, x + i)) * std.simd.f32x8.splat(g[i]) }
+            std.simd.f32x8.store_slice(v, mut row, w + x)
+            x += 8
+        } else {
+            let v = row[x] * g[0]
+            for i in 1..reach + 1 { v += (row[if x >= i { x - i } else { 0 }] + row[std.num.min(x + i, w - 1)]) * g[i] }
+            row[w + x] = v
+            x += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn sharp_row(src: [f16], lit: [f32], sw: u64, sh: u64, x0: u64, y: u64, tint: [f32; 3], k: Edge, g: [f32; 9], reach: u64, mut soft: Vec<f32>, mut out: [f16]) {
+    let w = out.len() / 4
+    let acc = soft.slice_mut(0, w)
+    // Blur downwards.
+    let mid = y * sw * 2 + sw + x0
+    for x in 0..w { acc[x] = lit[mid + x] * g[0] }
+    for i in 1..reach + 1 {
+        let up = (if y >= i { y - i } else { 0 }) * sw * 2 + sw + x0
+        let down = std.num.min(y + i, sh - 1) * sw * 2 + sw + x0
+        let q = std.simd.f32x8.splat(g[i])
+        let x: u64 = 0
+        while x + 8 <= w {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(acc, x) + (std.simd.f32x8.load_slice(lit, up + x) + std.simd.f32x8.load_slice(lit, down + x)) * q, mut acc, x)
+            x += 8
+        }
+        while x < w { acc[x] += (lit[up + x] + lit[down + x]) * g[i]; x += 1 }
+    }
+    let power = k.amount * 0.018
+    let above = (if y > 0 { y - 1 } else { 0 }) * sw * 2 + sw
+    let below = std.num.min(y + 1, sh - 1) * sw * 2 + sw
+    let line = y * sw * 2
+    let need = k.masking * 0.008
+    let share = std.f32.min(k.masking * 0.05, 1.0)
+    for x in 0..w {
+        let p = lit[line + x0 + x]
+        let d = (p - acc[x]) * power
+        if share > 0.0 {
+            // Only where brightness changes over a few pixels, so skies and skin stay smooth.
+            let l = if x0 + x > 0 { x0 + x - 1 } else { 0 }
+            let r = std.num.min(x0 + x + 1, sw - 1)
+            let slope = std.f32.abs(lit[line + sw + r] - lit[line + sw + l]) + std.f32.abs(lit[below + x0 + x] - lit[above + x0 + x])
+            d = d * (1.0 - share * (1.0 - smooth(need * 0.35, need, slope)))
+        }
+        // Hold back what would become a halo, and fade out into the noise of deep shadows.
+        d = d / (1.0 + std.f32.abs(d) * 1.1)
+        let v = std.simd.f16x4.load_slice(src, (y * sw + x0 + x) * 4).to_f32()
+        let light = std.f32.max(v.lane(0) * tint[0] + v.lane(1) * tint[1] + v.lane(2) * tint[2], 0.0)
+        let gain = quick_exp2(d * light / (light + DEEP))
+        std.simd.f16x4.store_slice((v * std.simd.f32x4.from_array([gain, gain, gain, 1.0])).to_f16(), mut out, x * 4)
+    }
+}

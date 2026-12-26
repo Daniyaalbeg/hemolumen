@@ -1,0 +1,226 @@
+namespace hemolumen
+
+// The window's side of things: takes finished work from the desk, decides what is wanted next, and
+// draws the current photo. This all runs on the main thread, so nothing here decodes a file.
+
+/// `NOBODY` as the photo means it holds nothing.
+priv const NOBODY: u64 = 0xffffffffffffffff
+
+/// A developed RAW held for editing.
+priv struct Raw { photo: u64 = NOBODY, turns: u64 = 0, lens: Fix = .Camera, scene: Scene = Scene {}, base: f32 = 1.0, shot: Shot = Shot {} }
+
+/// What a prepared scene was made from.
+@derive(Copy, Eq)
+priv struct Cut { photo: u64 = NOBODY, full: bool = false, crop: Crop = Crop {}, x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+
+/// A window-size picture kept for flipping back and forth.
+priv struct Kept { photo: u64, edit: Edit, pic: Pic }
+
+/// Pixels and caches behind what's on screen.
+pub struct Eye {
+    half: Raw = Raw {}
+    full: Raw = Raw {}
+    /// The RAW cropped and shrunk to the window, and the same sharpened. Each is kept until something
+    /// it was made from changes, which moving a colour slider doesn't.
+    plain: Scene = Scene {}
+    plain_for: Cut = Cut {}
+    detail: Detail = Detail {}
+    /// The photo leaning on its sheet, while you crop.
+    sheet: Scene = Scene {}
+    /// The part on screen when zoomed in, finished but for its colours, and what it was made from.
+    close: Scene = Scene {}
+    close_for: Cut = Cut {}
+    close_edge: Edge = Edge {}
+    close_calm: Calm = Calm {}
+    /// The same before sharpening, with a margin around it, and where that starts.
+    near: Scene = Scene {}
+    near_for: Cut = Cut {}
+    near_calm: Calm = Calm {}
+    /// A photo whose full-size RAW couldn't be read.
+    no_full: u64 = NOBODY
+    flips: Vec<Kept> = []
+    out: Vec<u8> = []
+    histo: Vec<u8> = []
+    /// The texture the current photo is drawn into, and the flip it holds, if any.
+    screen: ui.ImageId = ui.ImageId.none()
+    holds: Option<u64> = .None
+    /// Photos with no tiny picture inside.
+    no_quick: Set<u64> = Set.new()
+    book: Book = Book {}
+    /// The places of the photos that are open, hashed.
+    here: Set<u64> = Set.new()
+    can_save: bool = true
+    /// How good the picture on screen is: 0 nothing, 1 thumbnail, 2 camera JPEG, 3 RAW.
+    pub grade: u64 = 0
+    /// Time spent on each step, for `--tour`.
+    pub took: [Vec<u64>; 5] = [[], [], [], [], []]
+}
+
+priv const FLIPS: u64 = 26
+priv const WINDOW: u64 = 1
+
+pub fn Eye.flip(e: Eye, photo: u64) -> Option<u64> {
+    for i in 0..e.flips.len() { if e.flips[i].photo == photo { return .Some(i) } }
+    .None
+}
+
+// ---- Finished work ----
+
+/// Which job a result came from.
+priv fn finished(d: Done) -> Option<(Kind, u64)> {
+    match d {
+        .Pic { kind, photo, .. } => .Some((kind, photo))
+        .Developed { photo, full, .. } => .Some((if full { Kind.Full } else { Kind.Half }, photo))
+        .Contact { photo, .. } => .Some((Kind.Contact, photo))
+        .Looks { photo, .. } => .Some((Kind.Looks, photo))
+        .Failed { kind, photo, .. } => .Some((kind, photo))
+        _ => .None
+    }
+}
+
+/// A photo is listed with a guess, the work last saved for its place. Once it turns out to be another
+/// photo, its own work replaces the guess, except for what you changed in the meantime.
+priv fn settle_work(now: Work, guess: Work, own: Work) -> Work {
+    let out = own
+    if now.edit != guess.edit { out.edit = now.edit }
+    if now.flag != guess.flag { out.flag = now.flag }
+    out
+}
+
+/// Settle which saved work belongs to a photo, now that its file has been read.
+priv fn identify(mut a: App, mut e: Eye, i: u64, id: u64) {
+    if a.photos[i].sure { return }
+    a.photos[i].sure = true
+    let had = a.photos[i].work
+    if had.id == id { return }
+    // A photo that has moved brings its edits along. A second copy doesn't take them from the first.
+    let saved: Option<Work> = .None
+    if e.book.exactly(id, place(a.photos[i].path)) is .Some(w) { saved = .Some(w) }
+    else if e.book.of_photo.get_view(id) is .Some(at) { if !e.here.contains(std.hash.fnv1a(at)) { saved = e.book.exactly(id, at) } }
+    a.photos[i].work = settle_work(had, e.book.guess(place(a.photos[i].path)), saved ?? Work {})
+    a.photos[i].work.id = id
+    a.fresh = true
+    if a.photos[i].work.edit != had.edit { a.redraw = true; a.replan = true }
+}
+
+priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<std.sync.Mutex<Desk>>, move sent: Sent) needs { ui.WindowHost } {
+    let stale = sent.round != a.round
+    let done = move sent.done
+    if stale {
+        // Late work for a folder that is no longer open. Only exports still matter.
+        match done {
+            .Exported { .. } | .Failed { kind: .Export, .. } => if a.exporting > 0 { a.exporting -= 1; a.fresh = true }
+            _ => ()
+        }
+        return
+    }
+    match move done {
+        .Contact { photo, serial, pics } => {
+            if a.styles.sheet.open && serial == a.styles.sheet.serial && a.current() == .Some(photo) {
+                if pics.len() != a.styles.sheet.entries.len() { a.styles.sheet.failed = true; a.fresh = true }
+                else { show_samples(mut a, mut sh, move pics) }
+            }
+        }
+        .Index(rows) => indexed(mut a, mut e, move rows)
+        .Stored { batch, ok } => pinned(mut a, batch, ok)
+        .Found { photos, last } => {
+            a.fresh = true
+            let first = a.photos.len()
+            for path in photos { list_photo(mut a, mut e, path, false) }
+            if last {
+                a.scanning = false
+                if a.photos.is_empty() { a.note = "No RAW photos in that folder" }
+            }
+            if photos.len() > 0 {
+                index_photos(mut a, desk, first)
+                // A folder tree may arrive one directory at a time. Only test the new rows.
+                for i in first..a.photos.len() { if passes(a, i) { a.shown.push(i) } }
+                a.replan = true
+            }
+            if a.land_on != "" { a.land() }
+            if last { a.land_on = "" }
+        }
+        .Pic { kind, photo, id, edit, pic, .. } => {
+            if photo >= a.photos.len() { return }
+            identify(mut a, mut e, photo, id)
+            if kind is .Flip {
+                if e.flip(photo) is .Some(k) { let _ = e.flips.swap_remove(k) ?? Kept { photo: 0, edit, pic: Pic {} } }
+                if e.holds is .Some(h) && h == photo { e.holds = .None }
+                if a.lib.reference == .Some(photo) || a.lib.reference is .Some(_) && a.current() == .Some(photo) { a.redraw = true }
+                e.flips.push(Kept { photo, edit, pic: move pic })
+                if a.current() is .Some(i) && i == photo && e.half.photo != photo { a.redraw = true }
+                return
+            }
+            let old = a.thumbs.lookup(photo)
+            if kind is .Quick && old is .Some(_) { return }
+            let image = sh.replace_image(if old is .Some(c) { c.image } else { ui.ImageId.none() }, pic.px, pic.w, pic.h)
+            if image.is_none() { return }
+            if a.shows(photo) { a.fresh = true }
+            a.thumbs.insert(photo, Cell { image, w: pic.w.to_f32() / a.scale, h: pic.h.to_f32() / a.scale, sharp: kind is .Thumb, edit })
+            if kind is .Quick { grow_cell(mut a, photo) }
+            if a.current() is .Some(i) && i == photo && e.grade == 0 { a.redraw = true }
+        }
+        .Developed { photo, id, turns, lens, full, scene, base, shot, took } => {
+            a.took_ns = took
+            if photo >= a.photos.len() { return }
+            identify(mut a, mut e, photo, id)
+            if !(a.current() is .Some(i) && i == photo) { return }
+            let n = a.photos[photo].slot
+            if shot.lens != "" && a.lib.data.photos[n].lens != shot.lens {
+                a.lib.data.photos[n].lens = shot.lens.clone()
+                a.lib.dirty = true
+            }
+            a.shot = shot.clone()
+            e.plain_for = Cut {}
+            e.close_for = Cut {}
+            e.near_for = Cut {}
+            if full { e.full = Raw { photo, turns, lens, scene: move scene, base, shot: move shot } }
+            else {
+                e.half = Raw { photo, turns, lens, scene: move scene, base, shot: move shot }
+            }
+            a.redraw = true
+        }
+        .Looks { photo, edit: _, pics } => {
+            for i in 0..pics.len() {
+                let had = if i < a.looks.len() { a.looks[i] } else { ui.ImageId.none() }
+                let image = sh.replace_image(had, pics[i].px, pics[i].w, pics[i].h)
+                if i < a.looks.len() { a.looks[i] = image } else { a.looks.push(image) }
+            }
+            if pics.len() > 0 {
+                a.fresh = true
+                a.looks_for = photo
+                let k = std.f32.min(64.0 / pics[0].w.to_f32(), 43.0 / pics[0].h.to_f32())
+                a.look_w = pics[0].w.to_f32() * k
+                a.look_h = pics[0].h.to_f32() * k
+            }
+        }
+        .Exported { path, ok: _ } => {
+            a.fresh = true
+            if a.exporting > 0 { a.exporting -= 1 }
+            if a.exporting == 0 { a.note = "Exported ${std.path.file_name(path) ?? path.clone()}" }
+        }
+        .Failed { kind, photo, missing } => {
+            a.fresh = true
+            match kind {
+                .Quick => { let _ = e.no_quick.insert(photo) }
+                _ if missing && photo < a.photos.len() => {
+                    a.photos[photo].offline = true
+                    if a.current() == .Some(photo) { a.note = "Original offline" }
+                    a.redraw = true
+                }
+                .Export => { if a.exporting > 0 { a.exporting -= 1 }; a.note = "Couldn't export ${a.photos[photo].name}" }
+                // Don't ask again until you come back to this photo.
+                .Looks => a.looks_for = photo
+                .Full => { a.zoomed = false; e.no_full = photo }
+                _ => if photo < a.photos.len() { a.photos[photo].broken = true }
+            }
+        }
+    }
+}
+
+/// Tiny pictures are shown at the size the sharp one will have, so nothing jumps.
+priv fn grow_cell(mut a: App, photo: u64) {
+    let .Some(c) = a.thumbs.lookup(photo) else { return }
+    let k = std.f32.min((a.cell_w() - 20.0) / c.w, (a.cell_h() - 34.0) / c.h)
+    a.thumbs.insert(photo, Cell { w: c.w * k, h: c.h * k, ..c })
+}

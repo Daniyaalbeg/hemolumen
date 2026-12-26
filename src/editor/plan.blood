@@ -1,0 +1,129 @@
+namespace hemolumen
+
+// ---- Deciding what to do next ----
+
+priv fn want(mut to: Vec<Job>, a: App, kind: Kind, photo: u64, w: u64, h: u64) {
+    if photo >= a.photos.len() || a.photos[photo].broken { return }
+    for j in to { if j.kind == kind && j.photo == photo { return } }
+    let offline = a.photos[photo].offline
+    if offline && !(kind is .Flip | .Thumb) { return }
+    let known = a.photos[photo].work.id
+    let n = a.photos[photo].slot
+    let size = if n < a.lib.data.photos.len() && known == a.lib.data.photos[n].id { a.lib.data.photos[n].size } else { 0 }
+    let modified = if size > 0 { a.lib.data.photos[n].modified } else { 0 }
+    to.push(Job { kind, photo, offline, known, size, modified, home: a.styles.home.clone(), cache: a.lib.cache.clone(), path: a.photos[photo].path.clone(), round: a.round, edit: a.photos[photo].work.edit, w, h })
+}
+
+priv fn want_cell(mut to: Vec<Job>, a: App, e: Eye, k: u64, quick: bool) {
+    if k >= a.shown.len() { return }
+    let i = a.shown[k]
+    let cell = a.thumbs.lookup(i)
+    let w = ((a.cell_w() - 20.0) * a.scale).to_u64()
+    let h = ((a.cell_h() - 34.0) * a.scale).to_u64()
+    if quick { if !a.photos[i].offline && cell is .None && !e.no_quick.contains(i) && !raw_suffix(a.photos[i].name) { want(mut to, a, .Quick, i, w, h) } }
+    else if !(cell is .Some(c) && c.sharp && c.edit == a.photos[i].work.edit) { want(mut to, a, .Thumb, i, w, h) }
+}
+
+priv fn want_flip(mut to: Vec<Job>, a: App, e: Eye, k: u64) {
+    if k >= a.shown.len() { return }
+    let i = a.shown[k]
+    if e.flip(i) is .Some(f) && e.flips[f].edit == a.photos[i].work.edit { return }
+    let (w, h) = a.stage_px()
+    want(mut to, a, .Flip, i, w, h)
+}
+
+priv fn plan(a: App, e: Eye, now: u64) -> Vec<Job> {
+    let to: Vec<Job> = []
+    let .Some(i) = a.current() else { return move to }
+    if a.again { return move to }
+    if a.styles.sheet.open {
+        if a.styles.sheet.pics.is_empty() && !a.styles.sheet.failed {
+            to.push(Job { kind: .Contact, photo: i, path: a.photos[i].path.clone(), round: a.round, batch: a.styles.sheet.serial, home: a.styles.home.clone(), entries: a.styles.sheet.entries.clone() })
+        }
+        return move to
+    }
+    if a.lib.reference is .Some(fixed) {
+        if e.flip(fixed) is .None || e.flips[e.flip(fixed) ?? 0].edit != a.photos[fixed].work.edit {
+            let (w, h) = a.stage_px()
+            want(mut to, a, .Flip, fixed, w, h)
+        }
+        want_flip(mut to, a, e, a.at)
+        for n in 1..4u64 { want_flip(mut to, a, e, beside(a, n, true)) }
+        return move to
+    }
+    if a.mode is .Grid {
+        let (from, end) = a.in_view()
+        for k in from..end { want_cell(mut to, a, e, k, true) }
+        for k in from..end { want_cell(mut to, a, e, k, false) }
+        want_flip(mut to, a, e, a.at)
+        // Then further down, then back up.
+        let (low, high) = a.nearby()
+        for k in end..high { want_cell(mut to, a, e, k, false) }
+        for k in low..from { want_cell(mut to, a, e, k, false) }
+        return move to
+    }
+    let edit = a.photos[i].work.edit
+    let still = now - a.moved_ns > 180000000
+    let raw = e.half.photo == i && e.half.turns == edit.turns && e.half.lens == edit.lens
+    if !raw { want_flip(mut to, a, e, a.at) }
+    for n in 1..5u64 { want_flip(mut to, a, e, beside(a, n, true)) }
+    want_flip(mut to, a, e, beside(a, 1, false))
+    if still && !raw { want(mut to, a, .Half, i, 0, 0) }
+    let full = e.full.photo == i && e.full.turns == edit.turns && e.full.lens == edit.lens
+    if !full && !(raw && e.half.shot.preview_scale() == 1) && e.no_full != i && (a.zoomed || still && raw && !a.cropping && small(a, e.half.scene, edit.crop)) { want(mut to, a, .Full, i, 0, 0) }
+    if still && raw && a.looks_for != i { want(mut to, a, .Looks, i, 0, 0) }
+    let (from, end) = a.strip_view()
+    for k in from..end { want_cell(mut to, a, e, k, true) }
+    for n in 5..15u64 { want_flip(mut to, a, e, beside(a, n, true)) }
+    for n in 2..7u64 { want_flip(mut to, a, e, beside(a, n, false)) }
+    if a.drag is .None { for k in from..end { want_cell(mut to, a, e, k, false) } }
+    move to
+}
+
+/// The grid position `n` photos on in the direction you're moving, or behind you.
+priv fn beside(a: App, n: u64, ahead: bool) -> u64 {
+    if (a.heading > 0) == ahead { a.at + n } else if a.at >= n { a.at - n } else { std.u64.MAX }
+}
+
+/// Forget pictures far from where you are.
+priv fn tidy(mut a: App, mut e: Eye, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !a.styles.sheet.open && !a.styles.sheet.images.is_empty() {
+        for image in a.styles.sheet.images { sh.release_image(image) }
+        a.styles.sheet.images.clear()
+        a.styles.sheet.pics.clear()
+    }
+    while e.flips.len() > FLIPS {
+        let worst: u64 = 0
+        let far: u64 = 0
+        for i in 0..e.flips.len() {
+            if a.lib.reference == .Some(e.flips[i].photo) { continue }
+            let d = distance(a, e.flips[i].photo)
+            if d >= far { far = d; worst = i }
+        }
+        let _ = e.flips.swap_remove(worst) ?? Kept { photo: 0, edit: Edit {}, pic: Pic {} }
+    }
+    if a.thumbs.len() > CELLS {
+        let keep: Set<u64> = Set.new()
+        let (low, high) = if a.mode is .Grid { a.nearby() } else { a.strip_view() }
+        for k in low..high { let _ = keep.insert(a.shown[k]) }
+        let gone: Vec<u64> = []
+        a.thumbs.for_each { k, _ => if !keep.contains(k) { gone.push(k) } }
+        for k in gone {
+            if a.thumbs.len() <= CELLS - 24 { break }
+            if a.thumbs.remove(k) is .Some(c) { sh.release_image(c.image) }
+        }
+    }
+}
+
+/// How far off a photo is, in the order `plan` asks for them: photos behind you count double. The
+/// two have to agree, or a preview would be thrown away and decoded again for ever.
+priv fn distance(a: App, photo: u64) -> u64 {
+    // `shown` is in order, so search it by halves.
+    let lo: u64 = 0
+    let hi = a.shown.len()
+    while lo < hi { let m = (lo + hi) / 2; if a.shown[m] < photo { lo = m + 1 } else { hi = m } }
+    if lo >= a.shown.len() || a.shown[lo] != photo { return 1000000 }
+    if lo == a.at { return 0 }
+    let n = if lo > a.at { lo - a.at } else { a.at - lo }
+    if (lo > a.at) == (a.heading > 0) { n } else { n * 2 + 1 }
+}

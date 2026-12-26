@@ -1,0 +1,94 @@
+namespace hemolumen
+
+priv fn lut_file(home: str, id: u64) -> str { std.path.join(home, "lut-$id.bin") }
+
+priv fn load_lut(home: str, id: u64) -> Lut needs { std.sys.Fs } fails { Unreadable } {
+    if id == 0 { return Lut {} }
+    let data = std.sys.Fs.read(lut_file(home, id)) ?? []
+    unpack_lut(data, id)?
+}
+
+priv fn unpack_lut(data: [u8], id: u64) -> Lut fails { Unreadable } {
+    if data.len() < 25 || std.hash.xxh64(data, 17) != id { fail Unreadable {} }
+    let n = data[0].to_u64()
+    if n < 2 || n > 65 || data.len() != 25 + n * n * n * 12 { fail Unreadable {} }
+    let l = Lut { edge: n, rgb: Vec.with_capacity<f32>(n * n * n * 3) }
+    for i in 0..3u64 {
+        l.lo[i] = std.f32.from_bits(std.bytes.load_u32_le(data, 1 + i * 4))
+        l.hi[i] = std.f32.from_bits(std.bytes.load_u32_le(data, 13 + i * 4))
+    }
+    for i in 0..3u64 {
+        if !std.f32.is_finite(l.lo[i]) || !std.f32.is_finite(l.hi[i]) || std.f32.abs(l.lo[i]) > 65536.0 ||
+            std.f32.abs(l.hi[i]) > 65536.0 || l.hi[i] - l.lo[i] < 0.000001 { fail Unreadable {} }
+    }
+    for i in 0..n * n * n * 3 {
+        let value = std.f32.from_bits(std.bytes.load_u32_le(data, 25 + i * 4))
+        if !std.f32.is_finite(value) || std.f32.abs(value) > 65536.0 { fail Unreadable {} }
+        l.rgb.push(value)
+    }
+    move l
+}
+
+@derive(std.Json)
+pub struct SavedStyle { pub name: str, pub line: str = "", pub lut: u64 = 0, pub favorite: bool = false }
+
+pub fn saved_styles(home: str) -> Vec<SavedStyle> needs { std.sys.Fs } fails { Refusal } {
+    let file = std.path.join(home, "presets.json")
+    if !(std.sys.Fs.exists(file) ?? false) { return [] }
+    try { std.json.decode_bytes<Vec<SavedStyle>>(std.sys.Fs.read(file)?)? }
+    catch { std.sys.IoError { .. } | std.json.Bad { .. } => fail Refusal { code: "unreadable", message: "Couldn't read saved presets." } }
+}
+
+pub fn named_style(home: str, name: str) -> SavedStyle needs { std.sys.Fs } fails { Refusal } {
+    for item in saved_styles(home)? {
+        if item.name != name { continue }
+        let id = if item.lut != 0 { item.lut } else if read_line(item.line) is .Some(p) { p.1.edit.lut } else {
+            fail Refusal { code: "unreadable", message: "Couldn't read preset $name." }
+        }
+        if id != 0 {
+            try { let _ = load_lut(home, id)? }
+            catch { Unreadable { .. } => fail Refusal { code: "not-found", message: "Reimport the missing or damaged LUT for $name." } }
+        }
+        return item.clone()
+    }
+    fail Refusal { code: "not-found", message: "No preset named $name. Run `hemolumen presets`." }
+}
+
+// A shareable file is a short, versioned metadata record followed by the optional
+// compiled LUT. It never contains a source photo's name, path, crop or marks.
+priv const RECIPE_MAGIC: u32 = 0x31524c48
+
+priv fn style_edit(s: SavedStyle, current: Edit) -> Edit fails { Unreadable } {
+    if s.lut != 0 { return Edit { look: 0, lut: s.lut, strength: 100.0, ..current } }
+    let .Some(p) = read_line(s.line) else { fail Unreadable {} }
+    Edit { turns: current.turns, crop: current.crop, ..p.1.edit }
+}
+
+pub fn as_recipe(name: str, edit: Edit) -> SavedStyle {
+    let b = std.bytes.Bytes.new()
+    write_line(mut b, "preset", Work { id: 1, edit: Edit { crop: Crop {}, turns: 0, ..edit } })
+    SavedStyle { name: name.clone(), line: (b.to_str() ?? "").trim_end() }
+}
+
+pub fn share_recipe(home: str, item: SavedStyle, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let e = style_edit(item, Edit {})?
+    let s = if item.lut != 0 { SavedStyle { name: item.name.clone(), lut: item.lut } } else { as_recipe(item.name, e) }
+    let meta = std.json.encode(s)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(RECIPE_MAGIC)
+    bytes.push_u32_le(meta.len().to_u32())
+    bytes.push_str(meta)
+    if e.lut != 0 { bytes.push_bytes(load_lut(home, e.lut)?.binary()) }
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+priv fn unused_name(styles: Vec<SavedStyle>, base: str) -> str {
+    let name = base.clone()
+    let n: u64 = 1
+    loop {
+        let used = for item in styles { if item.name == name { break true } } else { false }
+        if !used { return move name }
+        n += 1
+        name = "$base ($n)"
+    }
+}

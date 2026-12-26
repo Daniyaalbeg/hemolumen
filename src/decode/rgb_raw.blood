@@ -1,0 +1,126 @@
+namespace hemolumen
+
+// Some tools use .raw for a flat, row-major RGB8 image. These files have no camera
+// metadata, row padding or embedded preview. Keep their detection off the camera path.
+@derive(Copy, Eq)
+priv struct RgbSize { w: u64, h: u64, inferred: bool = false }
+
+priv const RGB_PIXELS: u64 = 32000000
+priv const RGB_EDGE: u64 = 32768
+
+pub fn raw_suffix(path: str) -> bool {
+    path.len() >= 4 && path.byte(path.len() - 4) == '.' && std.text.eq_ignore_ascii_case(path[path.len() - 3..], "raw")
+}
+
+priv fn dimensions_file(path: str) -> str { "${path[0..path.len() - 4]}.size" }
+
+// A companion file can appear or change while the pixels stay exactly the same.
+// The version also invalidates the original camera-only index once for .raw files.
+priv fn source_stamp(path: str, modified: i64) -> i64 needs { std.sys.Fs } {
+    if !raw_suffix(path) { return modified }
+    let side = (try std.sys.Fs.stat(dimensions_file(path))).ok()
+    let tag = if side is .Some(s) { "${s.modified.ns} ${s.len}" } else { "" }
+    (std.hash.xxh64("rgb8-v1 $modified $tag", 0) & 0x7fffffffffffffff).to_i64()
+}
+
+priv fn rgb_dimensions(text: str, total: u64) -> Option<RgbSize> {
+    let pair: Vec<u64> = []
+    for s in text.trim().replace("\t", " ").replace("\n", " ").split(" ") {
+        if s == "" { continue }
+        let v = std.num.parse_u64(s) ?? 0
+        if v == 0 || v > RGB_EDGE || pair.len() >= 2 { return .None }
+        pair.push(v)
+    }
+    if pair.len() != 2 || pair[0] * pair[1] > RGB_PIXELS || pair[0] * pair[1] * 3 != total { return .None }
+    .Some(RgbSize { w: pair[0], h: pair[1] })
+}
+
+// Compare the same samples at each possible row stride. A real row is usually much
+// more like the one below it than it is like a strip at an arbitrary offset.
+priv fn pixel_difference(b: [u8], span: u64, stride: u64) -> u64 {
+    let sum: u64 = 0
+    for j in 0..4096u64 {
+        let i = ((j * span + (119 * j + 307) % 4096) / 4096) * 3 + j % 3
+        let left = b[i]
+        let right = b[i + 3 * stride]
+        sum += (std.num.max(left, right) - std.num.min(left, right)).to_u64()
+    }
+    sum
+}
+
+priv fn infer_rgb(b: [u8]) -> Option<RgbSize> {
+    let n = b.len() / 3
+    if n < 4096 || n > RGB_PIXELS || b.len() != n * 3 { return .None }
+    let widths: Vec<u64> = []
+    for w in 16..std.num.min(RGB_EDGE, n / 16) + 1 {
+        if n % w != 0 { continue }
+        let h = n / w
+        if h <= RGB_EDGE && std.num.max(w, h) <= 12 * std.num.min(w, h) { widths.push(w) }
+    }
+    if widths.len() < 3 { return .None }
+    let span = n - widths[widths.len() - 1]
+    let scores: Vec<u64> = []
+    let best: u64 = 0
+    for i in 0..widths.len() {
+        scores.push(pixel_difference(b, span, widths[i]))
+        if scores[i] < scores[best] { best = i }
+    }
+    scores.sort()
+    let across = pixel_difference(b, span, 1)
+    let down = scores[0]
+    // Reject noise, flat or periodic buffers, and competing dimensions. Both axes
+    // must exhibit spatial coherence. A .size file can disambiguate any of these.
+    if down * 5 >= scores[1] * 4 || std.num.max(down, across) * 3 >= scores[scores.len() / 2] ||
+        std.num.max(down, across) > 4 * std.num.min(down, across) { return .None }
+    .Some(RgbSize { w: widths[best], h: n / widths[best], inferred: true })
+}
+
+priv fn camera_file(b: [u8]) -> bool needs { LibRaw } {
+    let i = Vec.filled<i32>(20, 0)
+    let f = Vec.filled<f32>(21, 0.0)
+    let text = Vec.filled<u8>(256, 0)
+    let h = LibRaw.open(b, mut i.slice_mut(0, 20), mut f.slice_mut(0, 21), mut text.slice_mut(0, 256))
+    if h == 0 { return false }
+    LibRaw.close(h)
+    true
+}
+
+priv fn rgb_id(b: [u8], size: RgbSize) -> u64 {
+    // A sheet may start with several solid rows. Its first 32 KiB can be identical
+    // to many unrelated sheets, unlike an EXIF header containing capture details.
+    std.num.max(std.hash.xxh64(b, size.w), 1)
+}
+
+priv fn read_source(fd: std.os.Fd, path: str, total: u64, limit: u64) -> Head needs { std.sys.Fs, LibRaw } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read_exact_at(fd, 0, std.num.min(total, limit))?
+    let head = Head { id: fingerprint(b, total), bytes: move b, total, tables: Peek {} }
+    if !raw_suffix(path) || total == 0 || total % 3 != 0 || total / 3 > RGB_PIXELS { return move head }
+    let file = dimensions_file(path)
+    let size: Option<RgbSize> = .None
+    if (try std.sys.Fs.stat(file)).ok() is .Some(st) {
+        if !(st.kind is .File) || st.len > 128 { return move head }
+        size = rgb_dimensions(std.sys.Fs.read_text(file) ?? "", total)
+        if size is .None { return move head }
+    } else {
+        // Skip the full read for known containers, including Panasonic's IIU header.
+        let sig = be32(head.bytes, 0)
+        if sig == 0x49495500 || sig == 0x49492a00 || sig == 0x4d4d002a || sig == 0x46554a49 || be32(head.bytes, 4) == 0x66747970 { return move head }
+    }
+    if head.bytes.len() != total { head.bytes = std.sys.Fs.read_exact_at(fd, 0, total)? }
+    if size is .None { size = infer_rgb(head.bytes) }
+    if size is .Some(s) && (total < 64 || !camera_file(head.bytes)) {
+        head.id = rgb_id(head.bytes, s)
+        head.rgb = size
+    }
+    move head
+}
+
+priv fn rgb_picture(b: [u8], size: RgbSize, turns: u64, w: u64, h: u64) -> Pic needs { std.tasks.Tasks } {
+    let pixels = Vec.filled<u8>(size.w * size.h * 4, 255)
+    for i in 0..size.w * size.h {
+        pixels[i * 4] = b[i * 3]
+        pixels[i * 4 + 1] = b[i * 3 + 1]
+        pixels[i * 4 + 2] = b[i * 3 + 2]
+    }
+    settle(image.Image { w: size.w.to_u32(), h: size.h.to_u32(), pixels: move pixels }, add_turns(1, turns), w, h)
+}

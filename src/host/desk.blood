@@ -1,0 +1,255 @@
+namespace hemolumen
+
+// Background work. The window keeps an ordered list of what it wants next; workers take from the
+// front. Because the list is replaced whenever you move, work for photos you've already flipped
+// past is dropped instead of finished.
+
+/// Lets workers wake the window.
+pub shareable extern service Bell {
+    fn make(@ptr mut ends: [i32]) -> i32 = "lm_bell"
+    fn ring(fd: i32) = "lm_ring"
+    fn hush(fd: i32) = "lm_hush"
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// The tiny picture nearly every RAW starts with, as a stand-in.
+    Quick
+    Thumb
+    /// The camera's JPEG at window size.
+    Flip
+    /// Half-size RAW.
+    Half
+    Full
+    /// The current photo through every film look.
+    Looks
+    Contact
+    Export
+    Store
+}
+
+pub struct Job {
+    entries: Vec<Sample> = []
+    batch: u64 = 0
+    home: str = ""
+    cache: str = ""
+    known: u64 = 0
+    size: u64 = 0
+    modified: i64 = 0
+    offline: bool = false
+    pub kind: Kind
+    pub photo: u64
+    pub path: str
+    /// The folder it belongs to. `photo` is only a position in that folder's list.
+    pub round: u64 = 0
+    pub edit: Edit = Edit {}
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// Where an export goes.
+    pub to: str = ""
+}
+
+/// Something finished, with the folder it was for. Another folder may be open by the time it lands.
+pub struct Sent { pub round: u64, pub done: Done }
+
+pub enum Done {
+    Contact { photo: u64, serial: u64, pics: Vec<Pic> }
+    Index(Vec<Indexed>)
+    Stored { batch: u64, ok: bool }
+    Found { photos: Vec<str>, last: bool }
+    Pic { kind: Kind, photo: u64, id: u64, edit: Edit, pic: Pic, fresh: bool = false }
+    Developed { photo: u64, id: u64, turns: u64, lens: Fix, full: bool, scene: Scene, base: f32, shot: Shot, took: u64 }
+    Looks { photo: u64, edit: Edit, pics: Vec<Pic> }
+    Exported { path: str, ok: bool }
+    Failed { kind: Kind, photo: u64, missing: bool = false }
+}
+
+// Bound the optional cache work by bytes. A few large previews
+// should never crowd out the active image or slow down a flick through the folder.
+priv struct Bake { job: Job, id: u64, pic: Pic }
+
+pub struct Desk {
+    baking: bool = false
+    used: Option<u64> = .None
+    queued: u64 = 0
+    saves: Vec<Bake> = []
+    files: Vec<Inspect> = []
+    pins: Vec<Job> = []
+    indexing: bool = false
+    pub wants: Vec<Job> = []
+    pub exports: Vec<Job> = []
+    /// What workers are on right now, so that nothing is asked for twice.
+    pub busy: Vec<(Kind, u64)> = []
+    /// Finished, but not yet picked up by the window.
+    pub posted: Vec<(Kind, u64)> = []
+    /// Folders waiting to be searched, with the round they belong to.
+    pub search: Option<(str, u64)> = .None
+    pub decoder: Decoder = .Blood
+    /// How long each finished job took, for `--tour`.
+    pub spent: Vec<(Kind, u64, u64)> = []
+}
+
+priv enum Task { Cache(Bake), Read(Vec<Inspect>), Search { path: str, round: u64 }, Do(Job), Rest }
+
+priv fn take_task(mut d: Desk) -> Task {
+    let search = std.mem.replace(mut d.search, Option<(str, u64)>.None)
+    if move search is .Some(s) { return .Search { path: s.0.clone(), round: s.1 } }
+    for i in 0..d.wants.len() {
+        // One RAW at a time: each already uses every core.
+        let heavy = d.wants[i].kind is .Half | .Full | .Looks | .Contact
+        let clash = false
+        if heavy { for b in d.busy { if b.0 is .Half | .Full | .Looks | .Contact { clash = true } } }
+        if clash { continue }
+        let job = d.wants.remove(i) ?? Job { kind: .Quick, photo: 0, path: "" }
+        d.busy.push((job.kind, job.photo))
+        return .Do(move job)
+    }
+    if d.exports.len() > 0 {
+        for b in d.busy { if b.0 is .Export { return .Rest } }
+        let job = d.exports.remove(0) ?? Job { kind: .Quick, photo: 0, path: "" }
+        d.busy.push((.Export, job.photo))
+        return .Do(move job)
+    }
+    if !d.indexing && !d.files.is_empty() {
+        let files: Vec<Inspect> = []
+        for _ in 0..32u64 { if (try d.files.pop()).ok() is .Some(f) { files.push(move f) } else { break } }
+        d.indexing = true
+        return .Read(move files)
+    }
+    if !d.baking && (try d.saves.pop()).ok() is .Some(b) {
+        d.queued -= b.pic.px.len()
+        d.baking = true
+        return .Cache(move b)
+    }
+    if !d.pins.is_empty() {
+        for b in d.busy { if b.0 is .Store { return .Rest } }
+        if (try d.pins.pop()).ok() is .Some(j) {
+            d.busy.push((.Store, j.photo))
+            return .Do(move j)
+        }
+    }
+    .Rest
+}
+
+/// One worker: runs until the token channel closes.
+pub fn work(desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32) needs { Metal, std.sys.Fs, LibRaw, Bell, std.tasks.Tasks } {
+    loop {
+        try { let _ = tokens.recv()? } catch { std.sync.ChannelClosed {} => return }
+        loop {
+            let (task, decoder) = std.sync.Shared.with_mutex(desk) { mut d => (take_task(mut d), d.decoder) }
+            match move task {
+                .Rest => break
+                .Cache(b) => {
+                    let known = std.sync.Shared.with_mutex(desk) { mut d => d.used }
+                    let used = if known is .Some(n) { n } else { cache_bytes(b.job.cache) }
+                    if used < AUTO_BYTES { used += store_picture(b.job, b.id, b.pic) }
+                    std.sync.Shared.with_mutex(desk) { mut d => d.baking = false; d.used = .Some(used) }
+                }
+                .Read(files) => {
+                    let round = files[0].round
+                    let rows: Vec<Indexed> = []
+                    for f in files { rows.push(inspect(f) ?? Indexed { photo: f.photo }) }
+                    std.sync.Shared.with_mutex(desk) { mut d => d.indexing = false }
+                    let _ = out.send(Sent { round, done: .Index(move rows) })
+                    Bell.ring(bell)
+                }
+                .Search { path, round } => search(path, round, desk, out, bell)
+                .Do(job) => {
+                    let kind = job.kind
+                    let photo = job.photo
+                    let round = job.round
+                    let began = std.perf.now_ns()
+                    let done = try { act(job, decoder)? } catch {
+                        std.sys.IoError { .. } | Unreadable { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+                            if kind is .Store { Done.Stored { batch: job.batch, ok: false } }
+                            else {
+                                // The indexer may also notice a disconnected drive. A failed read
+                                // of an original must still allow a second attempt from the cache.
+                                let missing = !job.offline && !(kind is .Quick | .Export) && !(std.sys.Fs.exists(job.path) ?? false)
+                                Done.Failed { kind, photo, missing }
+                            }
+                        }
+                    }
+                    let took = std.perf.now_ns() - began
+                    let save: Option<Bake> = .None
+                    if done is .Pic { fresh, id, pic, .. } && fresh {
+                        let n = pic.px.len()
+                        let space = std.sync.Shared.with_mutex(desk) { mut d =>
+                            if d.queued + n > 48000000 || (d.used ?? 0) >= AUTO_BYTES { false } else { d.queued += n; true }
+                        }
+                        if space { save = .Some(Bake { job: job.clone(), id, pic: pic.clone() }) }
+                    }
+                    std.sync.Shared.with_mutex(desk) { mut d =>
+                        if d.spent.len() < 4000 { d.spent.push((kind, took, photo)) }
+                        for i in 0..d.busy.len() { if d.busy[i].0 == kind && d.busy[i].1 == photo { let _ = d.busy.swap_remove(i) ?? (kind, photo); break } }
+                        if !(kind is .Export | .Store) { d.posted.push((kind, photo)) }
+                    }
+                    let _ = out.send(Sent { round, done: move done })
+                    Bell.ring(bell)
+                    if move save is .Some(b) { std.sync.Shared.with_mutex(desk) { mut d => d.saves.push(move b) } }
+                }
+            }
+        }
+    }
+}
+
+pub const RAW_KINDS: [str; 24] = ["arw", "cr2", "cr3", "crw", "nef", "nrw", "raf", "dng", "orf", "rw2", "pef", "srw", "srf", "sr2", "3fr", "fff", "iiq", "erf", "mef", "mos", "mrw", "raw", "rwl", "x3f"]
+
+pub fn is_raw(name: str) -> bool {
+    let n = name.len()
+    let dot = n
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    if dot == 0 || n - dot > 4 || name.starts_with(".") { return false }
+    let end: view str = name[dot..]
+    for k in RAW_KINDS { if std.text.eq_ignore_ascii_case(end, k) { return true } }
+    false
+}
+
+/// What is in one folder: its RAW files in order, and the folders in it, last one first.
+priv fn look_in(folder: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let deeper: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { deeper.push(std.path.join(folder, e.name)) }
+        else if is_raw(e.name) { found.push(std.path.join(folder, e.name)) }
+    }
+    found.sort()
+    deeper.sort()
+    deeper.reverse()
+    (move found, move deeper)
+}
+priv const DEEPEST: u64 = 12
+
+/// Every RAW file under a folder, in the order the window lists them.
+pub fn raws_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folders: Vec<(str, u64)> = [(path.clone(), 0u64)]
+    while (try folders.pop()).ok() is .Some(at) {
+        let (found, deeper) = look_in(at.0)
+        if at.1 < DEEPEST { for f in deeper { folders.push((f.clone(), at.1 + 1)) } }
+        for f in move found { out.push(move f) }
+    }
+    move out
+}
+
+/// List the RAW files under `path`, sending each folder's files as soon as they are known.
+priv fn search(path: str, round: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>, out: std.sync.Channel<Sent>, bell: i32) needs { std.sys.Fs, Bell } {
+    let folders: Vec<(str, u64)> = [(path.clone(), 0u64)]
+    while (try folders.pop()).ok() is .Some(at) {
+        // Another folder was opened: stop looking through this one.
+        let replaced = std.sync.Shared.with_mutex(desk) { mut d => d.search is .Some(_) }
+        if replaced { return }
+        let (found, deeper) = look_in(at.0)
+        if at.1 < DEEPEST { for f in deeper { folders.push((f.clone(), at.1 + 1)) } }
+        if found.len() > 0 {
+            let _ = out.send(Sent { round, done: .Found { photos: move found, last: false } })
+            Bell.ring(bell)
+        }
+    }
+    let _ = out.send(Sent { round, done: .Found { photos: [], last: true } })
+    Bell.ring(bell)
+}
+
+pub const LOOK_W: u64 = 134
+pub const LOOK_H: u64 = 90

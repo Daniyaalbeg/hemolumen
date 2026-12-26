@@ -1,0 +1,103 @@
+namespace hemolumen
+
+/// Empty and 0 for what isn't there.
+pub struct Card { pub lens: str = "", pub id: u64 = 0, pub camera: str = "", pub taken: str = "", pub iso: u64 = 0, pub shutter: f32 = 0.0, pub aperture: f32 = 0.0, pub focal: f32 = 0.0 }
+
+pub fn read_card(path: str) -> Card needs { std.sys.Fs, LibRaw } fails { std.sys.IoError, Unreadable } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let total = std.sys.Fs.stat_fd(fd)?.len
+    let head = read_source(fd, path, total, 98304)?
+    if head.rgb is .Some(_) { return Card { id: head.id } }
+    if total < 64 { fail Unreadable {} }
+    card_of(head.bytes, total)
+}
+
+pub fn card_of(b: [u8], total: u64) -> Card {
+    let out = Card { id: fingerprint(b, total) }
+    if b.len() < 64 { return out }
+    if be32(b, 4) == 0x66747970 {
+        // A CR3 has them in two boxes near the front, each laid out like a file of its own.
+        for i in 0..std.num.min(b.len() - 16, 4096) {
+            let name = be32(b, i)
+            if name == 0x434d5431 { read_first(b, i + 4, mut out) }
+            if name == 0x434d5432 { read_exif(b, i + 4, u32_at(b, i + 8, be16(b, i + 4) == 0x4949), mut out); break }
+        }
+    } else if be32(b, 0) == 0x46554a49 {
+        let at = be32(b, 84)
+        if at < b.len() && be16(b, at + 2) == 0xffe1 { read_first(b, at + 12, mut out) }
+    } else { read_first(b, 0, mut out) }
+    out
+}
+
+/// Where a value is, its type and how many there are, in the tables that start at `base`.
+priv fn entry(b: [u8], base: u64, ifd: u64, tag: u64, little: bool) -> (u64, u64, u64) {
+    if ifd == 0 || base > b.len() || ifd > b.len() { return (0, 0, 0) }
+    let p = base + ifd
+    let n = std.num.min(u16_at(b, p, little), 512)
+    for i in 0..n {
+        let e = p + 2 + i * 12
+        if u16_at(b, e, little) != tag { continue }
+        let kind = u16_at(b, e + 2, little)
+        let count = u32_at(b, e + 4, little)
+        let size: u64 = match kind { 3 | 8 => 2, 4 | 9 => 4, 5 | 10 => 8, _ => 1 }
+        return (if count * size <= 4 { e + 8 } else { base + u32_at(b, e + 8, little) }, kind, count)
+    }
+    (0, 0, 0)
+}
+
+priv fn words_at(b: [u8], at: (u64, u64, u64)) -> str {
+    if at.0 == 0 || at.2 == 0 || at.2 > 128 || at.0 > b.len() || at.2 > b.len() - at.0 { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..at.2 { let c = b[at.0 + i]; if c == 0 { break }; if c >= 32 && c < 127 { out.push_byte(c) } }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn ratio_at(b: [u8], at: (u64, u64, u64), little: bool) -> f32 {
+    if at.0 == 0 || at.1 != 5 || at.0 > b.len() { return 0.0 }
+    let under = u32_at(b, at.0 + 4, little)
+    if under == 0 { 0.0 } else { u32_at(b, at.0, little).to_f32() / under.to_f32() }
+}
+
+priv fn read_first(b: [u8], base: u64, mut out: Card) {
+    let little = be16(b, base) == 0x4949
+    let ifd = u32_at(b, base + 4, little)
+    let make = words_at(b, entry(b, base, ifd, 0x010f, little))
+    let model = words_at(b, entry(b, base, ifd, 0x0110, little))
+    out.camera = called(make, model)
+    let exif = entry(b, base, ifd, 0x8769, little)
+    if exif.0 != 0 { read_exif(b, base, u32_at(b, exif.0, little), mut out) }
+}
+
+/// A camera by the name it is sold under, as LibRaw has it: "NIKON CORPORATION" and "NIKON Z 6" make
+/// "Nikon Z 6", and Canon's "EOS R6m2" is the EOS R6 Mark II.
+pub fn called(make: str, model: str) -> str {
+    let brand = make.split(" ")[0].clone()
+    let rest = model.clone()
+    if brand != "" && std.text.eq_ignore_ascii_case(model[0..std.num.min(brand.len(), model.len())], brand) { rest = model[brand.len()..].trim() }
+    if brand != "" && brand.len() > 3 {
+        let small = std.bytes.Bytes.new()
+        for i in 0..brand.len() { let c = brand.byte(i); small.push_byte(if i > 0 && c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+        brand = small.to_str() ?? brand.clone()
+    }
+    if brand == "Canon" {
+        if rest.ends_with("m2") { rest = "${rest[0..rest.len() - 2]} Mark II" }
+        if rest.ends_with("m3") { rest = "${rest[0..rest.len() - 2]} Mark III" }
+    }
+    "$brand $rest".trim()
+}
+
+priv fn read_exif(b: [u8], base: u64, ifd: u64, mut out: Card) {
+    let little = be16(b, base) == 0x4949
+    // "2024:05:18 14:03:59" becomes the usual "2024-05-18T14:03:59".
+    let when = words_at(b, entry(b, base, ifd, 0x9003, little))
+    if when.len() == 19 && when.byte(4) == ':' && when.byte(10) == ' ' && when.byte(0) != '0' { out.taken = "${when[0..4]}-${when[5..7]}-${when[8..10]}T${when[11..19]}" }
+    out.lens = words_at(b, entry(b, base, ifd, 0xa434, little))
+    let iso = entry(b, base, ifd, 0x8827, little)
+    if iso.0 != 0 { out.iso = if iso.1 == 4 { u32_at(b, iso.0, little) } else { u16_at(b, iso.0, little) } }
+    // Above 65535 the real number is in a tag of its own.
+    if out.iso == 65535 { let real = entry(b, base, ifd, 0x8832, little); if real.0 != 0 { out.iso = u32_at(b, real.0, little) } }
+    out.shutter = ratio_at(b, entry(b, base, ifd, 0x829a, little), little)
+    out.aperture = ratio_at(b, entry(b, base, ifd, 0x829d, little), little)
+    out.focal = ratio_at(b, entry(b, base, ifd, 0x920a, little), little)
+}

@@ -1,6 +1,6 @@
 # The `hemolumen` command
 
-Everything the app does, for a terminal, a script or an agent. It is the app itself: a word after its
+Search, cull, grade and export photos from a terminal, a script or an agent. It is the app itself: a word after its
 name makes it a command, and a folder, a photo or nothing opens the window.
 
 ```sh
@@ -15,15 +15,17 @@ Agents have a guide of their own, [SKILL.md](../skills/hemolumen/SKILL.md), whic
 
 | | |
 |---|---|
+| `library [QUERY...]` | Search the saved index across drives, including disconnected folders. Supports `--stars N`, `--collection NAME`, `--from` and `--limit` |
+| `presets [PHOTO]` | List, save, star, share or import recipes and 3D LUTs |
 | `list [FOLDER\|PHOTO...]` | Paths, dates, camera, ISO, marks and settings. 200 at a time unless `--limit` says otherwise |
 | `info PHOTO...` | The same with lens, size and brightness, which takes developing it |
 | `render PHOTO [NAME=VALUE...]` | A JPEG to look at. Settings given here are tried out, not saved |
-| `sheet [FOLDER\|PHOTO...] [NAME=VALUE...]` | Many photos on one numbered JPEG, with settings to try. With `--looks`, one photo through every film look |
+| `sheet [FOLDER\|PHOTO...] [NAME=VALUE...]` | Many photos on one numbered JPEG. Use `--looks` or `--recipes` to compare styles on a single RAW |
 | `set PHOTO... NAME=VALUE...` | Change settings |
 | `reset PHOTO...` | Put them all back, except turns |
 | `copy FROM TO...` | Give photos the settings of another, without its crop unless you add `--with-crop` |
 | `pick`, `reject`, `unmark PHOTO...` | Culling marks |
-| `undo` | Take back the last command that changed something, up to 100 back |
+| `undo` | Undo a command that changed photos, up to 100 back. Recipe library changes are separate |
 | `export PHOTO... --to FOLDER` | Finished JPEGs, with `--size` and `--quality` |
 | `open FOLDER\|PHOTO` | Show it in the window, opening the app if need be |
 | `status`, `quit` | What the window is showing, and closing it |
@@ -32,6 +34,46 @@ Agents have a guide of their own, [SKILL.md](../skills/hemolumen/SKILL.md), whic
 
 A PHOTO is a RAW file, a folder for everything in it, or `current` for the one in the window. `--picks`,
 `--rejects`, `--unmarked`, `--edited` and `--unedited` narrow a folder down.
+
+## Library and recipes
+
+```sh
+hemolumen library camera:sony date:2018-03 'iso>=400' --stars 3 --json
+hemolumen library --collection Shortlist --json
+hemolumen presets --import Warm.cube
+hemolumen set A.ARW --preset Warm.cube look-strength=60 bloom=15
+hemolumen presets --save Summer A.ARW
+hemolumen presets --favorite Summer
+hemolumen presets --favorites --json
+hemolumen presets --share Summer -o Summer.hrecipe
+hemolumen presets --import Summer.hrecipe
+hemolumen presets --json
+hemolumen sheet A.ARW --recipes --favorites --json
+hemolumen sheet A.ARW --looks
+hemolumen sheet ~/Pictures/trip --preset Summer
+hemolumen set ~/Pictures/trip --picks --preset Summer exposure+=0.2 --dry-run
+hemolumen set ~/Pictures/trip --picks --preset Summer exposure+=0.2
+```
+
+Open folders in the app to index their metadata. The `library` command searches saved records and
+doesn't check whether an original is currently connected. Use the window to create collections
+and rate photos.
+
+`presets --import` adds a look to the library without changing the open photo. A `.hrecipe`
+includes any required LUT and leaves out the source photo, its path and its framing. If a recipe
+name is taken, import adds a numeric suffix. Use the exact name returned by the command with
+`--preset`. Use `--unfavorite NAME` to remove a star.
+
+A saved grade keeps the target's framing and replaces its other settings. A standalone LUT
+replaces only the film look and sets strength to 100%. Additional settings apply afterwards.
+Use `look=natural` to clear a LUT. Preview a grade using `render` or `sheet`, then apply it
+with `set`. Omit `--picks` to include the entire folder tree.
+
+`sheet PHOTO --recipes` shows the current grade first, followed by favourites, then other
+saved grades and LUTs. Add `--favorites` to omit unstarred entries. The default is 24 cells.
+Use `--limit` for up to 64, `--from` to skip cells and `--columns` and `--cell` for layout
+and pixel size. The JSON result gives each tile's number, recipe name and settings.
+`sheet PHOTO --looks` compares Natural and the 15 built-in simulations.
 
 ## Settings
 
@@ -42,8 +84,16 @@ in one command are one change: if one is wrong, none are made.
 `crop` takes a shape (`4:5`), a shape around a point (`4:5@0.6,0.5`), a frame (`LEFT,TOP,WIDTH,HEIGHT`, in
 shares of the photo) or `none`.
 
-`hemolumen settings` lists all 56. The names are the command's own, because the window calls three
-different sliders "Red".
+For `curve`, `red-curve`, `green-curve` and `blue-curve`, set five comma-separated output percentages
+at input levels 0, 25, 50, 75 and 100. The master curve runs first. Use `curve=default` to reset
+just the master. Bloom, halation and grain range from 0 to 100. Grain size ranges from 1 to 5.
+
+```sh
+hemolumen render A.ARW look=chrome curve=3,21,50,79,98 red-curve=2,26,50,73,98 \
+  bloom=12 halation=15 grain=10 grain-size=2
+```
+
+`hemolumen settings` lists all 63 settings, with ranges and defaults.
 
 ## Answers
 
@@ -84,8 +134,8 @@ Looking works even where that folder can't be written, as in a sandbox. Changing
 
 `render` develops the RAW by the same steps as the window, and gives the same pixels. The exception is
 Fujifilm's X-Trans: LibRaw reads those, and its result differs a little from one time to the next, in the
-window as well. `sheet` starts from
-the camera's own JPEG, as the library does, which is quicker and a little less exact.
+window as well. Multi-photo sheets start from each camera JPEG where possible. Both
+`sheet --looks` and `sheet --recipes` develop the RAW once per lens correction setting.
 
 `HEMOLUMEN_HOME` names another folder for the saved edits, to try things without touching yours.
 

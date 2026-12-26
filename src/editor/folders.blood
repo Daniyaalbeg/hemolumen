@@ -1,0 +1,158 @@
+namespace hemolumen
+
+priv fn load_book(mut e: Eye, mut a: App, home: str) needs { std.sys.Fs } {
+    let at = std.path.join(home, "edits.tsv")
+    if !(std.sys.Fs.exists(at) ?? false) { return }
+    try { e.book = read_book(std.sys.Fs.read_text(at)?) } catch {
+        // Never write over edits that couldn't be read.
+        std.sys.IoError { .. } | std.Malformed { .. } => { e.can_save = false; a.note = "Saved edits can't be read, so new ones won't be saved" }
+    }
+}
+
+/// Update the lookup table before handing the writer an immutable copy.
+/// Records awaiting identification must remain dirty for the next pass.
+priv fn collect_edits(a: App, mut e: Eye) -> bool {
+    let waiting = false
+    for p in a.photos {
+        // Its file hasn't been read yet, so there is nothing to file this under. Try again shortly.
+        if !p.sure { if p.touched && !p.broken { waiting = true }; continue }
+        let at = place(p.path)
+        if !p.work.blank() || p.touched || e.book.exactly(p.work.id, at) is .Some(_) { e.book.keep(at, p.work) }
+    }
+    waiting
+}
+
+priv fn save(mut a: App, mut e: Eye, home: str) -> bool needs { std.sys.Fs } {
+    if !a.unsaved { return true }
+    if !e.can_save { return false }
+    let waiting = collect_edits(a, mut e)
+    if !write_edits(home, e.book) { a.note = "Couldn't save your edits. The disk may be full."; return false }
+    a.unsaved = waiting
+    true
+}
+
+// A selection can include photos the indexer hasn't reached. Resolve just the touched
+// records before discarding the open folder so their flags can be filed under the right IDs.
+priv fn finish_changes(mut a: App, mut e: Eye, home: str) -> bool needs { std.sys.Fs, LibRaw } {
+    if !a.unsaved { return true }
+    for i in 0..a.photos.len() {
+        if a.photos[i].sure || !a.photos[i].touched { continue }
+        if (try read_card(a.photos[i].path)).ok() is .Some(c) { identify(mut a, mut e, i, c.id) }
+        else { a.note = "Reconnect the drive to save pending changes"; return false }
+    }
+    save(mut a, mut e, home)
+}
+
+priv fn open_folder(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<std.sync.Mutex<Desk>>, chosen: str) needs { ui.WindowHost, std.sys.Fs } {
+    remember(mut a)
+    a.styles.show = false
+    a.styles.batch.clear()
+    a.styles.apply = .None
+    a.styles.sheet.open = false
+    a.lib.all = chosen == ""
+    a.lib.selected = Set.new()
+    a.lib.reference = .None
+    a.lib.pending = 0
+    a.lib.caching = 0
+    a.lib.anchor = 0
+    a.lib.query = ""
+    a.lib.field = 0
+    a.lib.name = ""
+    a.lib.tokens.clear()
+    a.lib.minimum = 0
+    a.lib.album = ""
+    a.show = .All
+    a.before = false
+    a.shot = Shot {}
+    let one = !a.lib.all && is_raw(std.path.file_name(chosen) ?? "")
+    let path = if one { std.path.parent(chosen) ?? chosen.clone() } else { chosen.clone() }
+    a.land_on = if one { chosen.clone() } else { "" }
+    remember_source(mut a, path, one)
+    a.thumbs.for_each { _, c => sh.release_image(c.image) }
+    a.thumbs.clear()
+    a.photos.clear()
+    a.shown.clear()
+    a.at = 0
+    a.top = 0.0
+    a.mode = .Grid
+    a.cropping = false
+    a.framing = false
+    a.zoomed = false
+    a.looks_for = std.u64.MAX
+    a.past = Past {}
+    a.image = ui.ImageId.none()
+    a.folder = if a.lib.all { "All photos" } else { std.path.file_name(path) ?? path.clone() }
+    a.folder_path = path.clone()
+    a.scanning = true
+    a.note = if a.lib.writable { "" } else { "Library unavailable · changes will not be saved" }
+    e.flips.clear()
+    e.half = Raw {}
+    e.full = Raw {}
+    e.plain = Scene {}
+    e.plain_for = Cut {}
+    e.detail = Detail {}
+    e.sheet = Scene {}
+    e.close = Scene {}
+    e.close_for = Cut {}
+    e.near = Scene {}
+    e.near_for = Cut {}
+    e.no_full = NOBODY
+    e.holds = .None
+    e.no_quick.clear()
+    e.here.clear()
+    a.round += 1
+    let round = a.round
+    a.redraw = true
+    a.fresh = true
+    a.replan = true
+    let online = !a.lib.all && (std.sys.Fs.exists(path) ?? false)
+    std.sync.Shared.with_mutex(desk) { mut d =>
+        d.search = if online { .Some((path.clone(), round)) } else { .None }
+        d.files.clear()
+        d.pins.clear()
+        d.wants.clear()
+        d.posted.clear()
+    }
+    if !online {
+        let paths: Vec<str> = []
+        for r in a.lib.data.photos { if a.lib.all || belongs(r.path, path) { paths.push(r.path.clone()) } }
+        paths.sort()
+        for p in paths { list_photo(mut a, mut e, p, !a.lib.all) }
+        if a.lib.all { index_photos(mut a, desk, 0) }
+        else { a.note = "Offline · showing saved previews" }
+        a.scanning = false
+        a.refilter()
+        if a.land_on != "" { a.land(); a.land_on = "" }
+    }
+}
+
+/// Ask for a file or folder. A failure is said out loud, as nothing would seem to happen otherwise.
+priv fn ask_where(mut a: App, opts: ui.desktop.OpenFileOptions) -> Option<Vec<str>> needs { ui.desktop.Host } {
+    try { ui.desktop.open_files(opts)? } catch {
+        ui.desktop.Error.Unsupported => { a.note = "macOS couldn't show the file chooser"; .None }
+        ui.desktop.Error.InvalidUrl { message } | ui.desktop.Error.InvalidInput { message } | ui.desktop.Error.Failed { message } => { a.note = "The file chooser failed: $message"; .None }
+    }
+}
+
+priv fn begin_export(mut a: App, desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { ui.desktop.Host, std.sys.Fs } {
+    let which: Vec<u64> = if a.show is .Picks && a.lib.selected.len() == 0 && a.lib.reference is .None { a.shown.clone() } else { targets(a) }
+    for i in which { if a.photos[i].offline { a.note = "Reconnect originals to export"; a.fresh = true; return } }
+    if which.is_empty() { return }
+    let label = if which.len() == 1 { "Export here" } else { "Export ${which.len()} photos here" }
+    let picked = ask_where(mut a, ui.desktop.OpenFileOptions { title: .Some("Export as JPEG"), prompt: .Some(move label), can_choose_files: false, can_choose_directories: true })
+    let .Some(to) = picked else { return }
+    if to.is_empty() { return }
+    send_export(mut a, desk, which, to[0])
+}
+
+priv fn send_export(mut a: App, desk: std.sync.Shared<std.sync.Mutex<Desk>>, which: Vec<u64>, folder: str) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let jobs: Vec<Job> = []
+    for i in which {
+        let to = free_name(folder, a.photos[i].name, names)
+        names.push(to.clone())
+        jobs.push(Job { kind: .Export, home: a.styles.home.clone(), photo: i, path: a.photos[i].path.clone(), round: a.round, edit: a.photos[i].work.edit, to: move to })
+    }
+    a.exporting += jobs.len()
+    std.sync.Shared.with_mutex(desk) { mut d => for j in move jobs { d.exports.push(move j) } }
+}

@@ -1,0 +1,174 @@
+namespace hemolumen
+
+priv fn example_library() -> App {
+    let a = App { folder_path: "/One" }
+    let e = Eye {}
+    remember_source(mut a, "/One", false)
+    for p in ["/One/photo.nef", "/One/sample.raf", "/One/100.arw", "/One/test.raf"] { list_photo(mut a, mut e, p, false) }
+    for i in 0..4u64 {
+        a.lib.data.photos[i].camera = if i % 2 == 1 { "Fujifilm X-T3" } else { "Other" }
+        a.lib.data.photos[i].id = i + 71
+        a.lib.data.photos[i].lens = if i < 2 { "XF 35mm" } else { "Zoom" }
+        a.lib.data.photos[i].iso = 400 * (i + 1)
+        a.lib.data.photos[i].date = "2023-11-1${i}T14:05:06"
+    }
+    a.refilter()
+    move a
+}
+
+test "filters intersect and stay on the same photo when cleared" {
+    let a = example_library()
+    search_for(mut a, "CAMERA:fuji date:2023-11 iso>=800 lens:35mm")
+    assert a.shown.len() == 1 && a.current() == .Some(1)
+    search_for(mut a, "iso:1600")
+    assert a.shown.len() == 1 && a.current() == .Some(3)
+    search_for(mut a, "iso<=800")
+    assert a.shown.len() == 2 && a.current() == .Some(1)
+    search_for(mut a, "100.ARW")
+    clear_filters(mut a)
+    assert a.shown.len() == 4 && a.current() == .Some(2)
+}
+
+test "selection follows filtered positions and hidden photos are not rated or collected" {
+    let a = example_library()
+    search_for(mut a, "fuji")
+    choose_photos(mut a, 1, true)
+    rate(mut a, 4)
+    add_album(mut a, "Night", false)
+    assert a.lib.data.photos[1].stars == 4 && a.lib.data.photos[3].stars == 4
+    assert a.lib.data.photos[0].stars == 0 && a.lib.data.photos[2].albums.is_empty()
+    search_for(mut a, "iso:800")
+    assert targets(a).len() == 1
+    add_album(mut a, "Night", true)
+    clear_filters(mut a)
+    library_action(mut a, .Album(0))
+    assert a.shown.len() == 1 && a.current() == .Some(3)
+    library_action(mut a, .Minimum(5))
+    assert a.shown.is_empty()
+}
+
+test "comparison pins one photo and walks the selection" {
+    let a = example_library()
+    choose_photos(mut a, 1, false)
+    choose_photos(mut a, 3, false)
+    pair_up(mut a)
+    assert a.lib.reference == .Some(0)
+    walk_pair(mut a, -1)
+    assert a.current() == .Some(1)
+    library_action(mut a, .Swap)
+    assert a.current() == .Some(0) && a.lib.reference == .Some(1)
+    pair_up(mut a)
+    assert a.lib.reference is .None
+}
+
+test "a library reopens with albums, ratings and the last photo per source" {
+    provide { std.sys.MemFs } {
+        let a = example_library()
+        std.sys.Fs.make_dir_all("/h")?
+        go(mut a, 2)
+        rate(mut a, 3)
+        add_album(mut a, "Trip 雪", false)
+        save_library(mut a, "/h")
+        let b = App {}
+        load_library(mut b, "/h")
+        assert b.lib.data.photos.len() == 4 && b.lib.data.sources[0].last == "/One/100.arw"
+        assert b.lib.data.photos[2].stars == 3 && b.lib.data.photos[2].albums.contains("Trip 雪")
+        assert b.lib.paths.lookup_str("/One/test.raf") == .Some(3)
+        assert !belongs("/One-extra/test.raf", "/One") && belongs("/One/new/test.raf", "/One")
+    }
+}
+
+test "indexing a replacement at the same path drops the old rating and collection" {
+    let a = example_library()
+    let e = Eye {}
+    rate(mut a, 5)
+    add_album(mut a, "Travel", false)
+    indexed(mut a, mut e, [Indexed { photo: 0, id: 90, card: .Some(Card { id: 90, camera: "New" }) }])
+    assert a.lib.data.photos[0].stars == 0 && a.lib.data.photos[0].albums.is_empty()
+    assert a.lib.data.photos[0].camera == "New"
+}
+
+test "an unreadable library cannot be overwritten" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write_atomic("/h/library.json", "broken")?
+        let a = App {}
+        load_library(mut a, "/h")
+        assert !a.lib.writable
+        a.lib.dirty = true
+        save_library(mut a, "/h")
+        assert std.sys.Fs.read_text("/h/library.json")? == "broken"
+    }
+}
+
+test "the disk cache works without a RAW and misses after a crop or replacement" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let job = Job { photo: 1, kind: .Flip, cache: "/cache", known: 102, w: 120, h: 120, path: "/absent" }
+        let pic = Pic { w: 80, h: 68, px: Vec.filled<u8>(80 * 68 * 4, 255) }
+        assert store_picture(job, 102, pic) > 0
+        assert cache_bytes("/cache") > 0
+        assert cached_result(job, 102, true) is .Some(_)
+        job.kind = .Thumb
+        assert cached_result(job, 102, true) is .Some(_)
+        assert cached_result(job, 103, true) is .None
+        job.edit.bloom = 30.0
+        let old = preview_file("/cache", 102, job.edit, true, .Legacy)
+        let bytes = image.jpeg_encode(image.Image { w: 80, h: 68, pixels: move pic.px }, 89)?
+        std.sys.Fs.write_atomic(old, bytes)?
+        assert cached_result(job, 102, false) is .None
+        assert cached_result(job, 102, true) is .Some(_)
+        job.edit.crop.w = 0.5
+        assert cached_result(job, 102, true) is .None
+    }
+}
+
+test "a cancelled save cannot finish the next offline request" {
+    let a = example_library()
+    a.lib.batch = 2
+    a.lib.caching = 1
+    pinned(mut a, 1, false)
+    assert a.lib.caching == 1 && a.lib.misses == 0
+    pinned(mut a, 2, true)
+    assert a.lib.caching == 0 && a.note == "Previews ready offline"
+}
+
+test "cube interpolation uses red-fast order and honours the input domain" {
+    let .Some(lut) = parse_cube(SWAP_CUBE) else { assert false; return }
+    let c = lut_sample(lut, [0.25f32, 0.5, 0.75])
+    assert c[0] == 0.75 && c[1] == 0.5 && c[2] == 0.25
+    let .Some(other) = parse_cube("DOMAIN_MAX 2 2 2\n$SWAP_CUBE") else { assert false; return }
+    let p = lut_sample(other, [1.0f32, 0.0, 2.0])
+    assert p[0] == 1.0 && p[2] == 0.5
+    assert parse_cube("LUT_3D_SIZE 65\n0 0 0") is .None
+    assert parse_cube("LUT_3D_SIZE 66") is .None
+    assert parse_cube("${SWAP_CUBE}0 1 1") is .None
+    assert parse_cube(SWAP_CUBE.replace("1 1 0", "nan 1 0")) is .None
+    assert parse_cube("DOMAIN_MIN 0 1 0\n$SWAP_CUBE") is .None
+}
+
+test "LUT and preset survive a restart without a source file and keep framing per photo" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        let a = example_library()
+        a.styles.home = "/h"
+        std.sys.Fs.write_atomic("/swap.cube", SWAP_CUBE)?
+        import_cube(mut a, "/swap.cube")?
+        std.sys.Fs.remove("/swap.cube")?
+        let id = a.edit().lut
+        assert id != 0
+        assert lut_sample(load_lut("/h", id)?, [0.25f32, 0.5, 0.75])[2] == 0.25
+        a.photos[0].work.edit.turns = 1
+        a.photos[0].work.edit.exposure = 0.3
+        a.styles.name = "Spring"
+        keep_style(mut a)
+        std.sys.Fs.write_atomic("/h/presets.json", std.json.encode(a.styles.list))?
+        let b = example_library()
+        load_styles(mut b, "/h")
+        b.photos[0].work.edit.crop.w = 0.6
+        recall_style(mut b, 1)
+        assert b.edit().crop.w == 0.6 && b.edit().turns == 0
+        assert b.edit().exposure == 0.3 && b.edit().lut == id
+        assert b.past.back.len() == 1
+    }
+}

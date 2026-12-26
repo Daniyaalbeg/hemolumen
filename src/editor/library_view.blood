@@ -1,0 +1,156 @@
+namespace hemolumen
+
+priv fn shortened(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    "${s[0..s.floor_char_boundary(limit)]}…"
+}
+
+priv fn star_text(n: u64) -> str {
+    let marks = ""
+    for _ in 0..std.num.min(n, 5) { marks.push("★") }
+    marks
+}
+
+priv fn entry_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), pad: ui.Insets.all(7.0), radius: 6.0, color: tone(INK), bg: tone(0x111111), border: tone(0x414141), border_w: 1.0 })
+}
+
+priv fn library_grid(a: App, mut v: ui.View<Msg>) {
+    v.row("workspace", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if a.lib.sidebar { sources(a, mut v) }
+        v.col("browser", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            search_bar(a, mut v)
+            if a.photos.is_empty() { welcome(a, mut v) }
+            else if a.shown.is_empty() { nothing(a, mut v) }
+            else { grid(a, mut v) }
+            library_footer(a, mut v)
+        }
+    }
+}
+
+priv fn search_bar(a: App, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: tone(0x1a1a1a), pad: ui.Insets { left: 12.0, right: 12.0, top: 0.0, bottom: 0.0 } })
+    v.row("search", ui.Box { w: .Fill, h: .Fixed(FILTER_H), align: .Center, gap: 5.0, style: bg }) { mut v =>
+        let fields = ["Search", "Camera", "Lens", "Date", "ISO"]
+        tool(mut v, "field", "${fields[a.lib.field]} ›", a.lib.field != 0, .Browse(.Field))
+        let edit = entry_style(mut v)
+        v.field("term", "Search photos", a.lib.query, ui.FieldSpec { h: .Fixed(29.0), style: edit }) { move value => .Browse(.Search(move value)) }
+        if a.lib.minimum != 0 || a.lib.query != "" || a.lib.album != "" || a.lib.field != 0 {
+            tool(mut v, "clear", "Clear", false, .Browse(.Clear))
+        }
+        let next = (a.lib.minimum + 1) % 6
+        tool(mut v, "minimum", if a.lib.minimum > 0 { "${a.lib.minimum}★ & up" } else { "Any rating" }, a.lib.minimum > 0, .Browse(.Minimum(next)))
+        if a.lib.album != "" { tool(mut v, "album", shortened(a.lib.album, 14), true, .Browse(.Album(album_index(a)))) }
+        if a.lib.selected.len() > 0 { tool(mut v, "release", "${a.lib.selected.len()} selected ×", true, .Browse(.None)) }
+        chip(mut v, "pair", "Compare", false, .Browse(.Pair))
+    }
+}
+
+priv fn album_index(a: App) -> u64 {
+    for i in 0..a.lib.data.albums.len() { if a.lib.data.albums[i] == a.lib.album { return i } }
+    0
+}
+
+priv fn sources(a: App, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: tone(0x1b1b1b), clip_children: true, pad: ui.Insets.all(14.0) })
+    v.scroll("rail", ui.Box { w: .Fixed(RAIL), h: .Fill, gap: 12.0, style: bg }) { mut v =>
+        words(mut v, "source", "Folders", 13.0, ui.FACE_SEMIBOLD, INK)
+        chip(mut v, "everything", "All photos   ${a.lib.data.photos.len()}", a.lib.all, .Browse(.Source(std.u64.MAX)))
+        for j in 0..a.lib.data.sources.len() {
+            let k = a.lib.data.sources.len() - j - 1
+            let path = a.lib.data.sources[k].path.clone()
+            v.col_ix(k, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                chip(mut v, "folder", shortened(std.path.file_name(path) ?? path.clone(), 23), a.folder_path == path, .Browse(.Source(k)))
+                let parent = std.path.parent(path) ?? ""
+                words(mut v, "path", shortened(parent, 30), 10.5, ui.FACE_REGULAR, SOFT)
+            }
+        }
+        v.row("offline", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            tool(mut v, "refresh", "Refresh", false, .Browse(.Refresh))
+            tool(mut v, "cache", if a.lib.caching > 0 { "Stop saving" } else { "Save offline" }, a.lib.caching > 0, .Browse(.Prepare))
+        }
+        let line = v.style(ui.Style { bg: tone(LINE) })
+        v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+        words(mut v, "collections", "Collections", 13.0, ui.FACE_SEMIBOLD, INK)
+        v.row("create", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+            let st = entry_style(mut v)
+            v.field("name", "Collection name", a.lib.name, ui.FieldSpec { h: .Fixed(29.0), style: st }) { move name => .Browse(.Name(move name)) }
+            tool(mut v, "add", "Create", false, .Browse(.Create))
+        }
+        words(mut v, "hint", "Create with the selected photos", 11.0, ui.FACE_REGULAR, SOFT)
+        v.col("albums", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            for k in 0..a.lib.data.albums.len() {
+                let name = a.lib.data.albums[k].clone()
+                v.row_ix(k, ui.Box { w: .Fill, gap: 1.0, align: .Center }) { mut v =>
+                    tool(mut v, "album", shortened(name, 15), name == a.lib.album, .Browse(.Album(k)))
+                    v.space()
+                    tool(mut v, "add", "+", false, .Browse(.Collect { k, remove: false }))
+                    tool(mut v, "take", "−", false, .Browse(.Collect { k, remove: true }))
+                }
+            }
+        }
+        v.rect("rule2", ui.Box { w: .Fill, h: .Fixed(1.0), style: line })
+        words(mut v, "guide", "Search examples", 12.0, ui.FACE_MEDIUM, INK)
+        words(mut v, "example", "camera:sony  iso>=800", 11.5, ui.FACE_REGULAR, SOFT)
+        words(mut v, "example2", "date:2025-04  lens:35mm", 11.5, ui.FACE_REGULAR, SOFT)
+    }
+}
+
+priv fn library_footer(a: App, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: tone(SIDEBAR), pad: ui.Insets { left: 14.0, right: 14.0, top: 0.0, bottom: 0.0 }, clip_children: true })
+    v.row("details", ui.Box { w: .Fill, h: .Fixed(FOOT_H), gap: 9.0, align: .Center, style: bg }) { mut v =>
+        if a.current() is .Some(i) {
+            let n = a.photos[i].slot
+            let r = a.lib.data.photos[n]
+            words(mut v, "file", shortened(a.photos[i].name, 25), 11.5, ui.FACE_MEDIUM, INK)
+            if a.photos[i].offline { words(mut v, "offline", "Offline", 11.5, ui.FACE_MEDIUM, 0xebac70) }
+            if !a.photos[i].offline || a.w > 1100.0 {
+                words(mut v, "camera", shortened(r.camera, 20), 11.5, ui.FACE_REGULAR, SOFT)
+                if a.w > 1150.0 { words(mut v, "lens", shortened(r.lens, 29), 11.5, ui.FACE_REGULAR, SOFT) }
+            }
+            if r.iso > 0 { words(mut v, "iso", "ISO ${r.iso}", 11.5, ui.FACE_REGULAR, SOFT) }
+            if r.date.len() >= 10 && a.w > 1100.0 { words(mut v, "date", shortened(r.date.split("T")[0], 10), 11.5, ui.FACE_REGULAR, SOFT) }
+            v.space()
+            if a.lib.caching > 0 { words(mut v, "saving", "Saving · ${a.lib.caching} left", 11.0, ui.FACE_MEDIUM, INK) }
+            else if a.lib.pending > 0 { words(mut v, "indexing", "Indexing · ${a.lib.pending} left", 11.0, ui.FACE_REGULAR, SOFT) }
+            v.row("stars", ui.Box { w: .Fixed(122.0), justify: .End, gap: 0.0, align: .Center }) { mut v =>
+                for j in 1..6u64 {
+                    let st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_MEDIUM), color: tone(if r.stars >= j { 0xefc078 } else { FAINT }), hover_color: tone(INK), pad: ui.Insets.all(3.0), bg: .Some(ui.Color.clear()) })
+                    v.button_styled("star$j", "★", st, .Browse(.Stars(if r.stars == j { 0 } else { j })))
+                }
+            }
+        }
+    }
+}
+
+priv fn comparison(a: App, mut v: ui.View<Msg>, fixed: u64) {
+    let .Some(current) = a.current() else { return }
+    v.row("compare", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(14.0) }) { mut v =>
+        for j in 0..2u64 {
+            let i = if j == 0 { fixed } else { current }
+            v.col_ix(j, ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+                let ratio = a.lib.sizes[j]
+                let w = std.f32.min((a.w - 44.0) * 0.5, (a.h - 200.0) * ratio)
+                v.col("frame", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    if !a.lib.pair[j].is_none() { v.image("image", ui.Size { w, h: w / ratio }, a.lib.pair[j]) }
+                    else { words(mut v, "message", if a.photos[i].broken { "Preview unavailable" } else { "Loading preview…" }, 12.0, ui.FACE_REGULAR, SOFT) }
+                }
+                v.row("caption", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+                    words(mut v, "type", if j == 0 { "Reference" } else { "Candidate" }, 11.5, ui.FACE_REGULAR, SOFT)
+                    words(mut v, "name", shortened(a.photos[i].name, 36), 12.0, ui.FACE_MEDIUM, INK)
+                    dot(mut v, a.photos[i].work.flag)
+                    words(mut v, "stars", star_text(a.lib.data.photos[a.photos[i].slot].stars), 12.0, ui.FACE_REGULAR, 0xefc078)
+                }
+            }
+        }
+    }
+    v.row("actions", ui.Box { w: .Fill, h: .Fixed(44.0), justify: .Center, align: .Center, gap: 8.0 }) { mut v =>
+        chip(mut v, "done", "Done", true, .Browse(.Pair))
+        chip(mut v, "swap", "Swap", false, .Browse(.Swap))
+        chip(mut v, "prev", "← Previous", false, .Step(-1))
+        chip(mut v, "next", "Next →", false, .Step(1))
+        chip(mut v, "pick", "Pick", a.photos[current].work.flag is .Pick, .Mark(.Pick))
+        chip(mut v, "reject", "Reject", a.photos[current].work.flag is .Reject, .Mark(.Reject))
+    }
+    library_footer(a, mut v)
+}

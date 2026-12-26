@@ -1,0 +1,432 @@
+namespace hemolumen
+
+// The developing engine. Every global adjustment is folded into three things: one matrix, one tone
+// table and one colour cube. Moving a slider rebuilds those, so the cost of a frame doesn't depend
+// on how many sliders are in use.
+
+/// One wheel of the colour grade: a hue in degrees, how strongly it tints, and a lightness shift.
+@derive(Copy, Eq)
+pub struct Wheel { pub hue: f32 = 0.0, pub amount: f32 = 0.0, pub light: f32 = 0.0 }
+
+/// Everything the sliders set. Zero means "as shot" throughout, and most run from -100 to 100.
+@derive(Copy, Eq)
+pub struct Edit {
+    pub exposure: f32 = 0.0
+    pub contrast: f32 = 0.0
+    pub highlights: f32 = 0.0
+    pub shadows: f32 = 0.0
+    pub whites: f32 = 0.0
+    pub blacks: f32 = 0.0
+    pub temp: f32 = 0.0
+    pub tint: f32 = 0.0
+    pub vibrance: f32 = 0.0
+    pub saturation: f32 = 0.0
+    /// 0 is none, which starts you from the camera's own rendering.
+    pub look: u64 = 0
+    pub lut: u64 = 0
+    /// How much of the look is mixed in, 0 to 100.
+    pub strength: f32 = 100.0
+    pub hue: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub sat: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub light: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// Shadows, midtones, highlights.
+    pub wheels: [Wheel; 3] = [Wheel {}, Wheel {}, Wheel {}]
+    pub curves: Curves = Curves {}
+    pub bloom: f32 = 0.0
+    pub halation: f32 = 0.0
+    pub grain_size: f32 = 1.5
+    pub grain: f32 = 0.0
+    pub vignette: f32 = 0.0
+    /// Quarter turns clockwise, on top of the camera's own orientation.
+    pub turns: u64 = 0
+    /// How much to sharpen. Not 0 to begin with, because a RAW comes out softer than the camera's JPEG.
+    pub sharpen: f32 = 40.0
+    /// The size of the detail to sharpen, in pixels of the full-size photo.
+    pub radius: f32 = 1.0
+    /// How much to leave smooth areas alone.
+    pub masking: f32 = 25.0
+    /// How much noise to take out of the brightness and out of the colour. Both go by how noisy the
+    /// photo turns out to be, so they do nothing to a clean one.
+    pub noise: f32 = 40.0
+    pub color_noise: f32 = 50.0
+    /// Which lens faults to correct.
+    pub lens: Fix = .Camera
+    pub crop: Crop = Crop {}
+}
+
+/// Whether the colours are as the camera made them. Cropping, sharpening, noise and the lens don't count.
+pub fn Edit.untouched(e: Edit) -> bool {
+    e == (Edit { turns: e.turns, sharpen: e.sharpen, radius: e.radius, masking: e.masking, crop: e.crop, noise: e.noise, color_noise: e.color_noise, lens: e.lens })
+}
+
+/// The photo as shot, framed the way it is now, to compare with.
+pub fn Edit.as_shot(e: Edit) -> Edit { Edit { turns: e.turns, crop: e.crop, lens: e.lens } }
+
+// ---- Tables ----
+
+priv const STEPS: u64 = 512                 // tone table entries per stop
+priv const STOPS: u64 = 16                  // from 2^-11 to 2^5
+priv const TONES: u64 = 8192
+priv const FLOOR: f32 = 0.00048828125       // 2^-11, added so that black has a finite logarithm
+priv const FLOOR_BITS: u32 = 0x3a000000
+pub const SIDE: u64 = 33
+
+/// A developed edit, ready to run over pixels.
+pub struct Recipe {
+    /// Balanced camera RGB to linear Rec. 2020 with exposure, one column per input channel.
+    m: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    luma: [f32; 3] = [0.2627, 0.6780, 0.0593]
+    /// Linear light to a position along the cube's edge.
+    tone: Vec<f32> = []
+    /// Four numbers a corner: sRGB from 0 to 255, then 255.
+    cube: Vec<f32> = []
+    bloom: f32 = 0.0
+    halation: f32 = 0.0
+    grain_size: f32 = 1.5
+    grain: f32 = 0.0
+    vignette: f32 = 0.0
+    /// When only part of a photo is drawn: where the part starts, then the whole photo's size.
+    pub part: Option<[f32; 4]> = .None
+}
+
+priv const TO_2020: [f32; 9] = [0.6274039, 0.3292830, 0.0433131, 0.0690973, 0.9195404, 0.0113623, 0.0163914, 0.0880133, 0.8955953]
+priv const FROM_2020: [f32; 9] = [1.6604910, -0.5876411, -0.0728499, -0.1245505, 1.1328999, -0.0083494, -0.0181508, -0.1005789, 1.1187297]
+
+/// A bump that is 1 at `at` and fades to 0 a distance `wide` either side.
+priv fn bump(at: f32, wide: f32, x: f32) -> f32 { let t = std.f32.min(std.f32.abs(x - at) / wide, 1.0); 1.0 - t * t * (3.0 - 2.0 * t) }
+
+/// The film-like curve: linear light in, linear display light out. Middle grey stays put, and
+/// `white` lands exactly on 1.
+priv fn film(x: f32, white: f32, slope: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    let at = 1.0 / (1.0 + 4.5555556 * std.f32.pow(0.18 / x, slope))
+    let top = 1.0 / (1.0 + 4.5555556 * std.f32.pow(0.18 / std.f32.max(white, 0.36), slope))
+    std.f32.min(at / top, 1.0)
+}
+
+
+/// The light sliders, as a bend of the scene's stops around middle grey.
+priv fn bend(e: Edit, x: f32) -> f32 {
+    let s = std.f32.log2(std.f32.max(x, 0.00001) / 0.18)
+    let t = s
+    t += e.shadows * 0.013 * bump(-3.0, 3.6, s)
+    t += e.highlights * 0.011 * bump(2.0, 2.8, s)
+    t += e.blacks * 0.016 * smooth(-1.5, -6.5, s)
+    t += e.whites * 0.009 * smooth(0.4, 3.2, s)
+    t = t * (1.0 + e.contrast * 0.0045)
+    0.18 * std.f32.exp2(t)
+}
+
+/// Fold an edit into its tables. `base` is the exposure that makes an untouched photo as bright as
+/// the camera's own JPEG.
+pub fn recipe(e: Edit, cam: [f32; 9], scene_white: f32, base: f32) -> Recipe needs { std.tasks.Tasks } {
+    color_recipe(e, cam, scene_white, base, false)
+}
+
+// The inverse tone curve for RGB8 was applied channel by channel in sRGB. Reapply
+// it in those same primaries or saturated colours change even with a neutral grade.
+priv fn color_recipe(e: Edit, cam: [f32; 9], scene_white: f32, base: f32, srgb: bool) -> Recipe needs { std.tasks.Tasks } {
+    let own = LOOKS[std.num.min(e.look, LOOKS.len() - 1)].grain * e.strength * 0.01
+    let r = Recipe { bloom: e.bloom, halation: e.halation, grain_size: e.grain_size, grain: std.f32.min(e.grain + own, 100.0), vignette: e.vignette }
+    if srgb { r.luma = [0.2126, 0.7152, 0.0722] }
+    // White balance: warm raises red and lowers blue, with overall brightness held steady.
+    let red = std.f32.exp2(e.temp * 0.0065 + e.tint * 0.0022)
+    let green = std.f32.exp2(- e.tint * 0.0044)
+    let blue = std.f32.exp2(- e.temp * 0.0085 + e.tint * 0.0022)
+    let even = 1.0 / (0.25 * red + 0.65 * green + 0.10 * blue)
+    let gain = base * std.f32.exp2(e.exposure) * even
+    let k: [f32; 3] = [red * gain, green * gain, blue * gain]
+    for c in 0..3u64 {
+        for a in 0..3u64 {
+            let sum: f32 = 0.0
+            if srgb { sum = cam[a * 3 + c] }
+            else { for b in 0..3u64 { sum += TO_2020[a * 3 + b] * cam[b * 3 + c] } }
+            r.m[c * 4 + a] = sum * k[c]
+        }
+    }
+    let white = bend(e, scene_white * base * std.f32.exp2(e.exposure))
+    let edge = (SIDE - 1).to_f32()
+    r.tone = Vec.with_capacity<f32>(TONES)
+    for i in 0..TONES {
+        let x = std.f32.from_bits(FLOOR_BITS + (i.to_u32() << 14)) - FLOOR
+        r.tone.push(encode(film(bend(e, x), white, SLOPE)) * edge)
+    }
+    r.cube = cube(e, SIDE, srgb)
+    r
+}
+
+@derive(Copy)
+priv struct Lab { l: f32, a: f32, b: f32 }
+
+priv fn cube_root(x: f32) -> f32 { if x < 0.0 { - std.f32.pow(- x, 0.33333334) } else if x == 0.0 { 0.0 } else { std.f32.pow(x, 0.33333334) } }
+
+priv fn to_lab(r: f32, g: f32, b: f32) -> Lab {
+    let l = cube_root(0.4122215 * r + 0.5363325 * g + 0.0514460 * b)
+    let m = cube_root(0.2119035 * r + 0.6806995 * g + 0.1073970 * b)
+    let s = cube_root(0.0883025 * r + 0.2817188 * g + 0.6299787 * b)
+    Lab {
+        l: 0.2104543 * l + 0.7936178 * m - 0.0040720 * s
+        a: 1.9779985 * l - 2.4285922 * m + 0.4505937 * s
+        b: 0.0259040 * l + 0.7827718 * m - 0.8086758 * s
+    }
+}
+
+priv fn from_lab(c: Lab) -> [f32; 3] {
+    let l = c.l + 0.3963378 * c.a + 0.2158038 * c.b
+    let m = c.l - 0.1055613 * c.a - 0.0638542 * c.b
+    let s = c.l - 0.0894842 * c.a - 1.2914855 * c.b
+    let l3 = l * l * l
+    let m3 = m * m * m
+    let s3 = s * s * s
+    [4.0767417 * l3 - 3.3077116 * m3 + 0.2309699 * s3, -1.2684380 * l3 + 2.6097574 * m3 - 0.3413194 * s3, -0.0041961 * l3 - 0.7034186 * m3 + 1.7076147 * s3]
+}
+
+/// Pull a colour toward grey of the same lightness until sRGB can show it.
+priv fn into_gamut(c: Lab) -> [f32; 3] {
+    let full = from_lab(c)
+    if inside(full) { return full }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..9u64 {
+        let k = (lo + hi) * 0.5
+        if inside(from_lab(Lab { l: c.l, a: c.a * k, b: c.b * k })) { lo = k } else { hi = k }
+    }
+    from_lab(Lab { l: c.l, a: c.a * lo, b: c.b * lo })
+}
+priv fn inside(c: [f32; 3]) -> bool {
+    c[0] >= -0.0005 && c[1] >= -0.0005 && c[2] >= -0.0005 && c[0] <= 1.0005 && c[1] <= 1.0005 && c[2] <= 1.0005
+}
+
+/// An S-curve through black, middle and white, with strength `k` from -1 to 1.
+priv fn s_curve(x: f32, k: f32) -> f32 {
+    let t = std.f32.clamp(x, 0.0, 1.0)
+    let bent = t * t * (3.0 - 2.0 * t)
+    if k >= 0.0 { t + (bent - t) * k } else { t + (0.5 + (t - 0.5) * 0.72 - t) * (- k) }
+}
+
+priv fn cube(e: Edit, side: u64, srgb: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let look = LOOKS[std.num.min(e.look, LOOKS.len() - 1)]
+    let n = side
+    let out = Vec.filled<f32>(n * n * n * 4, 255.0)
+    let curved = e.curves != Curves {}
+    let steps = Vec.with_capacity<f32>(n)
+    for i in 0..n { steps.push(decode(i.to_f32() / (n - 1).to_f32())) }
+    std.tasks.par_for_chunks_mut(mut out, n * n * 4) { bi, mut plane =>
+        for gi in 0..n {
+            for ri in 0..n {
+                let c = grade(e, look, steps[ri], steps[gi], steps[bi], srgb)
+                let at = (gi * n + ri) * 4
+                let display: [f32; 3] = [0.0, 0.0, 0.0]
+                for k in 0..3u64 { display[k] = encode(std.f32.clamp(c[k], 0.0, 1.0)) }
+                if look.calibration { calibrate(mut display, look, e.strength * 0.01) }
+                for k in 0..3u64 { plane[at + k] = (if curved { mapped(e.curves, k, display[k]) } else { display[k] }) * 255.0 }
+            }
+        }
+    }
+    move out
+}
+
+/// Every colour decision, for one colour. Camera scenes arrive in linear Rec. 2020.
+priv fn grade(e: Edit, look: Look, r0: f32, g0: f32, b0: f32, srgb: bool) -> [f32; 3] {
+    let c = if srgb { to_lab(r0, g0, b0) } else {
+        let r = FROM_2020[0] * r0 + FROM_2020[1] * g0 + FROM_2020[2] * b0
+        let g = FROM_2020[3] * r0 + FROM_2020[4] * g0 + FROM_2020[5] * b0
+        let b = FROM_2020[6] * r0 + FROM_2020[7] * g0 + FROM_2020[8] * b0
+        to_lab(r, g, b)
+    }
+    // Your colour mixer, then saturation and vibrance.
+    let chroma = std.f32.sqrt(c.a * c.a + c.b * c.b)
+    if chroma > 0.0005 {
+        let hue = std.f32.atan2(c.b, c.a) * 57.29578
+        let (i, j, t) = family(hue)
+        let own = smooth(0.0, 0.05, chroma)
+        let turn = (e.hue[i] * (1.0 - t) + e.hue[j] * t) * 0.30
+        let scale = 1.0 + (e.sat[i] * (1.0 - t) + e.sat[j] * t) * 0.01
+        let lift = (e.light[i] * (1.0 - t) + e.light[j] * t) * 0.0016 * own
+        // Vibrance favours muted colours and goes easy on skin.
+        let muted = 1.0 - smooth(0.04, 0.22, chroma)
+        let skin = bump(52.0, 34.0, hue)
+        let vib = 1.0 + e.vibrance * 0.009 * muted * (1.0 - 0.55 * skin)
+        let total = std.f32.max(scale * vib * (1.0 + e.saturation * 0.01), 0.0)
+        let at = (hue + turn) * 0.017453292
+        c = Lab { l: c.l + lift * std.f32.min(chroma * 8.0, 1.0), a: std.f32.cos(at) * chroma * total, b: std.f32.sin(at) * chroma * total }
+    }
+    // The colour grade.
+    let dark = 1.0 - smooth(0.10, 0.62, c.l)
+    let bright = smooth(0.42, 0.95, c.l)
+    let mid = std.f32.max(1.0 - dark - bright, 0.0)
+    let parts: [f32; 3] = [dark, mid, bright]
+    for k in 0..3u64 {
+        let w = e.wheels[k]
+        if w.amount != 0.0 || w.light != 0.0 {
+            let at = w.hue * 0.017453292
+            let hold = std.f32.min(c.l * 4.0, 1.0) * parts[k]
+            c.a += std.f32.cos(at) * w.amount * 0.0011 * hold
+            c.b += std.f32.sin(at) * w.amount * 0.0011 * hold
+            c.l += w.light * 0.0014 * hold
+        }
+    }
+    let plain = into_gamut(Lab { l: std.f32.clamp(c.l, 0.0, 1.0), a: c.a, b: c.b })
+    let k = std.f32.clamp(e.strength * 0.01, 0.0, 1.0)
+    if e.look == 0 || k == 0.0 { return plain }
+    let filmed = through(look, c, plain)
+    [plain[0] + (filmed[0] - plain[0]) * k, plain[1] + (filmed[1] - plain[1]) * k, plain[2] + (filmed[2] - plain[2]) * k]
+}
+
+/// Print a colour through a film look.
+priv fn through(look: Look, c0: Lab, plain: [f32; 3]) -> [f32; 3] {
+    let c = c0
+    if look.mono {
+        let y = std.f32.max(look.mix[0] * plain[0] + look.mix[1] * plain[1] + look.mix[2] * plain[2], 0.0)
+        c = Lab { l: cube_root(y), a: 0.0, b: 0.0 }
+    }
+    let l0 = std.f32.clamp(c.l, 0.0, 1.0)
+    // Contrast pivots a little below the middle, so faces keep their brightness.
+    let l = s_curve(l0, look.contrast)
+    if look.shoulder > 0.0 { l = l - look.shoulder * 0.16 * smooth(0.62, 1.0, l0) * (1.0 - 0.75 * smooth(0.93, 1.0, l0)) }
+    l = look.fade * 4.0 + l * (1.0 - look.fade * 4.0)
+    if look.mono { return into_gamut(Lab { l, a: 0.0, b: 0.0 }) }
+    let chroma = std.f32.sqrt(c.a * c.a + c.b * c.b)
+    let a = c.a
+    let b = c.b
+    if chroma > 0.0005 {
+        let hue = std.f32.atan2(c.b, c.a) * 57.29578
+        let (i, j, t) = family(hue)
+        let p = look.bands[i]
+        let q = look.bands[j]
+        let own = smooth(0.0, 0.06, chroma)
+        let at = (hue + (p.hue * (1.0 - t) + q.hue * t) * own) * 0.017453292
+        // Contrast makes colours richer in the middle; hold that back at the ends.
+        let scale = look.sat * (1.0 + (p.sat * (1.0 - t) + q.sat * t - 1.0) * own)
+        l += (p.light * (1.0 - t) + q.light * t) * own * std.f32.min(chroma * 9.0, 1.0)
+        a = std.f32.cos(at) * chroma * scale
+        b = std.f32.sin(at) * chroma * scale
+    }
+    let low = (1.0 - smooth(0.12, 0.62, l)) * std.f32.min(l * 5.0, 1.0)
+    let top = smooth(0.45, 0.90, l) * (1.0 - smooth(0.965, 1.0, l0))
+    a += look.shadow[0] * low + look.high[0] * top
+    b += look.shadow[1] * low + look.high[1] * top
+    into_gamut(Lab { l: std.f32.clamp(l, 0.0, 1.0), a, b })
+}
+
+// ---- Pixels ----
+
+/// Use the GPU for diffusion. It computes the same linear masks, then resolves
+/// the supplied Blood tone and colour tables. CPU rendering remains the reference.
+pub fn draw_frame(s: Scene, r: Recipe, mut out: Vec<u8>) needs { std.tasks.Tasks, Metal } {
+    let n = s.w * s.h * 4
+    if n > 0 && (r.bloom > 0.0 || r.halation > 0.0) {
+        if out.len() != n { out = Vec.filled<u8>(n, 255) }
+        let part = r.part ?? [0.0, 0.0, s.w.to_f32(), s.h.to_f32()]
+        let params: Vec<f32> = []
+        for f in r.m { params.push(f) }
+        for f in part { params.push(f) }
+        for f in [r.bloom, r.halation, r.grain, r.grain_size, r.vignette] { params.push(f) }
+        let d = diffusion(r, s.w, s.h)
+        for f in [d.step.to_f32(), d.wide.to_f32(), d.near.to_f32()] { params.push(f) }
+        for f in d.weights { params.push(f) }
+        for f in r.luma { params.push(f) }
+        if Metal.grade(s.px, s.w, s.h, params, r.tone, r.cube, mut out.slice_mut(0, n)) != 0 { return }
+    }
+    render(s, r, mut out)
+}
+
+/// Develop `s` into RGBA bytes.
+pub fn render(s: Scene, r: Recipe, mut out: Vec<u8>) needs { std.tasks.Tasks } {
+    let n = s.w * s.h * 4
+    if out.len() != n { out = Vec.filled<u8>(n, 255) }
+    if n == 0 { return }
+    let w = s.w
+    let h = s.h
+    let src = s.px.view_of()
+    let glow = highlights(s, r)
+    std.tasks.par_for_chunks_mut(mut out, w * 4 * 16) { i, mut rows => render_rows(src, r, glow, w, h, i * 16, mut rows) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn along(tone: [f32], x: f32) -> f32 {
+    let bits = (std.f32.max(x, 0.0) + FLOOR).to_bits()
+    tone[std.num.min(((bits - FLOOR_BITS) >> 14).to_u64(), TONES - 1)]
+}
+
+@overflow(wrap)
+priv fn render_rows(src: [f16], r: Recipe, glow: Glow, w: u64, h: u64, y0: u64, mut out: [u8]) {
+    let m = r.m
+    let c0 = std.simd.f32x4.from_array([m[0], m[1], m[2], 0.0])
+    let c1 = std.simd.f32x4.from_array([m[4], m[5], m[6], 0.0])
+    let c2 = std.simd.f32x4.from_array([m[8], m[9], m[10], 0.0])
+    let tone = r.tone.view_of()
+    let cube = r.cube.view_of()
+    let last = SIDE - 2
+    let texture = r.grain > 0.0
+    let cx = w.to_f32() * 0.5
+    let cy = h.to_f32() * 0.5
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    if r.part is .Some(p) { sx = p[0]; sy = p[1]; cx = p[2] * 0.5; cy = p[3] * 0.5 }
+    let phase = std.f32.abs(sx).to_u64() ^ std.f32.abs(sy).to_u64()
+    let far = 1.0 / (cx * cx + cy * cy)
+    for y in 0..out.len() / (w * 4) {
+        let dy = (y0 + y).to_f32() + sy - cy
+        for x in 0..w {
+            let at = (y0 + y) * w + x
+            let p = std.simd.f16x4.load_slice(src, at * 4).to_f32()
+            let v = c0 * std.simd.f32x4.splat(p.lane(0)) + c1 * std.simd.f32x4.splat(p.lane(1)) + c2 * std.simd.f32x4.splat(p.lane(2))
+            if glow.w > 0 { v = scatter(glow, r, x, y0 + y, v) }
+            if r.vignette != 0.0 {
+                let dx = x.to_f32() + sx - cx
+                let d = (dx * dx + dy * dy) * far
+                v = v * std.simd.f32x4.splat(std.f32.max(1.0 + r.vignette * 0.011 * d * (0.35 + 0.65 * d), 0.02))
+            }
+            let fr = along(tone, v.lane(0))
+            let fg = along(tone, v.lane(1))
+            let fb = along(tone, v.lane(2))
+            let ri = std.num.min(fr.to_u32().to_u64(), last)
+            let gi = std.num.min(fg.to_u32().to_u64(), last)
+            let bi = std.num.min(fb.to_u32().to_u64(), last)
+            let o = blend(cube, ((bi * SIDE + gi) * SIDE + ri) * 4, fr - ri.to_f32(), fg - gi.to_f32(), fb - bi.to_f32())
+            if texture {
+                let level = o.lane(0) * 0.2126 + o.lane(1) * 0.7152 + o.lane(2) * 0.0722
+                o = o + std.simd.f32x4.splat(texture_at(x.to_f32() + sx, (y0 + y).to_f32() + sy, level, r.grain_size) * r.grain)
+            }
+            // Half a step of ordered dither hides banding in smooth skies.
+            let q = (o + std.simd.f32x4.splat(0.25 + 0.5 * ((x ^ (y0 + y) ^ phase) & 1).to_f32())).to_i32()
+            let i = (y * w + x) * 4
+            out[i] = std.num.clamp(q.lane(0), 0, 255).to_u8()
+            out[i + 1] = std.num.clamp(q.lane(1), 0, 255).to_u8()
+            out[i + 2] = std.num.clamp(q.lane(2), 0, 255).to_u8()
+            out[i + 3] = 255
+        }
+    }
+}
+
+/// Blend the eight corners of the cube cell around a colour.
+@inline(always)
+@overflow(wrap)
+priv fn blend(cube: [f32], at: u64, x: f32, y: f32, z: f32) -> simd<f32, 4> {
+    let up: u64 = SIDE * 4
+    let back: u64 = SIDE * SIDE * 4
+    let fx = std.simd.f32x4.splat(x)
+    let fy = std.simd.f32x4.splat(y)
+    let a = mix4(std.simd.f32x4.load_slice(cube, at), std.simd.f32x4.load_slice(cube, at + 4), fx)
+    let b = mix4(std.simd.f32x4.load_slice(cube, at + up), std.simd.f32x4.load_slice(cube, at + up + 4), fx)
+    let c = mix4(std.simd.f32x4.load_slice(cube, at + back), std.simd.f32x4.load_slice(cube, at + back + 4), fx)
+    let d = mix4(std.simd.f32x4.load_slice(cube, at + back + up), std.simd.f32x4.load_slice(cube, at + back + up + 4), fx)
+    mix4(mix4(a, b, fy), mix4(c, d, fy), std.simd.f32x4.splat(z))
+}
+@inline(always)
+priv fn mix4(a: simd<f32, 4>, b: simd<f32, 4>, t: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.fma(b - a, t, a) }
+
+/// Film grain: noise that is strongest in the midtones, like silver.
+@inline(always)
+@overflow(wrap)
+priv fn speck(x: u64, y: u64, level: f32) -> f32 {
+    let v = (x * 0x9e3779b97f4a7c15) ^ (y * 0xc2b2ae3d27d4eb4f)
+    v = (v ^ (v >> 29)) * 0xbf58476d1ce4e5b9
+    v = v ^ (v >> 32)
+    // Two uniform numbers added give a softer spread than one.
+    let n = (v & 0xffff).to_f32() + ((v >> 16) & 0xffff).to_f32() - 65535.0
+    let t = level * 0.00392157
+    n * 0.0000105 * (0.30 + 2.8 * t * (1.0 - t))  * 0.5
+}

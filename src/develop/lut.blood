@@ -1,0 +1,102 @@
+namespace hemolumen
+
+// A .cube file maps display RGB to display RGB, red varying fastest. Compile the text once.
+// An edit holds just the content key. Replacing the original .cube cannot change old photographs.
+pub struct Lut {
+    edge: u64 = 0
+    lo: [f32; 3] = [0.0, 0.0, 0.0]
+    hi: [f32; 3] = [1.0, 1.0, 1.0]
+    rgb: Vec<f32> = []
+}
+
+priv fn triplet(fields: Vec<str>, start: u64) -> Option<[f32; 3]> {
+    if fields.len() != start + 3 { return .None }
+    let row: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        let v = (std.num.parse_f64(fields[start + i]) ?? 1e15).to_f32()
+        if !std.f32.is_finite(v) || std.f32.abs(v) > 65536.0 { return .None }
+        row[i] = v
+    }
+    .Some(row)
+}
+
+priv fn parse_cube(text: str) -> Option<Lut> {
+    let lut = Lut {}
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        if end - at > 8192 { return .None }
+        let line = text[at..end].trim()
+        at = end + 1
+        if line == "" || line.starts_with("#") || line.starts_with("TITLE ") { continue }
+        let fields: Vec<str> = []
+        for s in line[0..line.find("#") ?? line.len()].clone().replace("\t", " ").split(" ") { if s != "" { fields.push(s.clone()) } }
+        if fields.is_empty() { continue }
+        match fields[0] {
+            "LUT_3D_SIZE" => {
+                if fields.len() != 2 || lut.edge != 0 { return .None }
+                lut.edge = std.num.parse_u64(fields[1]) ?? 0
+                if lut.edge < 2 || lut.edge > 65 { return .None }
+            }
+            "DOMAIN_MIN" | "DOMAIN_MAX" => {
+                let .Some(v) = triplet(fields, 1) else { return .None }
+                if fields[0] == "DOMAIN_MIN" { lut.lo = v } else { lut.hi = v }
+            }
+            _ => {
+                if lut.rgb.len() >= lut.edge * lut.edge * lut.edge * 3 { return .None }
+                let .Some(v) = triplet(fields, 0) else { return .None }
+                for c in v { lut.rgb.push(c) }
+            }
+        }
+    }
+    for i in 0..3u64 { if lut.hi[i] - lut.lo[i] < 0.000001 { return .None } }
+    if lut.edge < 2 || lut.rgb.len() != lut.edge * lut.edge * lut.edge * 3 { return .None }
+    .Some(move lut)
+}
+
+priv fn lut_sample(l: Lut, p: [f32; 3]) -> [f32; 3] {
+    let n = l.edge
+    let d: [f32; 3] = [0.0, 0.0, 0.0]
+    let base: u64 = 0
+    let stride: u64 = 3
+    for j in 0..3u64 {
+        let x = std.f32.clamp((p[j] - l.lo[j]) / (l.hi[j] - l.lo[j]), 0.0, 1.0) * (n - 1).to_f32()
+        let i = std.num.min(x.to_u64(), n - 2)
+        d[j] = x - i.to_f32()
+        base += stride * i
+        stride *= n
+    }
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for b in 0..2u64 {
+        for g in 0..2u64 {
+            let at = base + 3 * n * (g + b * n)
+            let w = (if b == 0 { 1.0 - d[2] } else { d[2] }) * (if g == 0 { 1.0 - d[1] } else { d[1] })
+            for k in 0..3u64 { out[k] += w * (l.rgb[at + k] * (1.0 - d[0]) + l.rgb[at + k + 3] * d[0]) }
+        }
+    }
+    out
+}
+
+// Compose into the existing 33³ table. No new pass over the image, even for full-size exports.
+priv fn styled(e: Edit, scene: Scene, base: f32, lut: Lut, srgb: bool) -> Recipe needs { std.tasks.Tasks } {
+    let r = color_recipe(e, scene.cam, scene.white, base, srgb)
+    if e.lut == 0 || lut.edge == 0 || e.strength == 0.0 { return move r }
+    let mix = e.strength * 0.01
+    std.tasks.par_for_chunks_mut(mut r.cube, SIDE * SIDE * 4) { _, mut row =>
+        for j in 0..row.len() / 4 {
+            let i = j * 4
+            let v = lut_sample(lut, [row[i] / 255.0, row[i + 1] / 255.0, row[i + 2] / 255.0])
+            for k in 0..3u64 { row[i + k] += (std.f32.clamp(v[k], 0.0, 1.0) * 255.0 - row[i + k]) * mix }
+        }
+    }
+    move r
+}
+
+pub fn Lut.binary(l: Lut) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(l.edge.to_u8())
+    for c in l.lo { out.push_u32_le(c.to_bits()) }
+    for c in l.hi { out.push_u32_le(c.to_bits()) }
+    for c in l.rgb { out.push_u32_le(c.to_bits()) }
+    move out
+}

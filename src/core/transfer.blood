@@ -1,0 +1,31 @@
+namespace hemolumen
+
+priv fn encode(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 0.41666667) - 0.055 } }
+priv fn decode(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+priv fn smooth(a: f32, b: f32, x: f32) -> f32 { let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+priv const SLOPE: f32 = 1.42
+
+/// A number without a needless ".0" or a minus in front of nothing.
+pub fn say(v: f32) -> str {
+    let r = std.f32.round(v * 10000.0) / 10000.0
+    if std.f32.abs(r) < 0.00005 { return "0" }
+    if r == std.f32.round(r) && std.f32.abs(r) < 1000000.0 { return "${r.to_i64()}" }
+    "$r"
+}
+
+pub fn lower_text(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { let c = s.byte(i); b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    b.to_str() ?? ""
+}
+
+/// Base 2 logarithm of a positive number, within 0.0001. The exact one takes most of the time here.
+@inline(always)
+@overflow(wrap)
+priv fn quick_log2(x: f32) -> f32 {
+    let bits = x.to_bits()
+    let m = std.f32.from_bits((bits & 0x7fffff) | 0x3f800000) - 1.0
+    let whole = (bits >> 23).to_f32() - 127.0
+    whole + m * (1.4425449 + m * (-0.7181452 + m * (0.4575485 + m * (-0.2777423 + m * (0.1217970 + m * -0.0260027)))))
+}

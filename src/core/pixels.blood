@@ -1,0 +1,171 @@
+namespace hemolumen
+
+// RGBA helpers for previews and thumbnails, and the small pictures the panel draws.
+
+/// Upright RGBA pixels, ready to show.
+pub struct Pic { pub w: u64 = 0, pub h: u64 = 0, pub px: Vec<u8> = [] }
+
+/// The size that fits `w` by `h` inside a box without enlarging it.
+pub fn fit_in(w: u64, h: u64, bw: u64, bh: u64) -> (u64, u64) {
+    if w == 0 || h == 0 { return (1, 1) }
+    let k = std.f64.min(std.f64.min(bw.to_f64() / w.to_f64(), bh.to_f64() / h.to_f64()), 1.0)
+    (std.num.max(std.f64.round(w.to_f64() * k).to_u64(), 1), std.num.max(std.f64.round(h.to_f64() * k).to_u64(), 1))
+}
+
+/// Halve a picture by averaging 2x2 blocks.
+@overflow(wrap)
+priv fn halve(p: Pic) -> Pic needs { std.tasks.Tasks } {
+    let w = p.w / 2
+    let h = p.h / 2
+    let out = Vec.filled<u8>(w * h * 4, 255)
+    let src = p.px.view_of()
+    let bpr = p.w * 4
+    std.tasks.par_for_chunks_mut(mut out, w * 4 * 32) { i, mut rows =>
+        for r in 0..rows.len() / (w * 4) { halve_row(src[(i * 32 + r) * 2 * bpr..((i * 32 + r) * 2 + 2) * bpr], bpr, mut rows[r * w * 4..(r + 1) * w * 4]) }
+    }
+    Pic { w, h, px: move out }
+}
+
+@overflow(wrap)
+priv fn halve_row(two: [u8], bpr: u64, mut out: [u8]) {
+    let n = out.len() / 4
+    for x in 0..n {
+        // Two pixels at a time as one 64-bit word, averaged without unpacking.
+        let a = std.bytes.load_u64_le(two, x * 8)
+        let b = std.bytes.load_u64_le(two, bpr + x * 8)
+        let v = (a & b) + (((a ^ b) >> 1) & 0x7f7f7f7f7f7f7f7f)
+        let lo = v & 0xffffffff
+        let hi = v >> 32
+        let m = (lo & hi) + (((lo ^ hi) >> 1) & 0x7f7f7f7f)
+        out[x * 4] = m.to_u8()
+        out[x * 4 + 1] = (m >> 8).to_u8()
+        out[x * 4 + 2] = (m >> 16).to_u8()
+    }
+}
+
+/// Turn a decoded JPEG upright and shrink it to fit `bw` by `bh`.
+pub fn settle(move img: image.Image, turn: u8, bw: u64, bh: u64) -> Pic needs { std.tasks.Tasks } {
+    let p = Pic { w: img.w.to_u64(), h: img.h.to_u64(), px: move img.pixels }
+    let side = turn == 6 || turn == 8
+    let (w, h) = if side { fit_in(p.h, p.w, bw, bh) } else { fit_in(p.w, p.h, bw, bh) }
+    let long = std.num.max(w, h)
+    while std.num.max(p.w, p.h) >= long * 2 && p.w > 2 && p.h > 2 { p = halve(p) }
+    if !side && turn != 3 && p.w == w && p.h == h { return p }
+    let out = Vec.filled<u8>(w * h * 4, 255)
+    let src = p.px.view_of()
+    let sw = p.w
+    let sh = p.h
+    std.tasks.par_for_chunks_mut(mut out, w * 4 * 32) { i, mut rows => sample_rows(src, sw, sh, turn, w, h, i * 32, mut rows) }
+    Pic { w, h, px: move out }
+}
+
+@overflow(wrap)
+priv fn sample_rows(src: [u8], sw: u64, sh: u64, turn: u8, w: u64, h: u64, y0: u64, mut out: [u8]) {
+    // Positions in 1/256ths of a source pixel.
+    let side = turn == 6 || turn == 8
+    let (uw, uh) = if side { (sh, sw) } else { (sw, sh) }
+    // The steps between them are kept finer than that, or the error would add up across the picture.
+    let kx = (uw << 24) / w
+    let ky = (uh << 24) / h
+    for r in 0..out.len() / (w * 4) {
+        let fy = ((y0 + r) * ky + ky / 2) >> 16
+        let vy = if fy > 128 { fy - 128 } else { 0 }
+        let ay = std.num.min(vy >> 8, uh - 1)
+        let by = std.num.min(ay + 1, uh - 1)
+        let ty = vy & 255
+        for x in 0..w {
+            let fx = (x * kx + kx / 2) >> 16
+            let vx = if fx > 128 { fx - 128 } else { 0 }
+            let ax = std.num.min(vx >> 8, uw - 1)
+            let bx = std.num.min(ax + 1, uw - 1)
+            let tx = vx & 255
+            let a = (unturn(turn, ax, ay, sw, sh))
+            let b = (unturn(turn, bx, ay, sw, sh))
+            let c = (unturn(turn, ax, by, sw, sh))
+            let d = (unturn(turn, bx, by, sw, sh))
+            let pa = (a.1 * sw + a.0) * 4
+            let pb = (b.1 * sw + b.0) * 4
+            let pc = (c.1 * sw + c.0) * 4
+            let pd = (d.1 * sw + d.0) * 4
+            let at = (r * w + x) * 4
+            for k in 0..3u64 {
+                let top = src[pa + k].to_u64() * (256 - tx) + src[pb + k].to_u64() * tx
+                let low = src[pc + k].to_u64() * (256 - tx) + src[pd + k].to_u64() * tx
+                out[at + k] = ((top * (256 - ty) + low * ty + 32768) >> 16).to_u8()
+            }
+        }
+    }
+}
+
+/// Read a finished picture back into scene light, so that an edit can be previewed on the camera's
+/// JPEG while the RAW is still unread.
+pub fn jpeg_scene(p: Pic) -> Scene needs { std.tasks.Tasks } {
+    let table = Vec.with_capacity<f16>(256)
+    for i in 0..256u64 { table.push(unfilm(decode(i.to_f32() / 255.0), JPEG_WHITE).to_f16()) }
+    let out = Vec.filled<f16>(p.w * p.h * 4, 1.0)
+    let src = p.px.view_of()
+    let t = table.view_of()
+    std.tasks.par_for_chunks_mut(mut out, p.w * 4 * 32) { i, mut rows =>
+        let from = i * p.w * 4 * 32
+        for x in 0..rows.len() / 4 {
+            for k in 0..3u64 { rows[x * 4 + k] = t[src[from + x * 4 + k].to_u64()] }
+        }
+    }
+    Scene { w: p.w, h: p.h, px: move out, white: JPEG_WHITE }
+}
+priv const JPEG_WHITE: f32 = 2.0
+
+/// Cut a window out of a scene, for 1:1 viewing.
+pub fn crop(s: Scene, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    let cw = std.num.min(w, s.w)
+    let ch = std.num.min(h, s.h)
+    let x0 = std.num.min(x, s.w - cw)
+    let y0 = std.num.min(y, s.h - ch)
+    let out = Vec.filled<f16>(cw * ch * 4, 0.0)
+    let src = s.px.view_of()
+    let sw = s.w
+    std.tasks.par_for_chunks_mut(mut out, cw * 4 * 32) { i, mut rows =>
+        for r in 0..rows.len() / (cw * 4) {
+            let at = ((y0 + i * 32 + r) * sw + x0) * 4
+            let _ = std.slice.copy_from(mut rows[r * cw * 4..(r + 1) * cw * 4], src[at..at + cw * 4])
+        }
+    }
+    Scene { w: cw, h: ch, px: move out, cam: s.cam, white: s.white, noise: s.noise }
+}
+
+pub const HISTO_W: u64 = 512
+pub const HISTO_H: u64 = 128
+
+/// Draw a picture's histogram: red, green and blue added together, on the panel's grey.
+pub fn histogram(px: [u8], mut out: Vec<u8>) {
+    let bins = Vec.filled<u32>(256 * 3, 0)
+    let n = px.len() / 4
+    // A prime step, so that rows don't line up into stripes.
+    let hop = std.num.max(n / 160000, 1) | 1
+    let i: u64 = 0
+    while i < n {
+        for k in 0..3u64 { bins[px[i * 4 + k].to_u64() * 3 + k] += 1 }
+        i += hop
+    }
+    let top: u32 = 1
+    for b in 2..254u64 { for k in 0..3u64 { top = std.num.max(top, bins[b * 3 + k]) } }
+    if out.len() != HISTO_W * HISTO_H * 4 { out = Vec.filled<u8>(HISTO_W * HISTO_H * 4, 255) }
+    for x in 0..HISTO_W {
+        let b = x / 2
+        let c = std.num.min(b + (x & 1), 255)
+        let high: [u64; 3] = [0, 0, 0]
+        for k in 0..3u64 {
+            let v = (bins[b * 3 + k].to_f32() + bins[c * 3 + k].to_f32()) * 0.5 / top.to_f32()
+            high[k] = (std.f32.min(std.f32.sqrt(v), 1.0) * (HISTO_H - 6).to_f32()).to_u64()
+        }
+        for y in 0..HISTO_H {
+            let at = ((HISTO_H - 1 - y) * HISTO_W + x) * 4
+            // Three muted layers that add up to grey where they overlap.
+            for k in 0..3u64 {
+                let sum: u64 = 24
+                for c in 0..3u64 { if high[c] > y { sum += if c == k { 92 } else { 26 } } }
+                out[at + k] = sum.to_u8()
+            }
+        }
+    }
+}

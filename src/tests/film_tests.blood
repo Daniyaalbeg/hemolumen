@@ -1,0 +1,160 @@
+namespace hemolumen
+
+test "legacy presets open without a favourite flag and new grades can be starred" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write_atomic("/h/presets.json", "[{\"name\":\"Old\",\"line\":\"\",\"lut\":11}]")?
+        let a = example_library()
+        load_styles(mut a, "/h")
+        assert a.styles.writable && a.styles.list.len() == 1 && !a.styles.list[0].favorite
+        a.styles.name = "New"
+        keep_style(mut a)
+        recipe_action(mut a, .Star(1))
+        std.sys.Fs.write_atomic("/h/presets.json", std.json.encode(a.styles.list))?
+        let b = example_library()
+        load_styles(mut b, "/h")
+        assert b.styles.list[1].favorite && style_order(b.styles.list, true).len() == 1
+        assert style_order(b.styles.list, false)[0] == 1
+    }
+}
+
+test "a portable recipe carries curves and a LUT between libraries without carrying framing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/one")?
+        std.sys.Fs.make_dir_all("/two")?
+        std.sys.Fs.write_atomic("/swap.cube", SWAP_CUBE)?
+        let a = example_library()
+        a.styles.home = "/one"
+        import_cube(mut a, "/swap.cube")?
+        a.photos[0].work.edit = after(["curve=5,21,52,80,96", "red-curve=2,24,50,76,98", "grain-size=2.3", "halation=34", "bloom=6", "turns=1"], a.edit(), 1.5)
+        a.styles.name = "Amber"
+        keep_style(mut a)
+        share_recipe("/one", a.styles.list[1], "/grade.hrecipe")?
+        let b = example_library()
+        b.styles.home = "/two"
+        b.photos[0].work.edit.turns = 2
+        import_recipe(mut b, "/grade.hrecipe")?
+        assert b.edit() == Edit { turns: 2, ..a.edit() }
+        assert b.edit().lut != 0 && b.edit().halation == 34.0 && b.edit().curves.line[1][0] == 2.0
+        assert load_lut("/two", b.edit().lut)?.edge == 2
+        import_recipe(mut b, "/grade.hrecipe")?
+        assert b.styles.list[1].name == "Amber (2)"
+        let bytes = std.sys.Fs.read("/grade.hrecipe")?
+        std.sys.Fs.write_atomic("/broken.hrecipe", bytes.view_of()[0..bytes.len() - 1])?
+        let bad = try { import_recipe(mut b, "/broken.hrecipe")?; false } catch { Unreadable { .. } => true, _ => ? }
+        assert bad && b.styles.list.len() == 2
+    }
+}
+
+test "batch grade respects selection, framing and new edits, and refuses partial offline work" {
+    let a = example_library()
+    for i in 0..a.photos.len() { a.photos[i].sure = true; a.photos[i].work.id = i + 1 }
+    a.photos[0].work.edit.look = 4
+    a.photos[1].work.edit.turns = 1
+    a.photos[1].work.edit.crop.w = 0.8
+    a.photos[1].work.flag = .Pick
+    a.photos[2].offline = true
+    let all = batch_targets(a)
+    batch_grade(mut a, all)
+    assert a.styles.batch.is_empty() && a.photos[1].work.edit.look == 0
+    let _ = a.lib.selected.insert(1)
+    let _ = a.lib.selected.insert(3)
+    let picked = batch_targets(a)
+    batch_grade(mut a, picked)
+    assert a.styles.batch.len() == 2 && a.photos[1].work.edit.look == 4
+    assert a.photos[1].work.edit.turns == 1 && a.photos[1].work.edit.crop.w == 0.8 && a.photos[1].work.flag is .Pick
+    assert a.photos[2].work.edit.look == 0
+    a.photos[3].work.edit.bloom = 12.0
+    undo_grade(mut a)
+    assert a.photos[1].work.edit.look == 0 && a.photos[3].work.edit.look == 4 && a.photos[3].work.edit.bloom == 12.0
+}
+
+test "a batch checks the saved LUT and its scope before changing any photo" {
+    provide { std.sys.MemFs } {
+        let a = example_library()
+        for i in 0..a.photos.len() { a.photos[i].sure = true }
+        std.sys.Fs.make_dir_all("/h")?
+        a.styles.home = "/h"
+        std.sys.Fs.write_atomic("/swap.cube", SWAP_CUBE)?
+        import_cube(mut a, "/swap.cube")?
+        let id = a.edit().lut
+        std.sys.Fs.write_atomic(lut_file("/h", id), "damaged")?
+        recipe_action(mut a, .Apply)
+        finish_batch(mut a)
+        assert a.styles.batch.is_empty() && a.photos[1].work.edit.lut == 0
+        import_cube(mut a, "/swap.cube")?
+        let _ = a.lib.selected.insert(1)
+        recipe_action(mut a, .Apply)
+        unselect(mut a)
+        let _ = a.lib.selected.insert(2)
+        finish_batch(mut a)
+        assert a.styles.batch.is_empty() && a.photos[1].work.edit.lut == 0
+        unselect(mut a)
+        recipe_action(mut a, .Apply)
+        finish_batch(mut a)
+        assert a.styles.batch.len() == 3 && a.photos[1].work.edit.lut == id
+    }
+}
+
+test "curves pass through their nodes and are bounded between them" {
+    let p: [f32; 5] = [10.0, 20.0, 85.0, 52.0, 96.0]
+    for k in 0..4u64 {
+        for i in 0..101u64 {
+            let x = (k.to_f32() + i.to_f32() * 0.01) * 0.25
+            let y = curve_at(p, x) * 100.0
+            assert y >= std.f32.min(p[k], p[k + 1]) - 0.001 && y <= std.f32.max(p[k], p[k + 1]) + 0.001
+            assert std.f32.abs(curve_at(STRAIGHT, x) - x) < 0.0001
+        }
+    }
+    for bad in ["red-curve=-1,0,0,0,0", "blue-curve=1,2,3", "curve=nan,1,2,3,4", "green-curve=1,1,1,1,101"] { assert why(bad) == "invalid-value" }
+    let e = after(["red-curve=0,25,75,80,100"], Edit {}, 1.0)
+    assert mapped(e.curves, 0, 0.5) == 0.75 && mapped(e.curves, 1, 0.5) == 0.5
+    assert after(["red-curve=default"], e, 1.0) == Edit {}
+}
+
+test "halation is warm near highlights, bloom spreads farther and grain stays put" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene { w: 200, h: 100, px: Vec.filled<f16>(200 * 100 * 4, 2.0) }
+        for y in 0..100u64 { for x in 0..100u64 {
+            for k in 0..3u64 { s.px[(y * 200 + x) * 4 + k] = 0.01 }
+        } }
+        let red: Vec<u8> = []
+        render(s, color_recipe(Edit { halation: 95.0 }, s.cam, 1.0, 1.0, true), mut red)
+        let white: Vec<u8> = []
+        render(s, color_recipe(Edit { bloom: 95.0 }, s.cam, 1.0, 1.0, true), mut white)
+        assert red[396] > red[397] && red[397] > red[398] && red[396] > 30
+        assert white[384] > red[384] && white[384] == white[385] && white[384] == white[386]
+        assert white[0] == red[0] && red[399] == 255
+        let g = texture_at(31.0, 19.0, 128.0, 2.0)
+        assert g == texture_at(31.0, 19.0, 128.0, 2.0) && g != texture_at(31.0, 19.0, 128.0, 3.5)
+        let one = Scene { w: 1, h: 1, px: Vec.filled<f16>(4, 1.0) }
+        let r = recipe(Edit { bloom: 80.0, halation: 80.0 }, one.cam, 1.0, 1.0)
+        let at_white = highlights(one, r)
+        one.px = Vec.filled<f16>(4, 2.0)
+        let above_white = highlights(one, r)
+        assert above_white.wide[0] > at_white.wide[0] && above_white.near[0] > at_white.near[0]
+    }
+}
+
+test "zoom keeps glow from outside the viewport and anchors the grain and dither" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scene { w: 1511, h: 68, px: Vec.filled<f16>(1511 * 68 * 4, 0.015) }
+        let edit = Edit { bloom: 64.0, halation: 78.0, grain: 8.0, vignette: -30.0 }
+        let r = recipe(edit, s.cam, 2.0, 1.0)
+        for y in 0..s.h { for x in 577..611u64 {
+            for k in 0..3u64 { s.px[(y * s.w + x) * 4 + k] = 2.0 }
+        } }
+        let all: Vec<u8> = []
+        render(s, r, mut all)
+        let (x, y, w, h) = glow_area(edit, 611, 5, 100, 60, s.w, s.h)
+        assert x < 611 && x % 2 == 0 && w < s.w && all[611 * 4] > all[710 * 4]
+        let part: Vec<u8> = []
+        r.part = .Some([x.to_f32(), y.to_f32(), s.w.to_f32(), s.h.to_f32()])
+        render(crop(s, x, y, w, h), r, mut part)
+        for row in 5..65u64 { for col in 611..711u64 { for k in 0..3u64 {
+            let a = all[(row * s.w + col) * 4 + k]
+            let b = part[((row - y) * w + col - x) * 4 + k]
+            assert std.num.max(a, b) - std.num.min(a, b) <= 1
+        } } }
+    }
+}

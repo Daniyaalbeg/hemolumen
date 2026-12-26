@@ -5,11 +5,26 @@ Package {
     name: "hemolumen"
     version: "0.1.0"
     entry: "hemolumen.main"
+    toolchain: "0.0.23"
+    batches: [
+        Batch { name: "core", include: ["src/core/*.blood"] }
+        Batch { name: "decode", include: ["src/decode/*.blood"] }
+        Batch { name: "gpu", include: ["src/gpu/*.blood"] }
+        Batch { name: "develop", include: ["src/develop/*.blood"] }
+        Batch { name: "library", include: ["src/library/*.blood"] }
+        Batch { name: "host", include: ["src/host/*.blood"] }
+        Batch { name: "verify", include: ["src/verify/*.blood"] }
+        Batch { name: "editor", include: ["src/editor/*.blood"] }
+        Batch { name: "desktop", include: ["src/desktop/*.blood"] }
+        Batch { name: "cli", marks: [.Leaf], include: ["src/cli/*.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/tests/*.blood"] }
+    ]
     ffi: Ffi {
         symbols: ["lm_*"]
         macos: Link {
-            c_sources: ["native/libraw_shim.c"]
-            c_flags: ["-O3"]
+            c_sources: ["native/libraw_shim.c", "native/metal.m"]
+            c_flags: ["-O3", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Foundation", "Metal"]
             libs: ["raw_r"]
             ld_flags: ["-L/opt/homebrew/lib"]
         }

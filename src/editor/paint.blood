@@ -1,0 +1,270 @@
+namespace hemolumen
+
+// ---- Drawing the photo ----
+
+/// Show `px` on the stage, `w` by `h` points.
+priv fn put_up(mut a: App, mut e: Eye, mut sh: ui.Window, pw: u64, ph: u64, w: f32, h: f32) needs { ui.WindowHost } {
+    e.screen = sh.replace_image(e.screen, e.out, pw, ph)
+    a.image = e.screen
+    a.image_w = w
+    a.image_h = h
+    histogram(e.out, mut e.histo)
+    a.histo = sh.replace_image(a.histo, e.histo, HISTO_W, HISTO_H)
+}
+
+/// The largest size with the shape of `w` by `h` that fits the stage, in points.
+priv fn staged(a: App, w: f32, h: f32) -> (f32, f32) {
+    let (sw, sh) = a.stage()
+    let k = std.f32.min(sw / std.f32.max(w, 1.0), sh / std.f32.max(h, 1.0))
+    (w * k, h * k)
+}
+
+/// Whether a crop is so tight that the half-size RAW has fewer pixels than the window can show.
+priv fn small(a: App, s: Scene, c: Crop) -> bool {
+    if c.whole() { return false }
+    let (sw, sh) = a.stage_px()
+    let (w, h) = c.size(s.w, s.h)
+    w < sw && h < sh
+}
+
+/// Crop and shrink the current RAW for the window, unless that is what's already there.
+priv fn prepare(mut a: App, mut e: Eye, i: u64, c: Crop, full: bool) needs { std.tasks.Tasks } {
+    let (sw, sh) = a.stage_px()
+    let now = Cut { photo: i, full, crop: c, w: sw, h: sh }
+    if e.plain_for == now { return }
+    e.plain_for = now
+    e.detail = Detail {}
+    let (rw, rh) = if full { (e.full.scene.w, e.full.scene.h) } else { (e.half.scene.w, e.half.scene.h) }
+    let (kw, kh) = c.size(rw, rh)
+    let (w, h) = fit_in(kw, kh, sw, sh)
+    if full {
+        // Never more pixels than the half-size RAW has, so that sliders stay quick on large displays.
+        let k = std.f64.sqrt((e.half.scene.w * e.half.scene.h).to_f64() / (w * h).to_f64())
+        if k < 1.0 {
+            let less = fit_in(kw, kh, (w.to_f64() * k).to_u64(), (h.to_f64() * k).to_u64())
+            w = less.0
+            h = less.1
+        }
+    }
+    e.plain = if full { frame_scene(e.full.scene, c, w, h) } else { frame_scene(e.half.scene, c, w, h) }
+}
+
+/// The whole photo, leaning as asked, for the frame to be drawn over.
+priv fn paint_sheet(mut a: App, mut e: Eye, mut sh: ui.Window, i: u64, edit: Edit) needs { Metal, ui.WindowHost, std.tasks.Tasks } {
+    a.can_frame(e.half.scene.w.to_f32() / e.half.scene.h.to_f32())
+    // `can_frame` may have been the first to know the photo's shape, but it never changes the edit.
+    prepare(mut a, mut e, i, Crop {}, false)
+    let noise = edit.calm((e.half.scene.w * e.half.shot.preview_scale()).to_f32() / e.plain.w.to_f32())
+    settle_noise(mut e.detail, mut e.plain, noise, .Keep)
+    let (uw, uh) = a.sheet()
+    let k = a.sheet_scale() * a.scale
+    let w = std.num.max(std.f32.round(uw * k).to_u64(), 1)
+    let h = std.num.max(std.f32.round(uh * k).to_u64(), 1)
+    let r = styled(edit, e.detail.quiet, e.half.base, a.styles.table, e.half.shot.rgb is .Some(_))
+    let (l, t, fw, fh) = a.frame()
+    r.part = .Some([w.to_f32() * -0.5 - l * a.scale, h.to_f32() * -0.5 - t * a.scale, fw * a.scale, fh * a.scale])
+    let ph = e.detail.quiet.h.to_f32()
+    e.sheet = lay(e.detail.quiet, edit.crop.angle, e.detail.quiet.w.to_f32() * 0.5, ph * 0.5, k / ph, w.to_f32() * -0.5, h.to_f32() * -0.5, w, h)
+    draw_frame(e.sheet, r, mut e.out)
+    if edit.crop.angle != 0.0 { blank_outside(e.sheet, 0x16, mut e.out) }
+    e.holds = .None
+    e.grade = 3
+    e.screen = sh.replace_image(e.screen, e.out, w, h)
+    a.image = e.screen
+    a.image_w = w.to_f32() / a.scale
+    a.image_h = h.to_f32() / a.scale
+}
+
+/// Finish the part of the photo that is on screen when zoomed in. Moving about reuses what was there
+/// and only works out the strips that have come into view.
+priv fn zoom_in(mut e: Eye, now: Cut, edge: Edge, calmer: Calm, base: f32, kw: u64, kh: u64) needs { std.tasks.Tasks } {
+    let was = e.close_for
+    let same = Cut { x: now.x, y: now.y, ..was } == now && e.close_edge == edge && e.close_calm == calmer
+    let dx = if now.x > was.x { now.x - was.x } else { was.x - now.x }
+    let dy = if now.y > was.y { now.y - was.y } else { was.y - now.y }
+    if same && dx < now.w / 2 && dy < now.h / 2 {
+        let out = Scene { w: now.w, h: now.h, px: Vec.filled<f16>(now.w * now.h * 4, 0.0), cam: e.close.cam, white: e.close.white, noise: e.close.noise }
+        let x0 = std.num.max(now.x, was.x) - now.x
+        let y0 = std.num.max(now.y, was.y) - now.y
+        put_part(mut out, x0, y0, e.close, std.num.max(now.x, was.x) - was.x, std.num.max(now.y, was.y) - was.y, now.w - dx, now.h - dy)
+        // A strip down one side, and one along the top or bottom.
+        if dx > 0 {
+            let at = if x0 > 0 { 0 } else { now.w - dx }
+            put_part(mut out, at, 0, finish_part(e, now, edge, calmer, base, kw, kh, now.x + at, now.y, dx, now.h), 0, 0, dx, now.h)
+        }
+        if dy > 0 {
+            let at = if y0 > 0 { 0 } else { now.h - dy }
+            put_part(mut out, 0, at, finish_part(e, now, edge, calmer, base, kw, kh, now.x, now.y + at, now.w, dy), 0, 0, now.w, dy)
+        }
+        e.close = move out
+    } else {
+        // Sharpening looks past the edges of what's on screen, and taking out noise further still.
+        let m = Edge { amount: 100.0, radius: 3.0 }.margin()
+        let (x0, y0, w, h) = widened(now.x, now.y, now.w, now.h, m, kw, kh)
+        if e.near_for != now || e.near_calm != calmer {
+            e.near = quiet_part(e, now, calmer, kw, kh, x0, y0, w, h)
+            e.near_for = now
+            e.near_calm = calmer
+        }
+        e.close = sharpen(e.near, edge, base, now.x - x0, now.y - y0, now.w, now.h)
+    }
+    e.close_for = now
+    e.close_edge = edge
+    e.close_calm = calmer
+}
+
+/// A rectangle with `m` pixels more on every side, as far as the photo goes.
+priv fn widened(x: u64, y: u64, w: u64, h: u64, m: u64, kw: u64, kh: u64) -> (u64, u64, u64, u64) {
+    let x0 = if x > m { x - m } else { 0 }
+    let y0 = if y > m { y - m } else { 0 }
+    (x0, y0, std.num.min(x + w + m, kw) - x0, std.num.min(y + h + m, kh) - y0)
+}
+
+/// A rectangle of the kept part, without its noise.
+priv fn quiet_part(e: Eye, now: Cut, calmer: Calm, kw: u64, kh: u64, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    let (x0, y0, cw, ch) = widened(x, y, w, h, calmer.margin(), kw, kh)
+    let raw = if now.full { cut(e.full.scene, now.crop, x0, y0, cw, ch) } else { cut(e.half.scene, now.crop, x0, y0, cw, ch) }
+    calm(raw, raw.noise, calmer, x - x0, y - y0, w, h)
+}
+
+/// And sharpened.
+priv fn finish_part(e: Eye, now: Cut, edge: Edge, calmer: Calm, base: f32, kw: u64, kh: u64, x: u64, y: u64, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    let (x0, y0, cw, ch) = widened(x, y, w, h, edge.margin(), kw, kh)
+    sharpen(quiet_part(e, now, calmer, kw, kh, x0, y0, cw, ch), edge, base, x - x0, y - y0, w, h)
+}
+
+/// Copy a rectangle of one picture into another.
+priv fn put_part(mut to: Scene, x: u64, y: u64, from: Scene, fx: u64, fy: u64, w: u64, h: u64) {
+    for r in 0..h {
+        let at = ((y + r) * to.w + x) * 4
+        let src = ((fy + r) * from.w + fx) * 4
+        let _ = std.slice.copy_from(mut to.px.slice_mut(at, at + w * 4), from.px.view_of()[src..src + w * 4])
+    }
+}
+
+priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { Metal, ui.WindowHost, std.tasks.Tasks } {
+    a.redraw = false
+    a.fresh = true
+    let .Some(i) = a.current() else { a.image = ui.ImageId.none(); return }
+    if a.lib.reference is .Some(fixed) {
+        for j in 0..2u64 {
+            let n = if j == 0 { fixed } else { i }
+            let old = a.lib.pair[j]
+            if e.flip(n) is .Some(k) {
+                let p = e.flips[k].pic
+                a.lib.pair[j] = sh.replace_image(old, p.px, p.w, p.h)
+                a.lib.sizes[j] = p.w.to_f32() / p.h.to_f32()
+            } else if !old.is_none() {
+                sh.release_image(old)
+                a.lib.pair[j] = ui.ImageId.none()
+            }
+        }
+        return
+    }
+    if !(a.mode is .Photo) { return }
+    let real = a.photos[i].work.edit
+    update_graph(mut a.graph, real.curves, mut sh)
+    let edit = if a.before { real.as_shot() } else { real }
+    if e.half.photo == i && e.half.turns != real.turns {
+        // Turning what's in memory is far quicker than reading the file again.
+        e.half.scene = turned(std.mem.replace(mut e.half.scene, Scene {}), real.turns + 4 - e.half.turns)
+        e.half.turns = real.turns
+        e.full = Raw {}
+        e.plain_for = Cut {}
+        e.close_for = Cut {}
+        e.near_for = Cut {}
+    }
+    let c = edit.crop
+    let (sw, shh) = a.stage_px()
+    let half = e.half.photo == i && e.half.turns == real.turns
+    // With another lens setting, what's there stays up until the RAW has been read again.
+    let full = e.full.photo == i && e.full.turns == real.turns && e.full.lens == e.half.lens
+
+    if a.cropping && half { paint_sheet(mut a, mut e, mut sh, i, edit); return }
+    if a.zoomed && (full || half) {
+        let times: u64 = if full { 1 } else { e.half.shot.preview_scale() }
+        let (kw, kh) = if full { c.size(e.full.scene.w, e.full.scene.h) } else { c.size(e.half.scene.w, e.half.scene.h) }
+        // The stage's own padding is dropped, so that a zoomed photo fills it.
+        let vw = std.num.max(std.num.min((sw + (EDGE * 2.0 * a.scale).to_u64()) / times, kw), 1)
+        let vh = std.num.max(std.num.min((shh + (EDGE * 2.0 * a.scale).to_u64()) / times, kh), 1)
+        let hx = vw.to_f32() * 0.5 / kw.to_f32()
+        let hy = vh.to_f32() * 0.5 / kh.to_f32()
+        a.zx = std.f32.clamp(a.zx, hx, std.f32.max(1.0 - hx, hx))
+        a.zy = std.f32.clamp(a.zy, hy, std.f32.max(1.0 - hy, hy))
+        let x = std.num.min(((a.zx - hx) * kw.to_f32()).to_u64(), kw - vw)
+        let y = std.num.min(((a.zy - hy) * kh.to_f32()).to_u64(), kh - vh)
+        let base = if full { e.full.base } else { e.half.base }
+        let edge = edit.edge(1.0 / times.to_f32())
+        let calmer = edit.calm(times.to_f32())
+        let (left, top, width, height) = glow_area(edit, x, y, vw, vh, kw, kh)
+        let now = Cut { photo: i, full, crop: c, x: left, y: top, w: width, h: height }
+        if e.close_for != now || e.close_edge != edge || e.close_calm != calmer { zoom_in(mut e, now, edge, calmer, base, kw, kh) }
+        let r = styled(edit, e.close, base, a.styles.table, e.half.shot.rgb is .Some(_))
+        r.part = .Some([left.to_f32(), top.to_f32(), kw.to_f32(), kh.to_f32()])
+        if width == vw && height == vh { draw_frame(e.close, r, mut e.out) }
+        else {
+            let padded: Vec<u8> = []
+            draw_frame(e.close, r, mut padded)
+            if e.out.len() != vw * vh * 4 { e.out = Vec.filled<u8>(vw * vh * 4, 255) }
+            for row in 0..vh {
+                let at = ((row + y - top) * width + x - left) * 4
+                let dst = row * vw * 4
+                let _ = std.slice.copy_from(mut e.out.slice_mut(dst, dst + vw * 4), padded.view_of()[at..at + vw * 4])
+            }
+        }
+        a.full_w = (kw * times).to_f32() / a.scale
+        a.full_h = (kh * times).to_f32() / a.scale
+        a.sharp = times == 1
+        e.holds = .None
+        e.grade = 3
+        put_up(mut a, mut e, mut sh, vw, vh, (vw * times).to_f32() / a.scale, (vh * times).to_f32() / a.scale)
+        return
+    }
+    if half {
+        // A tight crop needs the full-size RAW to fill the window.
+        let from_full = full && small(a, e.half.scene, c)
+        prepare(mut a, mut e, i, c, from_full)
+        let base = if from_full { e.full.base } else { e.half.base }
+        let (kw, _) = if from_full { c.size(e.full.scene.w, 1) } else { c.size(e.half.scene.w * e.half.shot.preview_scale(), 1) }
+        finish_frame(mut e.plain, mut e.detail, .Keep, edit, base, kw, a.styles.table, e.half.shot.rgb is .Some(_), mut e.out)
+        let (w, h) = staged(a, e.plain.w.to_f32(), e.plain.h.to_f32())
+        let fw = e.plain.w
+        let fh = e.plain.h
+        e.holds = .None
+        e.grade = 3
+        a.shot = e.half.shot.clone()
+        put_up(mut a, mut e, mut sh, fw, fh, w, h)
+        return
+    }
+    if e.flip(i) is .Some(k) {
+        let pw = e.flips[k].pic.w
+        let ph = e.flips[k].pic.h
+        let (w, h) = staged(a, pw.to_f32(), ph.to_f32())
+        if a.before && e.flips[k].edit != edit {
+            // The camera JPEG can't be un-edited from here; wait for the RAW.
+            a.replan = true
+        }
+        if !(e.holds is .Some(p) && p == i) {
+            e.screen = sh.replace_image(e.screen, e.flips[k].pic.px, pw, ph)
+            histogram(e.flips[k].pic.px, mut e.histo)
+            a.histo = sh.replace_image(a.histo, e.histo, HISTO_W, HISTO_H)
+            e.holds = .Some(i)
+
+        }
+        a.image = e.screen
+        a.image_w = w
+        a.image_h = h
+        e.grade = 2
+        return
+    }
+    if a.thumbs.lookup(i) is .Some(c) {
+        let (w, h) = staged(a, c.w, c.h)
+        a.image = c.image
+        a.image_w = w
+        a.image_h = h
+        e.grade = 1
+        return
+    }
+    a.image = ui.ImageId.none()
+    e.grade = 0
+}

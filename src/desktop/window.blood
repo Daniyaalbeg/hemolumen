@@ -1,0 +1,246 @@
+namespace hemolumen
+
+// ---- The loop ----
+
+priv fn shell(a: App, bell: i32, ear: i32, mut sh: ui.app.Shell<u64, Msg>) {
+    sh.window_with(WINDOW, "Hemolumen", ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1440.0, h: 900.0 }, min: .Some(ui.app.Size { w: 960.0, h: 600.0 }) }, capacity: 4096 })
+    sh.on_change { info => .Resized(info) }
+    sh.fd(bell, .Woke)
+    if ear >= 0 { sh.fd(ear, .Woke) }
+    if a.mode is .Photo && !a.sharp_enough() { sh.every("settle", std.time.millis(90), .Settled) }
+    if a.unsaved || a.lib.dirty && a.lib.writable { sh.every("save", std.time.seconds(2), .Save) }
+    if a.callers.len() > 0 { sh.every("callers", std.time.millis(5), .Listen) }
+}
+
+/// `ear` is where commands call, and `hidden` runs without showing a window, for checks.
+pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32, ear: Option<std.os.Fd>, hands: u64, requests: std.sync.Channel<Snapshot>, replies: std.sync.Channel<WriteResult>) -> bool
+    needs { Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+{
+    let a = App {}
+    let e = Eye {}
+    let writes = SaveState {}
+    let home = home_dir()
+    load_book(mut e, mut a, home)
+    load_library(mut a, home)
+    load_styles(mut a, home)
+    let guide = Tour { to: if tour is .Some(t) { t.clone() } else { "" } }
+    let swapping = guide.to.ends_with("/swap")
+    let library_trial = guide.to.ends_with("/library")
+    let trying = swapping || library_trial || guide.to.ends_with("/try")
+    let trial = Trial { to: guide.to.clone() }
+    let touring = tour is .Some(_) && !trying
+    let r = if hidden || trying || touring && !guide.to.ends_with("/live") { ui.app.Runner.open_headless<u64, Msg>() } else { ui.app.Runner.open<u64, Msg>() }
+    defer r.close()
+    let begun = false
+    let left_ns: u64 = 0
+    let taken: Vec<(Kind, u64)> = []
+    let ear_no: i32 = if ear is .Some(f) { f.borrow().raw_fd() } else { -1 }
+    while r.next(mut a, { s, mut sh => shell(s, bell, ear_no, mut sh) }, { id, s, mut v => draw(id, s, mut v) }, { mut s, move m, mut c => on(mut s, m, mut c) }) {
+        Bell.hush(bell)
+        poll_writes(mut a, mut writes, replies)
+        if ear is .Some(f) { hear(f, mut a, mut e, home, mut writes, replies) }
+        if a.want_quit { break }
+        let more = false
+        let t0 = std.perf.now_ns()
+        let _ = r.with_window(WINDOW) { mut sh =>
+            if !begun {
+                begun = true
+                a.disc = sh.upload_image(wheel_picture(), WHEEL, WHEEL)
+                if start == "--open" { a.want_open = true }
+                let known = !a.lib.data.sources.is_empty()
+                let last = if start != "" { start.clone() } else if known { a.lib.data.last.clone() } else { (std.sys.Fs.read_text(std.path.join(home, "last.txt")) ?? "").trim() }
+                if start != "--open" && (last != "" || known) {
+                    let path = if last == "" { "" } else { absolute(last) }
+                    open_folder(mut a, mut e, mut sh, desk, path)
+                    if touring || trying && !is_raw(last) { a.land_on = "" }
+                    poke(tokens, hands)
+                }
+            }
+            let n: u64 = 0
+            taken.clear()
+            while n < 32 {
+                let .Ok(d) = out.try_recv() else { break }
+                if finished(d.done) is .Some(f) { taken.push(f) }
+                accept(mut a, mut e, mut sh, desk, move d)
+                a.replan = true
+                n += 1
+            }
+            more = n == 32
+        }
+        if a.want_open {
+            a.want_open = false
+            let picked = ask_where(mut a, ui.desktop.OpenFileOptions { title: .Some("Open a folder or a RAW photo"), prompt: .Some("Open"), can_choose_files: true, can_choose_directories: true })
+            if picked is .Some(p) && p.len() > 0 { a.want_path = .Some(p[0].clone()) }
+        }
+        let asked = std.mem.replace(mut a.want_path, Option<str>.None)
+        if move asked is .Some(p) {
+            drain_writes(mut a, mut writes, replies)
+            if !finish_changes(mut a, mut e, home) { a.fresh = true; r.invalidate(WINDOW); continue }
+            let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, desk, p) }
+            poke(tokens, hands)
+            if p != "" { let _ = std.sys.Fs.write_atomic(std.path.join(home, "last.txt"), p) ?? () }
+        }
+        style_io(mut a)
+        if a.styles.sheet.save { save_contact(mut a) }
+        if a.lib.prepare { pin_folder(mut a, desk); poke(tokens, hands) }
+        autosave(mut a, mut e, mut writes, requests, std.perf.now_ns())
+        if a.want_export { a.want_export = false; begin_export(mut a, desk); poke(tokens, hands) }
+        let t1 = std.perf.now_ns()
+        if a.redraw { let _ = r.with_window(WINDOW) { mut sh => paint(mut a, mut e, mut sh) }; if touring { e.took[1].push(std.perf.now_ns() - t1) } }
+        let t2 = std.perf.now_ns()
+        if a.again { a.again = false; e.half = Raw {}; e.full = Raw {}; e.plain_for = Cut {}; e.close_for = Cut {}; e.near_for = Cut {}; a.replan = true }
+        if a.replan {
+            a.replan = false
+            a.sharp = a.current() is .Some(i) && (a.photos[i].broken || a.photos[i].offline || e.half.photo == i && e.half.lens == a.photos[i].work.edit.lens && a.looks_for == i)
+            let _ = r.with_window(WINDOW) { mut sh => tidy(mut a, mut e, mut sh) }
+            let jobs = plan(a, e, std.perf.now_ns())
+            let some = jobs.len() > 0
+            std.sync.Shared.with_mutex(desk) { mut d =>
+                for t in taken { for i in 0..d.posted.len() { if d.posted[i].0 == t.0 && d.posted[i].1 == t.1 { let _ = d.posted.swap_remove(i) ?? t; break } } }
+                let left: Vec<Job> = []
+                for j in move jobs {
+                    let on_it = false
+                    for b in d.busy { if b.0 == j.kind && b.1 == j.photo { on_it = true } }
+                    for b in d.posted { if b.0 == j.kind && b.1 == j.photo { on_it = true } }
+                    if !on_it { left.push(move j) }
+                }
+                d.wants = move left
+                d.decoder = a.decoder
+            }
+            if some || a.lib.pending > 0 { poke(tokens, hands) }
+        }
+        if a.fresh { a.fresh = false; r.invalidate(WINDOW) }
+        if more { r.wake_now() }
+        if trying {
+            r.wake_now()
+            if library_trial { let _ = r.with_window(WINDOW) { mut sh => trial.library(mut a, e, sh) } }
+            else if swapping {
+                trial.swap(a, start)
+                let next = std.mem.replace(mut trial.reopen, Option<str>.None)
+                if move next is .Some(p) { drain_writes(mut a, mut writes, replies); let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, desk, p) }; poke(tokens, hands) }
+            } else { let _ = r.with_window(WINDOW) { mut sh => trial.next(a, e, sh) } }
+            let asked = std.mem.replace(mut trial.command, Option<Ask>.None)
+            if move asked is .Some(q) { drain_writes(mut a, mut writes, replies); let _ = carry_out(mut a, mut e, q, home) }
+            if trial.compare { trial.compare = false; trial.apart = screen_apart(a, e) }
+            if trial.export_to is .Some(i) { trial.export_to = .None; send_export(mut a, desk, [i], trial.to); poke(tokens, hands) }
+            if trial.over { break }
+        }
+        if touring {
+            if left_ns != 0 { e.took[3].push(t0 - left_ns) }
+            e.took[0].push(t1 - t0)
+            e.took[2].push(std.perf.now_ns() - t2)
+            r.wake_now()
+            let _ = r.with_window(WINDOW) { mut sh => guide.watch(a, e, sh) }
+            if (if guide.to.ends_with("/pictures") { guide.pictures(a, e) } else { guide.next(a, mut e) }) is .Some(m) { let _ = r.send(mut a, WINDOW, m, { mut s, move m, mut c => on(mut s, m, mut c) }) }
+            if guide.over { report_jobs(desk); break }
+            left_ns = std.perf.now_ns()
+        }
+    }
+    hang_up(mut a)
+    drain_writes(mut a, mut writes, replies)
+    if touring { std.sys.Stdio.eprintln("longest autosave handoff: ${hemolumen.spike.ms(writes.longest)} ms") }
+    save_library(mut a, home)
+    let saved = finish_changes(mut a, mut e, home)
+    if !saved || a.lib.dirty && a.lib.writable { std.sys.Stdio.eprintln("${a.note}"); return false }
+    trial.failed == 0
+}
+
+/// Middle and 95% time of each kind of background job.
+priv fn report_jobs(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { std.sys.Stdio } {
+    let spent = std.sync.Shared.with_mutex(desk) { mut d => d.spent.clone() }
+    let kinds: [Kind; 6] = [.Quick, .Thumb, .Flip, .Half, .Full, .Looks]
+    let names: [str; 6] = ["tiny", "thumbnail", "preview", "RAW half", "RAW full", "looks"]
+    let times: Map<u64, u64> = Map.new()
+    for s in spent { if s.0 is .Flip { times.insert(s.2, (times.lookup(s.2) ?? 0) + 1) } }
+    let most: u64 = 0
+    let which: u64 = 0
+    times.for_each { k, n => if n > most { most = n; which = k } }
+    std.sys.Stdio.eprintln("previews: ${times.len()} different photos, photo $which decoded $most times")
+    for i in 0..6u64 {
+        let v: Vec<u64> = []
+        for s in spent { if s.0 == kinds[i] { v.push(s.1) } }
+        if v.len() > 0 { std.sys.Stdio.eprintln("job ${names[i]}: ${v.len()} done, ${hemolumen.spike.ms(at_share(v, 50))} ms middle, ${hemolumen.spike.ms(at_share(v, 95))} ms 95%") }
+    }
+}
+
+/// Wake every worker that is resting.
+priv fn poke(tokens: std.sync.Channel<u8>, hands: u64) { for _ in 0..hands { let _ = tokens.try_send(0) } }
+
+/// Open the window, unless it is open already: then it is asked to show `folder`. Two of them would
+/// write over each other's edits.
+pub fn start(folder: str, hidden: bool) -> u8
+    needs { Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+{
+    let home = home_dir()
+    let began = std.sys.Clock.now()
+    loop {
+        let lock = try { try_lock(home)? } catch {
+            // Nothing can be saved here, which the window will say when it comes to that.
+            std.sys.IoError { .. } => return run_deaf(folder, .None, hidden)
+        }
+        if move lock is .Some(f) {
+            defer std.sys.Fs.close_quiet(move f)
+            // Whoever has the lock is the only one, so a socket still lying there is a dead one's.
+            let at = socket_of(home)
+            let _ = std.sys.Fs.remove(at) ?? ()
+            let ear = try { let s = std.sys.Unix.listen(at, 16)?; Option<std.os.Fd>.Some(move s) } catch { std.sys.IoError { .. } => .None }
+            if ear is .Some(s) { let _ = std.sys.Net.set_nonblocking(s, true) ?? () }
+            let code = run(folder, .None, hidden, ear)
+            if move ear is .Some(s) { std.sys.Fs.close_quiet(move s); let _ = std.sys.Fs.remove(at) ?? () }
+            return code
+        }
+        let path = if folder == "" || folder == "--open" { "" } else { folder }
+        if call(home, Ask { act: if path == "" { "status" } else { "open" }, path: path.clone() }) is .Some(_) { return 0 }
+        // A command that is about to finish, or a window that is about to open or close.
+        if std.sys.Clock.now() - began > TURN { std.sys.Stdio.eprintln("Something else is using the saved edits in $home."); return 1 }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// The window without anywhere for commands to call.
+pub fn run_deaf(folder: str, tour: Option<str>, hidden: bool) -> u8
+    needs { Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+{
+    let ear: Option<std.os.Fd> = .None
+    let code = run(folder, tour, hidden, ear)
+    if move ear is .Some(s) { std.sys.Fs.close_quiet(move s) }
+    code
+}
+
+/// The window with its workers, until it closes.
+pub fn run(folder: str, tour: Option<str>, hidden: bool, ear: Option<std.os.Fd>) -> u8
+    needs { Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
+{
+    let ends = Vec.filled<i32>(2, 0)
+    if Bell.make(mut ends.slice_mut(0, 2)) != 0 { return 3 }
+    let wait = ends[0]
+    let ring = ends[1]
+    let width = std.tasks.Tasks.width()
+    let hands = std.num.clamp(if width > 3 { width - 2 } else { 2 }, 2, 12)
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk {})
+    let tokens = std.sync.Channel.new<u8>(hands)
+    let out = std.sync.Channel.unbounded<Sent>()
+    let requests = std.sync.Channel.new<Snapshot>(1)
+    let replies = std.sync.Channel.new<WriteResult>(1)
+    let home = home_dir()
+    let good = scope {
+        let saver = fork { writer(home, requests, replies, ring) }
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..hands { crew.push_linear(fork { work(desk, tokens, out, ring) }) }
+        let good = window_loop(folder, tour, hidden, desk, tokens, out, wait, ear, hands, requests, replies)
+        std.sync.Channel.close(requests)
+        std.tasks.Task.join_ok(move saver)
+        std.sync.Channel.close(replies)
+        std.sync.Shared.with_mutex(desk) { mut d => d.wants.clear(); d.exports.clear(); d.files.clear(); d.pins.clear(); d.search = .None }
+        std.sync.Channel.close(tokens)
+        std.sync.Channel.close(out)
+        for t in move crew { std.tasks.Task.join_ok(move t) }
+        good
+    }
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move tokens)
+    std.sync.Channel.release(move out)
+    std.sync.Shared.release_mutex(move desk)
+    if good { 0 } else { 1 }
+}

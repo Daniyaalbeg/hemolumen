@@ -1,0 +1,54 @@
+namespace hemolumen
+
+/// Goes up when `Ask` or `Reply` changes, in case an older window is still open.
+pub const SPEECH: u64 = 2
+
+/// A photo something is asked for: where it is, with and without links followed, and its fingerprint.
+@derive(std.Json)
+pub struct Target { pub path: str = "", pub real: str = "", pub id: u64 = 0, pub shape: f32 = 0.0 }
+
+@derive(std.Json)
+pub struct Ask {
+    pub v: u64 = SPEECH
+    /// status, save, open, show, quit, change or undo.
+    pub act: str = ""
+    pub path: str = ""
+    pub real: str = ""
+    pub photos: Vec<Target> = []
+    /// The edit to start from, as a line of the saved file, and whether its crop and turns come along.
+    pub base: str = ""
+    pub lut: u64 = 0
+    pub frame: bool = false
+    pub reset: bool = false
+    pub set: Vec<str> = []
+    /// pick, reject or none; empty leaves it.
+    pub flag: str = ""
+    /// Only say what would change.
+    pub dry: bool = false
+    /// What this was, to name it by when it is undone.
+    pub label: str = ""
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub v: u64 = SPEECH
+    pub ok: bool = true
+    pub code: str = ""
+    pub message: str = ""
+    pub changed: u64 = 0
+    pub same: u64 = 0
+    // What the window is showing.
+    pub folder: str = ""
+    pub photo: str = ""
+    pub photos: u64 = 0
+    pub shown: u64 = 0
+    pub grid: bool = false
+    pub picks_only: bool = false
+    pub scanning: bool = false
+    pub exporting: u64 = 0
+}
+
+pub fn refuse(code: str, message: str) -> Reply { Reply { ok: false, code: code.clone(), message: message.clone() } }
+
+/// Someone who is calling: the socket, when they began, and what they have said so far.
+pub struct Caller { line: i32, since: u64, said: std.bytes.Bytes }

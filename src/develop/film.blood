@@ -1,0 +1,139 @@
+namespace hemolumen
+
+// Coordinate noise anchored to the photo, including while panning at 1:1.
+// Mix a fine layer with a smoothly interpolated layer of larger clumps.
+@overflow(wrap)
+priv fn texture_at(x: f32, y: f32, level: f32, size: f32) -> f32 {
+    let px = x + 1048576.0
+    let py = y + 1048576.0
+    let fine = speck(px.to_u64(), py.to_u64(), level)
+    let u = px / size
+    let v = py / size
+    let i = u.to_u64()
+    let j = v.to_u64()
+    let a = u - i.to_f32()
+    let b = v - j.to_f32()
+    let top = speck(i, j, level) * (1.0 - a) + speck(i + 1, j, level) * a
+    let bottom = speck(i, j + 1, level) * (1.0 - a) + speck(i + 1, j + 1, level) * a
+    let t = (size - 1.0) * 0.125
+    (0.82 - t) * fine + (0.72 + t) * ((1.0 - b) * top + b * bottom)
+}
+
+// Blur only the highlights. Work at a capped resolution using three separable
+// box filters to approximate a Gaussian without a full-resolution float buffer.
+priv fn spread(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let a = Vec.filled<f32>(w * h, 0.0)
+    let b = Vec.filled<f32>(w * h, 0.0)
+    for pass in 0..3u64 {
+        let input = if pass == 0 { src } else { b.view_of() }
+        blur_across(input, mut a, w, h, radius)
+        blur_across(a, mut b, h, w, radius)
+    }
+    move b
+}
+
+// Transpose while blurring so the second pass can reuse the first.
+priv fn blur_across(src: [f32], mut dst: Vec<f32>, w: u64, h: u64, r: u64) needs { std.tasks.Tasks } {
+    let scale = 1.0 / (2 * r + 1).to_f32()
+    std.tasks.par_for_chunks_mut(mut dst, h * 16) { block, mut rows =>
+        let x = block * 16
+        for y in 0..h {
+            let start = y * w
+            let sum: f32 = 0.0
+            for k in 0..2 * r + 1 { sum += src[start + std.num.clamp(x + k, r, w + r - 1) - r] }
+            for i in 0..rows.len() / h {
+                rows[i * h + y] = sum * scale
+                sum += src[start + std.num.min(x + i + r + 1, w - 1)] - src[start + std.num.max(x + i, r) - r]
+            }
+        }
+    }
+}
+
+priv fn glow_at(mask: [f32], w: u64, h: u64, u: f32, v: f32) -> f32 {
+    if mask.len() == 0 { return 0.0 }
+    let x = std.num.min(u.to_u64(), w - 1)
+    let y = std.num.min(v.to_u64(), h - 1)
+    let right = std.num.min(x + 1, w - 1)
+    let down = std.num.min(y + 1, h - 1)
+    let a = u - x.to_f32()
+    let b = v - y.to_f32()
+    (mask[y * w + x] * (1.0 - a) + mask[y * w + right] * a) * (1.0 - b) +
+        (mask[down * w + x] * (1.0 - a) + mask[down * w + right] * a) * b
+}
+
+/// Project camera RGB directly to exposed luminance. In particular, highlights
+/// above 1 still contribute, independent of the tone curve and film simulation.
+@derive(Copy)
+priv struct Diffusion {
+    step: u64, wide: u64, near: u64, weights: [f32; 3]
+}
+
+priv fn radii(long: f32) -> (u64, u64, u64) {
+    let step = std.num.max((long / 720.0).to_u64(), 1)
+    let unit = long / step.to_f32()
+    (step, std.num.max((unit * 0.014).to_u64(), 2), std.num.max((unit * 0.004).to_u64(), 1))
+}
+
+/// Include all three blur passes and the bilinear sample outside the viewport.
+/// Align the first sample to the whole photo's mask grid so panning is stable.
+pub fn glow_area(e: Edit, x: u64, y: u64, w: u64, h: u64, kw: u64, kh: u64) -> (u64, u64, u64, u64) {
+    if e.bloom == 0.0 && e.halation == 0.0 { return (x, y, w, h) }
+    let (step, wide, near) = radii(std.num.max(kw, kh).to_f32())
+    let margin = (3 * (if e.bloom > 0.0 { wide } else { near }) + 2) * step
+    let left = (std.num.max(x, margin) - margin) / step * step
+    let top = (std.num.max(y, margin) - margin) / step * step
+    (left, top, std.num.min(x + w + margin, kw) - left, std.num.min(y + h + margin, kh) - top)
+}
+
+priv fn diffusion(r: Recipe, w: u64, h: u64) -> Diffusion {
+    let part = r.part ?? [0.0, 0.0, w.to_f32(), h.to_f32()]
+    let (step, wide, near) = radii(std.f32.max(part[2], part[3]))
+    let weights: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 {
+        weights[i] = r.m[4*i] * r.luma[0] + r.m[4*i+1] * r.luma[1] + r.m[4*i+2] * r.luma[2]
+    }
+    Diffusion { step, wide, near, weights }
+}
+
+priv struct Glow {
+    w: u64 = 0, h: u64 = 0, step: f32 = 1.0
+    wide: Vec<f32> = [], near: Vec<f32> = []
+}
+
+priv fn highlights(s: Scene, r: Recipe) -> Glow needs { std.tasks.Tasks } {
+    if r.bloom <= 0.0 && r.halation <= 0.0 { return Glow {} }
+    let d = diffusion(r, s.w, s.h)
+    let step = d.step
+    let mw = (s.w + step - 1) / step
+    let mh = (s.h + step - 1) / step
+    let bright = Vec.filled<f32>(mw * mh, 0.0)
+    std.tasks.par_for_chunks_mut(mut bright, mw * 8) { block, mut rows =>
+        for i in 0..rows.len() {
+            let x = (i % mw) * step
+            let y = (block * 8 + i / mw) * step
+            let sum: f32 = 0.0
+            for j in y..std.num.min(y + step, s.h) {
+                for k in x..std.num.min(x + step, s.w) {
+                    let at = (j * s.w + k) * 4
+                    let l = s.px[at].to_f32() * d.weights[0] + s.px[at+1].to_f32() * d.weights[1] + s.px[at+2].to_f32() * d.weights[2]
+                    sum += smooth(0.30, 1.35, l) * std.f32.min(l, 3.0)
+                }
+            }
+            rows[i] = sum / (std.num.min(s.w - x, step) * std.num.min(s.h - y, step)).to_f32()
+        }
+    }
+    let wide = if r.bloom > 0.0 { spread(bright, mw, mh, d.wide) } else { [] }
+    let near = if r.halation > 0.0 { spread(bright, mw, mh, d.near) } else { [] }
+    Glow { w: mw, h: mh, step: step.to_f32(), wide: move wide, near: move near }
+}
+
+@inline(always)
+priv fn scatter(g: Glow, r: Recipe, x: u64, y: u64, rgb: simd<f32, 4>) -> simd<f32, 4> {
+    let u = std.f32.max((x.to_f32() + 0.5) / g.step - 0.5, 0.0)
+    let v = std.f32.max((y.to_f32() + 0.5) / g.step - 0.5, 0.0)
+    let b = glow_at(g.wide, g.w, g.h, u, v) * r.bloom * 0.0018
+    let h = glow_at(g.near, g.w, g.h, u, v) * r.halation * 0.004
+    let l = rgb.lane(0) * r.luma[0] + rgb.lane(1) * r.luma[1] + rgb.lane(2) * r.luma[2]
+    let red = h * (1.0 - smooth(0.12, 0.95, l))
+    rgb + std.simd.f32x4.from_array([b + red, b + red * 0.26, b + red * 0.085, 0.0])
+}

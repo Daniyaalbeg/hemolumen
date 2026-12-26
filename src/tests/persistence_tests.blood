@@ -1,0 +1,78 @@
+namespace hemolumen
+
+test "a save in progress cannot clear a newer rating or exposure" {
+    provide { std.sys.MemFs } {
+        let a = example_library()
+        let e = Eye {}
+        let state = SaveState {}
+        let requests = std.sync.Channel.new<Snapshot>(1)
+        defer std.sync.Channel.release(move requests)
+        let replies = std.sync.Channel.new<WriteResult>(1)
+        defer std.sync.Channel.release(move replies)
+        a.photos[0].sure = true
+        a.photos[0].work.id = 71
+        change(mut a, Edit { exposure: 1.0 })
+        rate(mut a, 2)
+        let now = std.perf.now_ns() + 4000000000
+        autosave(mut a, mut e, mut state, requests, now)
+        assert state.busy && !a.lib.dirty && !a.unsaved
+        let older = requests.recv()?
+        change(mut a, Edit { exposure: 2.0 })
+        rate(mut a, 5)
+        autosave(mut a, mut e, mut state, requests, now + 4000000000)
+        assert requests.try_recv() is .Err(.Empty)
+        let _ = replies.send(persist("/h", older))
+        drain_writes(mut a, mut state, replies)
+        assert !state.busy && a.unsaved && a.lib.dirty
+        let first = App {}
+        load_library(mut first, "/h")
+        assert first.lib.data.photos[0].stars == 2
+        assert read_book(std.sys.Fs.read_text("/h/edits.tsv")?).guess("/One/photo.nef").edit.exposure == 1.0
+        save_library(mut a, "/h")
+        assert save(mut a, mut e, "/h")
+        let last = App {}
+        load_library(mut last, "/h")
+        assert last.lib.data.photos[0].stars == 5
+        assert read_book(std.sys.Fs.read_text("/h/edits.tsv")?).guess("/One/photo.nef").edit.exposure == 2.0
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(replies)
+    }
+}
+
+test "failed writes are retried independently and closed queues preserve changes" {
+    let a = example_library()
+    let e = Eye {}
+    let state = SaveState { busy: true }
+    a.lib.dirty = false
+    acknowledge(mut a, mut state, WriteResult { edits_failed: true })
+    assert !a.lib.dirty && a.unsaved && !state.busy
+    a.unsaved = false
+    acknowledge(mut a, mut state, WriteResult { catalog_failed: true })
+    assert a.lib.dirty && !a.unsaved
+    let requests = std.sync.Channel.new<Snapshot>(1)
+    defer std.sync.Channel.release(move requests)
+    std.sync.Channel.close(requests)
+    a.unsaved = true
+    autosave(mut a, mut e, mut state, requests, std.perf.now_ns() + 4000000000)
+    assert a.lib.dirty && a.unsaved && !state.busy
+}
+
+test "autosave never replaces unreadable data and waits for unconfirmed photo ids" {
+    let a = example_library()
+    let e = Eye { can_save: false }
+    let state = SaveState {}
+    let requests = std.sync.Channel.new<Snapshot>(1)
+    defer std.sync.Channel.release(move requests)
+    a.lib.writable = false
+    a.unsaved = true
+    let now = std.perf.now_ns() + 4000000000
+    autosave(mut a, mut e, mut state, requests, now)
+    assert !state.busy && requests.try_recv() is .Err(.Empty)
+    e.can_save = true
+    a.photos[0].touched = true
+    a.photos[0].sure = false
+    autosave(mut a, mut e, mut state, requests, now)
+    let snap = requests.recv()?
+    assert snap.catalog is .None && snap.edits is .Some(_) && a.unsaved
+    std.sync.Channel.close(requests)
+}

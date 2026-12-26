@@ -1,0 +1,59 @@
+namespace hemolumen
+
+// The catalogue contains no image bytes. The editable originals and edits.tsv remain independent
+// of both this index and the disposable JPEG cache.
+@derive(std.Json)
+pub struct Record {
+    path: str = ""
+    id: u64 = 0
+    size: u64 = 0
+    modified: i64 = 0
+    camera: str = ""
+    lens: str = ""
+    date: str = ""
+    iso: u64 = 0
+    stars: u64 = 0
+    albums: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Source { path: str, last: str = "", editing: bool = false }
+
+@derive(std.Json)
+pub struct Catalog {
+    sources: Vec<Source> = []
+    photos: Vec<Record> = []
+    albums: Vec<str> = []
+    last: str = ""
+    all_last: str = ""
+}
+
+// Cameras only need the first EXIF tables. The workers check the interactive queue between small batches.
+priv struct Inspect { path: str, photo: u64, round: u64, size: u64, modified: i64, id: u64 }
+priv struct Indexed { photo: u64, id: u64 = 0, size: u64 = 0, modified: i64 = 0, card: Option<Card> = .None, legacy_rgb: bool = false }
+
+priv fn inspect(f: Inspect) -> Indexed needs { std.sys.Fs, LibRaw } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(f.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let out = Indexed { photo: f.photo, size: st.len, modified: source_stamp(f.path, st.modified.ns), id: f.id }
+    if f.id != 0 && st.len == f.size && out.modified == f.modified { return move out }
+    let head = read_source(fd, f.path, st.len, 98304)?
+    // Older catalogs used the camera fingerprint and the original mtime for every .raw.
+    // Only transfer marks when the file still matches all three values at this path.
+    out.legacy_rgb = head.rgb is .Some(_) && st.len == f.size && st.modified.ns == f.modified && f.id == fingerprint(head.bytes, st.len)
+    let card = if head.rgb is .Some(_) { Card { id: head.id } } else { card_of(head.bytes, st.len) }
+    out.id = card.id
+    out.card = .Some(move card)
+    move out
+}
+
+pub fn matches(r: Record, term: str) -> bool {
+    if term.starts_with("camera:") { return lower_text(r.camera).contains(term[7..]) }
+    if term.starts_with("lens:") { return lower_text(r.lens).contains(term[5..]) }
+    if term.starts_with("date:") { return r.date.starts_with(term[5..]) }
+    if term.starts_with("iso:") { return r.iso > 0 && r.iso == (std.num.parse_u64(term[4..]) ?? 0) }
+    if term.starts_with("iso>=") { return r.iso > 0 && r.iso >= (std.num.parse_u64(term[5..]) ?? std.u64.MAX) }
+    if term.starts_with("iso<=") { return r.iso > 0 && r.iso <= (std.num.parse_u64(term[5..]) ?? 0) }
+    lower_text(r.camera).contains(term) || lower_text(r.lens).contains(term) || r.date.contains(term) || (r.iso > 0 && "iso${r.iso}".contains(term)) || lower_text(r.path).contains(term)
+}

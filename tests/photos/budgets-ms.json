@@ -1,0 +1,9 @@
+{
+  "list": 250,
+  "sharp": 1200,
+  "preview_p50": 16.67,
+  "preview_p95": 40,
+  "slider_p50": 25,
+  "slider_p95": 50,
+  "autosave": 16.67
+}

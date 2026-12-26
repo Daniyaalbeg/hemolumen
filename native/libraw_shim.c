@@ -1,5 +1,4 @@
-// The only native code this app adds. It opens a file with LibRaw, copies out the facts and the
-// sensor values Blood needs, and nothing else: colour, demosaic and tone are all done in Blood.
+// LibRaw supplies metadata and sensor samples. Blood owns the colour tables.
 // Blood keeps include paths inside a package, so LibRaw is named by where Homebrew puts it.
 #include "/opt/homebrew/include/libraw/libraw.h"
 #include <stdint.h>

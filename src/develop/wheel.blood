@@ -1,0 +1,22 @@
+namespace hemolumen
+
+pub const WHEEL: u64 = 176
+
+/// The disc the colour grade is set on. Hue runs anticlockwise from the right.
+pub fn wheel_picture() -> Vec<u8> {
+    let out = Vec.filled<u8>(WHEEL * WHEEL * 4, 0)
+    let c = WHEEL.to_f32() * 0.5
+    for y in 0..WHEEL {
+        for x in 0..WHEEL {
+            let dx = (x.to_f32() + 0.5 - c) / c
+            let dy = (c - y.to_f32() - 0.5) / c
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > 1.0 { continue }
+            let rgb = into_gamut(Lab { l: 0.46, a: dx * 0.15, b: dy * 0.15 })
+            let at = (y * WHEEL + x) * 4
+            for k in 0..3u64 { out[at + k] = (encode(std.f32.clamp(rgb[k], 0.0, 1.0)) * 255.0).to_u8() }
+            out[at + 3] = (std.f32.min((1.0 - d) * c, 1.0) * 255.0).to_u8()
+        }
+    }
+    move out
+}

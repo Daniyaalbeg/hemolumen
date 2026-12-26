@@ -1,0 +1,29 @@
+namespace hemolumen
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HEMOLUMEN_HOME") ?? ""
+    if home != "" { home } else { "${std.sys.Env.var("HOME") ?? "/tmp"}/Library/Application Support/Hemolumen" }
+}
+
+/// A name in `folder` that isn't taken.
+pub fn free_name(folder: str, photo: str, taken: Vec<str>) -> str needs { std.sys.Fs } {
+    let dot = photo.len()
+    while dot > 0 && photo.byte(dot - 1) != '.' { dot -= 1 }
+    let stem: view str = photo[0..if dot > 1 { dot - 1 } else { photo.len() }]
+    let n: u64 = 1
+    loop {
+        let name = std.path.join(folder, if n == 1 { "$stem.jpg" } else { "$stem-$n.jpg" })
+        if !taken.contains(name) && !(std.sys.Fs.exists(name) ?? true) { return move name }
+        n += 1
+        if n > 9999 { return move name }
+    }
+}
+
+/// A path from the start of the disk, without following links, as the window has them.
+pub fn absolute(w: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.path.is_abs(w) { return std.path.normalize(w) }
+    let real = std.sys.Fs.resolve(".") ?? "/"
+    let shell = std.sys.Env.var("PWD") ?? ""
+    let here = if std.path.is_abs(shell) && (std.sys.Fs.resolve(shell) ?? "") == real { move shell } else { move real }
+    std.path.normalize(std.path.join(here, w))
+}

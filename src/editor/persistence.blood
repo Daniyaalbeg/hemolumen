@@ -1,0 +1,108 @@
+namespace hemolumen
+
+/// At most one snapshot is outstanding. Mutations after capture set the usual
+/// dirty flags again. An acknowledgement can restore dirtiness, never clear it.
+priv struct Snapshot {
+    catalog: Option<Catalog> = .None
+    edits: Option<Book> = .None
+}
+
+@derive(Copy)
+priv struct WriteResult { catalog_failed: bool = false, edits_failed: bool = false }
+
+@derive(Copy)
+priv struct SaveState {
+    busy: bool = false
+    catalog: bool = false
+    edits: bool = false
+    longest: u64 = 0
+}
+
+priv fn write_catalog(home: str, catalog: Catalog) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.write_atomic(std.path.join(home, "library.json"), std.json.encode(catalog))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn write_edits(home: str, edits: Book) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.write_atomic(std.path.join(home, "edits.tsv"), write_book(edits))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn persist(home: str, snap: Snapshot) -> WriteResult needs { std.sys.Fs } {
+    let result = WriteResult {}
+    if snap.edits is .Some(b) { result.edits_failed = !write_edits(home, b) }
+    if snap.catalog is .Some(c) { result.catalog_failed = !write_catalog(home, c) }
+    result
+}
+
+priv fn writer(home: str, requests: std.sync.Channel<Snapshot>, replies: std.sync.Channel<WriteResult>, ring: i32)
+    needs { std.sys.Fs, Bell }
+{
+    loop {
+        let .Ok(job) = try requests.recv() else { return }
+        let _ = replies.send(persist(home, job))
+        Bell.ring(ring)
+    }
+}
+
+priv fn acknowledge(mut a: App, mut state: SaveState, result: WriteResult) {
+    state.busy = false
+    if result.catalog_failed { a.lib.dirty = true; a.note = "Couldn't save the library"; a.fresh = true }
+    if result.edits_failed { a.unsaved = true; a.note = "Couldn't save your edits. The disk may be full."; a.fresh = true }
+}
+
+priv fn interrupted(state: SaveState) -> WriteResult {
+    WriteResult { catalog_failed: state.catalog, edits_failed: state.edits }
+}
+
+/// Only explicit persistence requests, folder changes and shutdown wait.
+priv fn drain_writes(mut a: App, mut state: SaveState, replies: std.sync.Channel<WriteResult>) {
+    if !state.busy { return }
+    let result = replies.recv() ?? interrupted(state)
+    acknowledge(mut a, mut state, result)
+}
+
+priv fn poll_writes(mut a: App, mut state: SaveState, replies: std.sync.Channel<WriteResult>) {
+    if !state.busy { return }
+    let result = match replies.try_recv() {
+        .Ok(done) => done
+        .Err(.Empty) => return
+        .Err(.Closed) => interrupted(state)
+    }
+    acknowledge(mut a, mut state, result)
+}
+
+priv fn autosave(mut a: App, mut e: Eye, mut state: SaveState, requests: std.sync.Channel<Snapshot>, now: u64) {
+    if state.busy || a.drag is .Some(_) { return }
+    let catalog = a.lib.dirty && a.lib.writable && !a.scanning && now - a.lib.saved > 3000000000 && now - a.moved_ns > 350000000
+    let edits = a.unsaved && e.can_save && now - a.saved_ns > 1900000000
+    if !catalog && !edits { return }
+    let start = std.perf.now_ns()
+    let snap = Snapshot {}
+    if catalog {
+        remember(mut a)
+        snap.catalog = .Some(a.lib.data.clone())
+        a.lib.dirty = false
+        a.lib.saved = now
+    }
+    if edits {
+        let waiting = collect_edits(a, mut e)
+        snap.edits = .Some(e.book.clone())
+        a.unsaved = waiting
+        a.saved_ns = now
+    }
+    state.busy = true
+    state.catalog = catalog
+    state.edits = edits
+    if requests.try_send(move snap) is .Err(_) {
+        let failure = interrupted(state)
+        acknowledge(mut a, mut state, failure)
+    }
+    state.longest = std.num.max(state.longest, std.perf.now_ns() - start)
+}

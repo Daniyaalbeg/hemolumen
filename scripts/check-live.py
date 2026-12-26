@@ -34,13 +34,41 @@ def check(what, got, wanted=True):
     print(f"ok   {what}" if got == wanted else f"FAIL {what}: got {got!r}, wanted {wanted!r}", flush=True)
 
 
-def run(*args):
-    r = subprocess.run([app, *map(str, args), "--json"], env=env, cwd=trip, capture_output=True, text=True, timeout=30)
+def run(*args, settings=env):
+    r = subprocess.run([app, *map(str, args), "--json"], env=settings, cwd=trip, capture_output=True, text=True, timeout=30)
     return r.returncode, json.loads(r.stdout) if r.stdout.strip() else {}
 
 
 def value(photo, name):
     return run("list", photo)[1]["photos"][0]["settings"].get(name)
+
+
+def check_recipes():
+    # A fixed RGB gradient avoids differences between RAW decoders on repeated renders.
+    photo, lut, recipe = top / "ramp.raw", top / "swap.cube", top / "graded.hrecipe"
+    photo.write_bytes(bytes(v for y in range(128) for x in range(256) for v in (x, y * 2, 255 - x)))
+    photo.with_suffix(".size").write_text("256 128\n")
+    lut.write_text("LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n")
+    before = run("list", "current")[1]["photos"][0]["settings"]
+    check("a running window imports a LUT", run("presets", "--import", lut)[1].get("name"), lut.name)
+    run("set", photo, "--preset", lut.name, "red-curve=2,24,51,75,98", "bloom=20",
+        "halation=15", "grain=12", "grain-size=2.4", "look-strength=40")
+    check("a grade can be saved and starred", (run("presets", "--save", "Amber", photo)[0],
+          run("presets", "--favorite", "Amber")[0]), (0, 0))
+    cells = run("sheet", photo, "--recipes", "--favorites")[1].get("cells", [])
+    check("a favourites sheet keeps the current grade first", [c["recipe"] for c in cells], ["Current", "Amber"])
+    check("the film sheet includes Natural and all simulations", len(run("sheet", photo, "--looks")[1].get("cells", [])), 16)
+    check("the recipe can be shared", run("presets", "--share", "Amber", "-o", recipe)[0], 0)
+    check("sharing leaves an existing file alone", run("presets", "--share", "Amber", "-o", recipe)[1].get("code"), "exists")
+    other = dict(env, HEMOLUMEN_HOME=str(top / "second"))
+    check("a fresh library imports the recipe", run("presets", "--import", recipe, settings=other)[1].get("name"), "Amber")
+    a, b = top / "source.jpg", top / "copy.jpg"
+    run("render", photo, "-o", a)
+    run("render", photo, "--preset", "Amber", "-o", b, settings=other)
+    check("the embedded LUT and grade reproduce the JPEG", a.read_bytes() == b.read_bytes())
+    check("recipe operations leave the open photo alone", run("list", "current")[1]["photos"][0]["settings"], before)
+    check("a folder takes the recipe as one command", run("set", trip, "--preset", "Amber")[1].get("changed"), len(names))
+    check("one undo restores that folder", run("undo")[1].get("changed"), len(names))
 
 
 def window(folder):
@@ -94,6 +122,7 @@ try:
     with ThreadPoolExecutor(12) as many:
         list(many.map(lambda _: run("set", names[0], "contrast+=1"), range(12)))
     check("twelve at once all count", value(names[0], "contrast"), 12)
+    check_recipes()
 
     w.send_signal(signal.SIGKILL); w.wait()
     check("after a crash it is known to be gone", run("status")[0], 3)

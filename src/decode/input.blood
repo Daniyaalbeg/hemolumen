@@ -1,0 +1,128 @@
+namespace hemolumen
+
+/// Fingerprint of a file: its first 32 KiB, which hold the capture time and shutter count, and
+/// its length.
+pub fn fingerprint(start: [u8], total: u64) -> u64 {
+    std.num.max(std.hash.xxh64(start[0..std.num.min(start.len(), 32768)], total), 1)
+}
+
+/// A file being read in pieces. Pieces are copied into memory rather than mapped, because a mapped
+/// file on a drive that is unplugged takes the whole app down with it.
+priv struct Head { bytes: Vec<u8>, total: u64, tables: Peek, id: u64, rgb: Option<RgbSize> = .None }
+
+priv const HEAD: u64 = 524288
+priv const TASTE: u64 = 131072
+
+priv fn read_head(fd: std.os.Fd, path: str) -> Head needs { std.sys.Fs, LibRaw } fails { std.sys.IoError, Unreadable } {
+    let total = std.sys.Fs.stat_fd(fd)?.len
+    let head = read_source(fd, path, total, HEAD)?
+    if head.rgb is .None {
+        if total < 64 { fail Unreadable {} }
+        head.tables = peek(head.bytes, total)
+    }
+    move head
+}
+
+/// The smallest stored picture at least `edge` pixels long, or the largest there is.
+priv fn choose(fd: std.os.Fd, mut h: Head, edge: u32) -> Option<Jpeg> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if h.tables.pick(edge) is .Some(j) && std.num.max(j.w, j.h) >= edge { return .Some(j) }
+    // Only now look at pictures stored further into the file.
+    loop {
+        let next: Option<Jpeg> = .None
+        for j in h.tables.jpegs { if j.w == 0 { next = .Some(j) } }
+        let .Some(j) = next else { break }
+        h.tables.measure(j.at, std.sys.Fs.read_exact_at(fd, j.at, std.num.min(j.len, TASTE))?)
+    }
+    h.tables.pick(edge)
+}
+
+priv fn decode_jpeg(b: [u8]) -> Option<image.Image> {
+    try { Option<image.Image>.Some(image.jpeg_decode(b, image.Caps { max_pixels: 160000000 }, 8)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+}
+
+/// The camera's picture, upright and no larger than `w` by `h`. It comes from the smallest one stored
+/// that is `edge` pixels long, or the largest there is. Empty when that is under `least`.
+priv fn camera_pic(fd: std.os.Fd, mut h: Head, edge: u32, least: u32, turns: u64, w: u64, hh: u64) -> Pic needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if h.rgb is .Some(size) { return rgb_picture(h.bytes, size, turns, w, hh) }
+    let .Some(j) = choose(fd, mut h, edge)? else { return Pic {} }
+    if std.num.max(j.w, j.h) < least { return Pic {} }
+    let got = if j.at + j.len <= h.bytes.len() { decode_jpeg(h.bytes.view_of()[j.at..j.at + j.len]) }
+        else { decode_jpeg(std.sys.Fs.read_exact_at(fd, j.at, j.len)?) }
+    if move got is .Some(img) { settle(move img, add_turns(h.tables.turn, turns), w, hh) } else { Pic {} }
+}
+
+/// What the camera's JPEG lacks when you want the lens corrected and the camera didn't do it.
+priv fn preview_lens(fd: std.os.Fd, h: Head, pic: Pic) -> Lens needs { std.sys.Fs } fails { std.sys.IoError } {
+    // In a CR3 the numbers are near the end of the file. In the others they are among its first tables.
+    let (at, len) = if be32(h.bytes, 4) == 0x66747970 { timed_block(h.bytes, h.total) } else { (0u64, 0u64) }
+    let glass = if at != 0 && at < h.total && len <= h.total - at { read_timed_glass(std.sys.Fs.read_exact_at(fd, at, len)?) } else { read_glass(h.bytes, 0, 0) }
+    if move glass is .Some(g) { if g.jpeg_needs(.Always) { return g.fixing_jpeg(pic.w.to_f32() / std.num.max(pic.h, 1).to_f32()) } }
+    Lens {}
+}
+
+/// The middle of a scene. Leaving out the border that the camera leaves out of its JPEG makes the two
+/// line up.
+priv fn without_border(s: Scene, kept: f32) -> Scene needs { std.tasks.Tasks } {
+    let w = std.f32.round(s.w.to_f32() * kept).to_u64()
+    let h = std.f32.round(s.h.to_f32() * kept).to_u64()
+    crop(s, (s.w - w) / 2, (s.h - h) / 2, w, h)
+}
+
+/// What to correct a photo's lens by: its own numbers, or else what can be seen from the JPEG.
+priv fn glass_of(file: [u8], half: Scene, fd: std.os.Fd, mut head: Head, turns: u64) -> Option<Glass> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if read_glass(file, half.w * 2, half.h * 2) is .Some(g) { return .Some(g.clone()) }
+    if lens_unknown(file) { return .None }
+    let larger = camera_pic(fd, mut head, 900, 900, turns, 900, 900)?
+    if larger.w == 0 { return .None }
+    glass_from_jpeg(half, larger)
+}
+
+/// Turn a finished scene by quarter turns.
+priv fn turned(move s: Scene, turns: u64) -> Scene needs { std.tasks.Tasks } {
+    let turn = add_turns(1, turns)
+    let side = turn == 6 || turn == 8
+    let w = if side { s.h } else { s.w }
+    let h = if side { s.w } else { s.h }
+    let out = Vec.filled<f16>(w * h * 4, 0.0)
+    let src = s.px.view_of()
+    let sw = s.w
+    let sh = s.h
+    std.tasks.par_for_chunks_mut(mut out, w * 4 * 32) { i, mut rows =>
+        for r in 0..rows.len() / (w * 4) {
+            for x in 0..w {
+                let (sx, sy) = unturn(turn, x, i * 32 + r, sw, sh)
+                std.simd.f16x4.store_slice(std.simd.f16x4.load_slice(src, (sy * sw + sx) * 4), mut rows, (r * w + x) * 4)
+            }
+        }
+    }
+    Scene { w, h, px: move out, cam: s.cam, white: s.white, noise: s.noise }
+}
+
+/// Whether a row (or column) of a picture is black all the way along.
+priv fn is_bar(p: Pic, at: u64, across: bool) -> bool {
+    let n = if across { p.w } else { p.h }
+    let sum: u64 = 0
+    for i in 0..n {
+        let k = (if across { at * p.w + i } else { i * p.w + at }) * 4
+        sum += p.px[k].to_u64() + p.px[k + 1].to_u64() + p.px[k + 2].to_u64()
+    }
+    sum < n * 24
+}
+
+/// Cameras pad their 160x120 thumbnails with black bars to fit a 3:2 picture. Cut them off, but
+/// only when both sides match, so that a dark photo is left alone.
+priv fn trim_bars(mut p: Pic) {
+    for across in [true, false] {
+        let n = if across { p.h } else { p.w }
+        let cut: u64 = 0
+        while cut < n / 5 && is_bar(p, cut, across) && is_bar(p, n - 1 - cut, across) { cut += 1 }
+        if cut < 3 { continue }
+        let (x0, y0, w, h) = if across { (0u64, cut, p.w, p.h - cut * 2) } else { (cut, 0u64, p.w - cut * 2, p.h) }
+        let out = Vec.filled<u8>(w * h * 4, 255)
+        for y in 0..h {
+            let at = ((y + y0) * p.w + x0) * 4
+            let _ = std.slice.copy_from(mut out.slice_mut(y * w * 4, (y + 1) * w * 4), p.px.view_of()[at..at + w * 4])
+        }
+        p = Pic { w, h, px: move out }
+    }
+}

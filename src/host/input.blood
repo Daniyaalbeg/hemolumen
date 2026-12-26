@@ -1,0 +1,43 @@
+namespace hemolumen
+
+/// Decode the RAW itself, turned as asked, with its lens undone and the exposure that matches the
+/// camera's JPEG. All that is worked out from the half-size picture, whichever size is wanted, so that
+/// the two are framed and lit alike.
+priv fn develop_raw(fd: std.os.Fd, mut head: Head, e: Edit, full: bool, decoder: Decoder) -> (Scene, f32, Shot) needs { std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
+    if head.rgb is .Some(size) {
+        // A packed image already has all three channels at each pixel. Use native
+        // resolution even for the initial edit, with the same light model as previews.
+        let p = rgb_picture(head.bytes, size, e.turns, RGB_EDGE, RGB_EDGE)
+        return (jpeg_scene(p), 1.0, Shot { by: .Blood, rgb: .Some(size) })
+    }
+    let file = std.sys.Fs.read_exact_at(fd, 0, head.total)?
+    let got = load_scenes(file, full, decoder)?
+    let shot = move got.shot
+    let half = move got.half
+    let whole = move got.full
+    if e.turns != 0 { half = turned(move half, e.turns) }
+    let base: f32 = 1.0
+    let pic = camera_pic(fd, mut head, 400, 400, e.turns, 600, 600)?
+    let glass = glass_of(file, half, fd, mut head, e.turns)?
+    let seen = framing(glass, half, pic)
+    if seen.kept < 1.0 { half = without_border(half, seen.kept) }
+    let (w, h) = fit_in(half.w, half.h, 600, 600)
+    let small = shrink(half, w, h)
+    let lens = Lens {}
+    if !(e.lens is .Never) {
+        if glass is .Some(g) {
+            shot.lens_data = g.words()
+            shot.zoom = seen.zoom
+            lens = g.fixing(e.lens, seen.zoom, half.w.to_f32() / half.h.to_f32())
+        }
+    }
+    if !lens.idle() { small = correct(small, lens) }
+    if pic.w > 0 { base = match_exposure(small, pic) }
+    if move whole is .Some(big) {
+        half = Scene {}
+        let s = if e.turns != 0 { turned(move big, e.turns) } else { move big }
+        if seen.kept < 1.0 { s = without_border(s, seen.kept) }
+        return (if lens.idle() { move s } else { correct(s, lens) }, base, move shot)
+    }
+    (if lens.idle() { move half } else { correct(half, lens) }, base, move shot)
+}

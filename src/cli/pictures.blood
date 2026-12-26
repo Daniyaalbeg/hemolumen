@@ -1,0 +1,189 @@
+namespace hemolumen.cli
+
+/// Round to one decimal.
+priv fn tenth(v: f32) -> str { hemolumen.say(std.f32.round(v * 10.0) / 10.0) }
+
+priv fn percent(v: f32) -> str { hemolumen.say(std.f32.round(v * 100.0) / 100.0) }
+
+priv fn numbers_json(n: hemolumen.Numbers) -> str {
+    "{\"dark\":${n.dark},\"middle\":${n.middle},\"bright\":${n.bright},\"mean_rgb\":[${tenth(n.mean[0])},${tenth(n.mean[1])},${tenth(n.mean[2])}],\"black_percent\":${percent(n.black)},\"blown_percent_rgb\":[${percent(n.blown[0])},${percent(n.blown[1])},${percent(n.blown[2])}]}"
+}
+priv fn numbers_text(n: hemolumen.Numbers) -> str {
+    "brightness (0-255): dark ${n.dark}, middle ${n.middle}, bright ${n.bright}; average RGB ${tenth(n.mean[0])} ${tenth(n.mean[1])} ${tenth(n.mean[2])}; ${percent(n.black)}% pure black; blown out: red ${percent(n.blown[0])}%, green ${percent(n.blown[1])}%, blue ${percent(n.blown[2])}%"
+}
+
+/// Develop a photo, or say why not.
+priv fn develop(path: str, e: hemolumen.Edit, side: u64, aim: hemolumen.Aim) -> hemolumen.Still needs { hemolumen.Metal, std.sys.Fs, std.sys.Env, hemolumen.LibRaw, std.tasks.Tasks } fails { hemolumen.Refusal } {
+    try { hemolumen.still(path, e, side, aim, .Blood)? } catch {
+        hemolumen.Unreadable { .. } if hemolumen.raw_suffix(path) => fail hemolumen.Refusal { code: "unreadable", message: "Unrecognized .raw image at $path. For packed 8-bit RGB, put WIDTH HEIGHT in a matching .size file." }
+        std.sys.IoError { .. } | hemolumen.Unreadable { .. } => fail hemolumen.Refusal { code: "unreadable", message: "$path can't be developed." }
+    }
+}
+
+priv fn do_info(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
+    if l.words.is_empty() { fail usage("Say which photo.") }
+    let b = gather(l, l.words, home, l.number("from", 0, 0, 100000000)?, l.number("limit", 50, 0, 100000000)?)?
+    let all: Vec<str> = []
+    for f in b.photos {
+        let s = develop(f.path, f.work.edit, 1024, .All)?
+        let n = hemolumen.numbers_of(s.pic)
+        let lens = s.shot.lens.clone()
+        if l.has("json") {
+            all.push(photo_json(f, f.work, ",\"lens\":${or_null(lens)},\"width\":${s.w},\"height\":${s.h},\"lens_data\":${or_null(s.shot.lens_data)},\"numbers\":${numbers_json(n)}"))
+            continue
+        }
+        tell(photo_text(f, f.work))
+        tell("  ${s.shot.camera}${if lens == "" { "" } else { ", $lens" }}; ${s.w} x ${s.h} pixels when exported")
+        tell("  lens correction: ${if s.shot.lens_data == "" { "nothing to go by" } else { "knows about ${s.shot.lens_data}" }}")
+        tell("  ${numbers_text(n)}")
+    }
+    if l.has("json") { answer(l, "\"total\":${b.total},\"photos\":[${std.text.join(all, ",")}]${skipped_json(b)}") }
+    else if b.photos.len() < b.total { std.sys.Stdio.eprintln("${b.photos.len()} of ${b.total}. Use --from and --limit for the others.") }
+}
+
+/// Where a picture goes: the file asked for, or one in a temporary folder that is named after what is
+/// in it, so that two versions of a photo never share a name.
+priv fn picture_place(l: Line, stem: str, what: str) -> str needs { Hands } fails { hemolumen.Refusal } {
+    let asked = l.value("output")
+    if l.has("output") {
+        let to = hemolumen.absolute(asked)
+        let end = std.path.extension(to) ?? ""
+        if !std.text.eq_ignore_ascii_case(end, "jpg") && !std.text.eq_ignore_ascii_case(end, "jpeg") { fail usage("-o needs a name that ends in .jpg, not \"$asked\".") }
+        // It may well be the camera's own JPEG.
+        if !l.has("force") && (std.sys.Fs.exists(to) ?? true) { fail hemolumen.Refusal { code: "exists", message: "$to is already there. Add --force to write over it." } }
+        return move to
+    }
+    let tmp = std.sys.Env.var("TMPDIR") ?? ""
+    let folder = std.path.join(if tmp == "" { "/tmp" } else { tmp }, "hemolumen")
+    let mark = std.hash.xxh64(what, 1) % 0xffffff
+    std.path.join(folder, "$stem-$mark.jpg")
+}
+
+priv fn put_picture(p: hemolumen.Pic, to: str, quality: u32) needs { Hands } fails { hemolumen.Refusal } {
+    try {
+        let bytes = image.jpeg_encode(image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: p.px.clone() }, quality)?
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+        std.sys.Fs.write_atomic(to, bytes)?
+    } catch { std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail hemolumen.Refusal { code: "not-saved", message: "Can't write $to." } }
+}
+
+priv fn stem_of(path: str) -> str {
+    let name = std.path.file_name(path) ?? "photo"
+    let dot = name.len()
+    while dot > 0 && name.byte(dot - 1) != '.' { dot -= 1 }
+    if dot > 1 { name[0..dot - 1].clone() } else { move name }
+}
+
+/// Read settings before touching any file, and say whether one of them needs the photo's shape.
+priv fn check_settings(set: Vec<str>) -> bool fails { hemolumen.Refusal } {
+    let shape = false
+    for s in set { if hemolumen.read_change(s)?.needs_shape() { shape = true } }
+    shape
+}
+
+priv fn shape_of(path: str, e: hemolumen.Edit) -> f32 needs { Hands } fails { hemolumen.Refusal } {
+    try { hemolumen.shape_when(path, e, .Blood)? } catch { std.sys.IoError { .. } | hemolumen.Unreadable { .. } => fail hemolumen.Refusal { code: "unreadable", message: "$path can't be developed." } }
+}
+
+priv fn one(l: Line, home: str) -> Found needs { Hands } fails { hemolumen.Refusal } {
+    if l.words.len() != 1 { fail usage("`${l.verb}` takes one photo.") }
+    let b = gather(l, l.words, home, 0, 2)?
+    if b.photos.len() != 1 { fail usage("`${l.verb}` takes one photo, not a folder of ${b.total}.") }
+    let .Ok(f) = try b.photos.pop() else { fail usage("Say which photo.") }
+    move f
+}
+
+/// A photo's work with the settings that were typed on top.
+priv fn trying(l: Line, f: Found, from: hemolumen.Work, shaped: bool) -> hemolumen.Work needs { Hands } fails { hemolumen.Refusal } {
+    if l.set.is_empty() && !l.has("preset") { return from }
+    let shape = if shaped { shape_of(f.path, from.edit)? } else { 0.0 }
+    hemolumen.Ask { base: l.preset.clone(), lut: l.lut, set: l.set.clone() }.outcome(from, f.target(shape))?
+}
+
+priv fn do_render(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
+    let shaped = check_settings(l.set)?
+    let side = l.number("size", if l.has("at") { 1200 } else { 1500 }, 16, 20000)?
+    let aim: hemolumen.Aim = .All
+    if l.has("at") {
+        let p = l.value("at").split(",")
+        let x = if p.len() == 2 { std.num.parse_f64(p[0].trim()) ?? -1.0 } else { -1.0 }
+        let y = if p.len() == 2 { std.num.parse_f64(p[1].trim()) ?? -1.0 } else { -1.0 }
+        if !(x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0) { fail usage("--at is X,Y with both from 0 to 1, such as 0.5,0.4.") }
+        aim = .Close { x: x.to_f32(), y: y.to_f32() }
+    }
+    let f = one(l, home)?
+    let from = if l.has("before") { hemolumen.Work { edit: f.work.edit.as_shot(), ..f.work } } else { f.work }
+    let w = trying(l, f, from, shaped)?
+    let what = std.bytes.Bytes.new()
+    hemolumen.write_line(mut what, f.path, w)
+    what.push_str("$side ${l.value("at")}")
+    let to = picture_place(l, stem_of(f.path), what.to_str() ?? "")?
+    let s = develop(f.path, w.edit, side, aim)?
+    put_picture(s.pic, to, 92)?
+    let n = hemolumen.numbers_of(s.pic)
+    if l.has("json") {
+        answer(l, "\"file\":${quote(to)},\"width\":${s.pic.w},\"height\":${s.pic.h},\"path\":${quote(f.path)},\"settings\":${settings_json(w.edit)},\"saved\":${if l.set.len() == 0 && !l.has("before") && !l.has("preset") { "true" } else { "false" }},\"numbers\":${numbers_json(n)}")
+    } else {
+        tell(to)
+        std.sys.Stdio.eprintln("${s.pic.w} x ${s.pic.h}; ${numbers_text(n)}")
+    }
+}
+
+/// How a sheet of `n` is laid out, so that it is about as large as an agent can look at in one go.
+priv fn layout(l: Line, n: u64) -> (u64, u64) fails { hemolumen.Refusal } {
+    let c: u64 = 1
+    while c * c < n && c < 8 { c += 1 }
+    let columns = l.number("columns", c, 1, 20)?
+    let cell = l.number("cell", std.num.min(1500 / columns, 480), 40, 2000)?
+    let rows = (n + columns - 1) / columns
+    if (std.num.min(columns, n) * (cell + 8) + 8) * (rows * (cell + 8) + 8) > 64000000 {
+        fail usage("Reduce --cell or --limit for a smaller sheet.")
+    }
+    (columns, cell)
+}
+
+priv fn do_sheet(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
+    let from = l.number("from", 0, 0, 100000000)?
+    let shaped = check_settings(l.set)?
+    if l.has("favorites") && !l.has("recipes") { fail usage("Use --favorites with --recipes.") }
+    if l.has("recipes") && l.has("looks") { fail usage("Choose --looks or --recipes.") }
+    if l.has("recipes") { recipe_sheet(l, home, shaped, from)?; return }
+    if l.has("looks") {
+        let f = one(l, home)?
+        f.work = trying(l, f, f.work, shaped)?
+        let (columns, cell) = layout(l, hemolumen.LOOKS.len())?
+        let to = picture_place(l, "${stem_of(f.path)}-looks", "${f.path} ${settings_text(f.work.edit)} $columns $cell")?
+        let entries = hemolumen.film_samples(f.work.edit)
+        let pics = try { hemolumen.contact_pics(f.path, home, entries, cell, .Blood)? } catch { std.sys.IoError { .. } | hemolumen.Unreadable { .. } => fail hemolumen.Refusal { code: "unreadable", message: "${f.path} can't be developed." } }
+        put_picture(hemolumen.sheet(pics, columns, cell, 0), to, 90)?
+        if l.has("json") {
+            let all: Vec<str> = []
+            for i in 0..hemolumen.LOOKS.len() { all.push("{\"number\":$i,\"look\":${quote(hemolumen.LOOK_NAMES[i])},\"style\":${quote(hemolumen.LOOK_AFTER[i])}}") }
+            answer(l, "\"file\":${quote(to)},\"path\":${quote(f.path)},\"cells\":[${std.text.join(all, ",")}]")
+        } else {
+            tell(to)
+            for i in 0..hemolumen.LOOKS.len() { tell("$i  ${hemolumen.LOOK_NAMES[i]}") }
+        }
+        return
+    }
+    let words: Vec<str> = if l.words.is_empty() { [last_folder(home)?] } else { l.words.clone() }
+    let b = gather(l, words, home, from, l.number("limit", 24, 1, 200)?)?
+    if b.photos.is_empty() { fail hemolumen.Refusal { code: "not-found", message: "No RAW photos there${if l.on.is_empty() { "" } else { " that match" }}." } }
+    let (columns, cell) = layout(l, b.photos.len())?
+    if l.set.len() > 0 || l.has("preset") { for i in 0..b.photos.len() { let w = trying(l, b.photos[i], b.photos[i].work, shaped)?; b.photos[i].work = w } }
+    let what = "$columns $cell $from"
+    for f in b.photos { what = "$what ${f.path} ${settings_text(f.work.edit)}" }
+    let to = picture_place(l, "sheet", what)?
+    let photos = b.photos.view_of()
+    let pics = std.tasks.par_map_dynamic(photos, 1) { f => hemolumen.thumbnail(home, f.path, f.work.edit, cell, cell * 3 / 4) }
+    put_picture(hemolumen.sheet(pics, columns, cell, from + 1), to, 88)?
+    if l.has("json") {
+        let all: Vec<str> = []
+        for i in 0..b.photos.len() { all.push("{\"number\":${from + 1 + i},\"path\":${quote(b.photos[i].path)},\"mark\":${or_null(flag_word(b.photos[i].work.flag))}${if pics[i].w == 0 { ",\"unreadable\":true" } else { "" }}}") }
+        answer(l, "\"file\":${quote(to)},\"saved\":${if l.set.is_empty() && !l.has("preset") { "true" } else { "false" }},\"total\":${b.total},\"from\":$from,\"cells\":[${std.text.join(all, ",")}]${skipped_json(b)}")
+        return
+    }
+    tell(to)
+    for i in 0..b.photos.len() { tell("${from + 1 + i}  ${b.photos[i].path}") }
+    if from + b.photos.len() < b.total { std.sys.Stdio.eprintln("${b.photos.len()} of ${b.total}. For the next ones add --from ${from + b.photos.len()}.") }
+}

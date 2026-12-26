@@ -1,0 +1,61 @@
+namespace hemolumen
+
+pub fn Edit.calm(e: Edit, scale: f32) -> Calm { Calm { light: e.noise, color: e.color_noise, scale } }
+
+/// Geometry always precedes detail. The editor borrows its source, while a
+/// one-shot export can move an uncropped, unscaled scene straight through.
+pub fn frame_scene(s: Scene, c: Crop, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    if c.whole() { return shrink(s, w, h) }
+    let (kw, kh) = c.size(s.w, s.h)
+    let kept = cut(s, c, 0, 0, kw, kh)
+    if kw == w && kh == h { move kept } else { shrink(kept, w, h) }
+}
+
+pub fn take_frame(move s: Scene, c: Crop, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+    if c.whole() && s.w == w && s.h == h { move s } else { frame_scene(s, c, w, h) }
+}
+
+/// A cache belongs to one framed scene. Replace it when changing the source,
+/// orientation, lens correction, crop or output size. Colour edits reuse both passes.
+pub struct Detail {
+    quiet: Scene = Scene {}
+    quiet_for: Option<Calm> = .None
+    fit: Scene = Scene {}
+    fit_for: Option<Edge> = .None
+    base: f32 = 0.0
+}
+
+@derive(Copy)
+pub enum Reuse { Keep, Release }
+
+pub fn settle_noise(mut d: Detail, mut plain: Scene, c: Calm, reuse: Reuse) needs { std.tasks.Tasks } {
+    if d.quiet_for == .Some(c) { return }
+    d.fit_for = .None
+    d.fit = Scene {}
+    if reuse is .Release && (c.idle() || plain.noise.none()) {
+        d.quiet = std.mem.replace(mut plain, Scene {})
+    } else {
+        d.quiet = calm(plain, plain.noise, c, 0, 0, plain.w, plain.h)
+        if reuse is .Release { plain = Scene {} }
+    }
+    d.quiet_for = .Some(c)
+}
+
+/// Both interactive and single-use renders use the same scale, detail and
+/// colour transforms. Full-size exports release intermediates as they go.
+pub fn finish_frame(mut plain: Scene, mut d: Detail, reuse: Reuse, e: Edit, base: f32, full_width: u64,
+                    lut: Lut, srgb: bool, mut out: Vec<u8>) needs { Metal, std.tasks.Tasks } {
+    let w = plain.w
+    let h = plain.h
+    let edge = e.edge(w.to_f32() / full_width.to_f32())
+    settle_noise(mut d, mut plain, e.calm(full_width.to_f32() / w.to_f32()), reuse)
+    let r = styled(e, d.quiet, base, lut, srgb)
+    if edge.idle() { draw_frame(d.quiet, r, mut out); return }
+    if d.fit_for != .Some(edge) || d.base != base {
+        d.fit = sharpen(d.quiet, edge, base, 0, 0, w, h)
+        d.fit_for = .Some(edge)
+        d.base = base
+    }
+    if reuse is .Release { d.quiet = Scene {} }
+    draw_frame(d.fit, r, mut out)
+}

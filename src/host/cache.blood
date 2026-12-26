@@ -1,0 +1,63 @@
+namespace hemolumen
+
+// Store what the user actually saw. The same recipe with another crop needs another preview.
+// Keys use the same stable, sparse edit encoding as the editor and the command line.
+@derive(Copy)
+priv enum Finish { Linear, Legacy }
+
+priv fn preview_file(dir: str, id: u64, edit: Edit, small: bool, finish: Finish) -> str {
+    let b = std.bytes.Bytes.new()
+    write_line(mut b, "", Work { id, edit })
+    // Bump only edited previews whose colour or grain processing changed.
+    let changed = edit.look != 0 || edit.grain > 0.0
+    let key = std.hash.xxh64(b, if finish is .Linear && (edit.bloom > 0.0 || edit.halation > 0.0) { id ^ 0x6c696e656172 } else if changed { id ^ 0x66696c6d32 } else { id })
+    std.path.join(dir, "${if small { "t" } else { "p" }}-$key.jpg")
+}
+
+priv fn cached_picture(job: Job, id: u64, small: bool, finish: Finish) -> Option<Pic> needs { std.sys.Fs, std.tasks.Tasks } {
+    if job.cache == "" || id == 0 { return .None }
+    let path = preview_file(job.cache, id, job.edit, small, finish)
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let .Ok(img) = try image.jpeg_decode(bytes, image.Caps { max_pixels: 24000000 }, 8) else { return .None }
+    .Some(settle(move img, 1, job.w, job.h))
+}
+
+// Count existing JPEGs only on a background worker. Automatic writes yield to explicit
+// Save offline requests. Never evict a preview the user may need on a disconnected drive.
+priv const AUTO_BYTES: u64 = 2147483648
+priv fn cache_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let used: u64 = 0
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !entry.name.ends_with(".jpg") { continue }
+        if (try std.sys.Fs.stat(std.path.join(dir, entry.name))).ok() is .Some(st) {
+            used += std.num.min(st.len, AUTO_BYTES)
+            if used >= AUTO_BYTES { break }
+        }
+    }
+    used
+}
+
+priv fn store_picture(job: Job, id: u64, p: Pic) -> u64 needs { std.sys.Fs } {
+    if job.cache == "" || id == 0 { return 0 }
+    let path = preview_file(job.cache, id, job.edit, job.kind is .Thumb, .Linear)
+    try {
+        let bytes = image.jpeg_encode(image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: p.px.clone() }, 89)?
+        std.sys.Fs.write_atomic(path, bytes)?
+        bytes.len()
+    } catch { std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => 0 }
+}
+
+priv fn cached_result(job: Job, id: u64, offline: bool) -> Option<Done> needs { std.sys.Fs, std.tasks.Tasks } {
+    let small = job.kind is .Thumb
+    let pic = cached_picture(job, id, small, .Linear)
+    if pic is .None && (offline || small) { pic = cached_picture(job, id, !small, .Linear) }
+    // A disconnected drive may have only an older offline preview. Keep it
+    // browsable until the original is available to rebuild the linear version.
+    if pic is .None && offline && (job.edit.bloom > 0.0 || job.edit.halation > 0.0) {
+        pic = cached_picture(job, id, small, .Legacy)
+        if pic is .None { pic = cached_picture(job, id, !small, .Legacy) }
+    }
+    let .Some(p) = move pic else { return .None }
+    if job.kind is .Store { return .Some(.Stored { batch: job.batch, ok: true }) }
+    .Some(.Pic { kind: job.kind, photo: job.photo, id, edit: job.edit, pic: move p })
+}

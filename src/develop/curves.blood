@@ -1,0 +1,39 @@
+namespace hemolumen
+
+priv const STRAIGHT: [f32; 5] = [0.0, 25.0, 50.0, 75.0, 100.0]
+
+@derive(Copy, Eq)
+pub struct Curves { line: [[f32; 5]; 4] = [STRAIGHT, STRAIGHT, STRAIGHT, STRAIGHT] }
+
+priv fn curve_text(p: [f32; 5]) -> str { "${say(p[0])},${say(p[1])},${say(p[2])},${say(p[3])},${say(p[4])}" }
+
+priv fn read_curve(s: str) -> Option<[f32; 5]> {
+    let parts = s.split(",")
+    if parts.len() != 5 { return .None }
+    let p = STRAIGHT
+    for k in 0..5u64 {
+        let x = (std.num.parse_f64(parts[k].trim()) ?? -1.0).to_f32()
+        if !std.f32.is_finite(x) || x < 0.0 || x > 100.0 { return .None }
+        p[k] = std.f32.round(x * 1000.0) / 1000.0
+    }
+    .Some(p)
+}
+
+// Shape-preserving Hermite interpolation. A local maximum or minimum has a flat
+// tangent, so bending a channel never adds a reversal between the points.
+priv fn gradient(a: f32, b: f32) -> f32 { if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) } }
+
+priv fn curve_at(p: [f32; 5], x: f32) -> f32 {
+    let f = std.f32.clamp(x, 0.0, 1.0) * 4.0
+    let k = std.num.min(f.to_u64(), 3)
+    let t = f - k.to_f32()
+    let d = p[k + 1] - p[k]
+    let s0 = if k == 0 { d } else { gradient(p[k] - p[k - 1], d) }
+    let s1 = if k == 3 { d } else { gradient(d, p[k + 2] - p[k + 1]) }
+    let y = p[k] + t * (s0 + t * (3.0 * d - 2.0 * s0 - s1 + t * (s0 + s1 - 2.0 * d)))
+    std.f32.clamp(y * 0.01, 0.0, 1.0)
+}
+
+priv fn mapped(c: Curves, k: u64, x: f32) -> f32 {
+    curve_at(c.line[k + 1], curve_at(c.line[0], x))
+}

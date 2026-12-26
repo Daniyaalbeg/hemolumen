@@ -1,0 +1,70 @@
+namespace hemolumen
+
+@derive(Copy)
+priv struct Graph {
+    image: ui.ImageId = ui.ImageId.none()
+    channel: u64 = 0
+    drawn: u64 = 4
+    points: [f32; 5] = STRAIGHT
+}
+
+// Render once at Retina resolution when the active curve changes.
+priv fn update_graph(mut g: Graph, curves: Curves, mut sh: ui.Window) needs { ui.WindowHost } {
+    let p = curves.line[g.channel]
+    if g.drawn == g.channel && g.points == p { return }
+    g.points = p
+    g.drawn = g.channel
+    let px = Vec.filled<u8>(560 * 320 * 4, 255)
+    let inks: [[u8; 3]; 4] = [[229,229,229], [251,115,101], [118,213,155], [113,175,255]]
+    let ink = inks[g.channel]
+    for x in 0..560u64 {
+        let fx = (x.to_f32() - 16.0) / 528.0
+        let y0 = 304.0 - curve_at(p, fx) * 288.0
+        let k = std.f32.round(std.f32.clamp(fx, 0.0, 1.0) * 4.0).to_u64()
+        let dx = x.to_f32() - 16.0 - 132.0 * k.to_f32()
+        for y in 0..320u64 {
+            let at = (y * 560 + x) * 4
+            let dy = y.to_f32() - 304.0 + 2.88 * p[k]
+            let d = dx * dx + dy * dy
+            let inside = x >= 16 && x <= 544 && y >= 16 && y <= 304
+            let grey: u8 = if inside && std.f32.abs(y.to_f32() - 304.0 + fx * 288.0) < 1.0 { 74 }
+                else if inside && (x % 132 == 16 || y % 72 == 16) { 54 } else { 23 }
+            for c in 0..3u64 {
+                px[at + c] = if d < 24.0 { 23 } else if d < 84.0 || x >= 16 && x <= 544 && std.f32.abs(y.to_f32() - y0) < 2.0 { ink[c] } else { grey }
+            }
+        }
+    }
+    g.image = sh.replace_image(g.image, px, 560, 320)
+}
+
+priv fn curve_panel(a: App, e: Edit, mut v: ui.View<Msg>) {
+    let channel = a.graph.channel
+    section(mut v, "curves", "Tone curve") { mut v =>
+        v.row("tabs", ui.Box { w: .Fill, align: .Center, gap: 3.0 }) { mut v =>
+            tool(mut v, "rgb", "RGB", channel == 0, .CurveChannel(0))
+            tool(mut v, "red", "Red", channel == 1, .CurveChannel(1))
+            tool(mut v, "green", "Green", channel == 2, .CurveChannel(2))
+            tool(mut v, "blue", "Blue", channel == 3, .CurveChannel(3))
+            v.space()
+            tool(mut v, "reset", "Reset", false, .CurveReset)
+        }
+        let held = if a.drag is .Some(d) && d >= 200 && d < 205 { d - 200 } else { 5 }
+        v.stack("graph", ui.Box { w: .Fixed(280.0), h: .Fixed(160.0) }) { mut v =>
+            if !a.graph.image.is_none() { v.image("plot", ui.Size { w: 280.0, h: 160.0 }, a.graph.image) }
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0) })
+            v.button_box("hit", "Adjust tone curve", .Fill, .Fill, clear, .CurveReset)
+            v.on_input { move ev =>
+                let node = std.f32.round(std.f32.clamp((ev.x - 8.0) / 66.0, 0.0, 4.0)).to_u64()
+                let y = std.f32.round(std.f32.clamp((152.0 - ev.y) / 1.44, 0.0, 100.0))
+                match ev.kind {
+                    .Down { button: .Left, clicks } => .Send(.CurvePoint { node, value: if clicks >= 2 { STRAIGHT[node] } else { y }, first: true })
+                    .Move if held < 5 => .Send(.CurvePoint { node: held, value: y, first: false })
+                    .Up { .. } | .Cancel => if held < 5 { .Send(.Drop) } else { .Take }
+                    _ => .Pass
+                }
+            }
+        }
+        let line = e.curves.line[channel]
+        words(mut v, "points", "Output    ${curve_text(line).replace(",", "   ")}", 11.0, ui.FACE_TABULAR_MONO, SOFT)
+    }
+}

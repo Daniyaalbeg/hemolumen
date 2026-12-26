@@ -1,0 +1,102 @@
+namespace hemolumen
+
+priv const PAGE: u64 = 6
+
+
+priv struct Contact {
+    open: bool = false
+    films: bool = false
+    save: bool = false
+    page: u64 = 0
+    total: u64 = 0
+    serial: u64 = 0
+    failed: bool = false
+    entries: Vec<Sample> = []
+    pics: Vec<Pic> = []
+    images: Vec<ui.ImageId> = []
+}
+
+priv fn show_contact(mut a: App, films: bool, page: u64) {
+    let use_films = films || a.styles.list.is_empty()
+    let entries = if use_films { film_samples(a.edit()) } else { recipe_samples(a.styles.list, a.edit(), a.styles.favorites) ?? [] }
+    if entries.len() <= page * PAGE { a.note = "No recipes to compare"; return }
+    let sheet = Contact { open: true, films: use_films, page, total: entries.len(), serial: a.styles.sheet.serial + 1 }
+    sheet.images = std.mem.replace(mut a.styles.sheet.images, [])
+    sheet.entries = entries.slice(page * PAGE, std.num.min((page + 1) * PAGE, entries.len()))
+    a.styles.sheet = move sheet
+    a.replan = true
+    a.fresh = true
+}
+
+priv fn show_samples(mut a: App, mut sh: ui.Window, move pics: Vec<Pic>) needs { ui.WindowHost } {
+    for i in 0..pics.len() {
+        let old = if i < a.styles.sheet.images.len() { a.styles.sheet.images[i] } else { ui.ImageId.none() }
+        let image = sh.replace_image(old, pics[i].px, pics[i].w, pics[i].h)
+        if i < a.styles.sheet.images.len() { a.styles.sheet.images[i] = image } else { a.styles.sheet.images.push(image) }
+    }
+    a.styles.sheet.pics = move pics
+    a.fresh = true
+}
+
+priv fn save_contact(mut a: App) needs { ui.desktop.Host, std.sys.Fs } {
+    a.styles.sheet.save = false
+    if a.styles.sheet.pics.is_empty() { return }
+    try {
+        let file = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save contact sheet"), default_name: .Some("Recipes-${a.styles.sheet.page + 1}.jpg"), allowed_extensions: ["jpg", "jpeg"] })?
+        if file is .Some(path) {
+            let p = sheet(a.styles.sheet.pics, 3, 640, a.styles.sheet.page * PAGE + 1)
+            let jpg = image.jpeg_encode(image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: move p.px }, 93)?
+            std.sys.Fs.write_atomic(path, jpg)?
+            a.note = "Contact sheet saved"
+        }
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } |
+        std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => a.note = "Couldn't save the sheet"
+    }
+    a.fresh = true
+}
+
+priv fn contact_view(a: App, mut v: ui.View<Msg>) {
+    let s = a.styles.sheet
+    let pages = (s.total + PAGE - 1) / PAGE
+    let top = v.style(ui.Style { bg: tone(SIDEBAR), pad: ui.Insets { left: BAR_LEFT, right: 12.0, top: 0.0, bottom: 0.0 } })
+    v.row("contact-bar", ui.Box { w: .Fill, h: .Fixed(BAR), align: .Center, gap: 6.0, style: top }) { mut v =>
+        words(mut v, "title", "Contact sheet", 13.0, ui.FACE_SEMIBOLD, INK)
+        if !a.styles.list.is_empty() { chip(mut v, "saved", if a.styles.favorites { "Favourites" } else { "Recipes" }, !s.films, .Recipes(.Sheet)) }
+        chip(mut v, "films", "Film looks", s.films, .Recipes(.Films))
+        v.space()
+        if s.page > 0 { tool(mut v, "back", "‹ Prev", false, .Recipes(.Page(s.page - 1))) }
+        words(mut v, "count", "${s.page + 1} / $pages", 12.0, ui.FACE_REGULAR, SOFT)
+        if s.page + 1 < pages { tool(mut v, "next", "Next ›", false, .Recipes(.Page(s.page + 1))) }
+        if !s.pics.is_empty() { chip(mut v, "save", "Save page", false, .Recipes(.SaveSheet)) }
+        chip(mut v, "done", "Done", true, .Recipes(.Choose(std.u64.MAX)))
+    }
+    let cols = std.num.min(3, s.entries.len())
+    let rows = (s.entries.len() + cols - 1) / cols
+    let w = (a.w - 48.0) / cols.to_f32()
+    let h = (a.h - BAR - 88.0) / rows.to_f32()
+    v.col("contact", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, gap: 12.0 }) { mut v =>
+        if s.pics.is_empty() {
+            words(mut v, "progress", if s.failed { "Could not develop this photo or load a recipe LUT." } else { "Developing previews…" }, 14.0, ui.FACE_MEDIUM, SOFT)
+            return
+        }
+        for row in 0..rows {
+            v.row_ix(row, ui.Box { w: .Fill, h: .Fixed(h), justify: .Center, gap: 12.0 }) { mut v =>
+                for k in row * cols..std.num.min(s.entries.len(), (row + 1) * cols) {
+                    let p = s.pics[k]
+                    let scale = std.f32.min(w / p.w.to_f32(), (h - 32.0) / p.h.to_f32())
+                    let title = "${s.page * PAGE + k + 1}    ${shortened(s.entries[k].name, 34)}"
+                    v.stack_at("sample", k, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                        v.col("cell", ui.Box { w: .Fill, h: .Fill, gap: 9.0, align: .Center, justify: .Center }) { mut v =>
+                            v.image("photo", ui.Size { w: p.w.to_f32() * scale, h: p.h.to_f32() * scale }, s.images[k])
+                            words(mut v, "caption", title, 12.5, ui.FACE_MEDIUM, INK)
+                        }
+                        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.from_rgb(0xffffff, 0.055)), radius: 5.0, font: ui.Font.sized(0.0, 0) })
+                        v.button_box("apply", title, .Fill, .Fill, st, .Recipes(.Choose(k)))
+                    }
+                }
+            }
+        }
+        words(mut v, "tip", if a.note.ends_with("sheet saved") || a.note.ends_with("save the sheet") { a.note.clone() } else { "Click a preview to apply it. Escape leaves your grade unchanged." }, 12.0, ui.FACE_REGULAR, SOFT)
+    }
+}

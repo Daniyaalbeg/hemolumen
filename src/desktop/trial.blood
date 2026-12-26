@@ -1,0 +1,454 @@
+namespace hemolumen
+
+// Uses the app the way a person does: real pointer and key events, sent to a hidden window, with a
+// check after each. Run with `hemolumen --try FOLDER OUTPUT-FOLDER`, twice to check that edits persist.
+
+pub struct Trial {
+    pub to: str = ""
+    pub over: bool = false
+    pub failed: u64 = 0
+    step: u64 = 0
+    wait: u64 = 0
+    since: u64 = 0
+    kept: f32 = 0.0
+    pub export_to: Option<u64> = .None
+    /// Something to do as a command from outside would.
+    pub command: Option<Ask> = .None
+    /// Compare the screen with what `render` makes, and how far apart they turned out.
+    pub compare: bool = false
+    pub apart: u64 = 999
+    /// The two folders `--try FOLDER OUTPUT/swap` goes back and forth between, and the next to open.
+    pair: Vec<str> = []
+    pub reopen: Option<str> = .None
+    ids: Map<str, u64> = Map.new()
+    seen: u64 = 0
+    wrong: u64 = 0
+}
+
+/// How many photos have been identified, and how many of those as some other photo.
+priv fn Trial.mixed_up(mut t: Trial, a: App) -> (u64, u64) needs { std.sys.Fs, LibRaw } {
+    let known: u64 = 0
+    let wrong: u64 = 0
+    for p in a.photos {
+        if !p.sure { continue }
+        known += 1
+        let id = t.ids.lookup_str(p.path) ?? 0
+        if id == 0 { id = (read_card(p.path) ?? Card {}).id; t.ids.insert(p.path.clone(), id) }
+        if id != p.work.id { wrong += 1 }
+    }
+    (known, wrong)
+}
+
+/// Switch folders over and over while the last one is still loading. Whatever was half done must
+/// never end up on a photo of the next folder.
+pub fn Trial.swap(mut t: Trial, a: App, start: str) needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs, LibRaw } {
+    let now = std.perf.now_ns()
+    if t.since == 0 {
+        t.since = now
+        let up = std.path.parent(start) ?? ""
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(up) ?? [] { if e.kind is .Dir { names.push(std.path.join(up, e.name)) } }
+        names.sort()
+        for n in names { if n >= start && t.pair.len() < 2 { t.pair.push(n.clone()) } }
+    }
+    if now - t.since > 60000000000 || t.pair.len() < 2 { t.check("switching folders finished in time", false); t.over = true; return }
+    // Leave at a different moment each time, from nearly at once to nearly done.
+    t.wait += 1
+    if t.step < SWAPS { if a.photos.is_empty() || t.wait < 1 + t.step * 7 % 23 { return } }
+    else if a.scanning || !grid_ready(a) { return }
+    let (known, wrong) = t.mixed_up(a)
+    t.seen += known
+    t.wrong += wrong
+    if t.step < SWAPS {
+        t.step += 1
+        t.wait = 0
+        t.reopen = .Some(t.pair[t.step % 2].clone())
+        return
+    }
+    t.check("switching folders $SWAPS times never mixes photos up (${t.wrong} of ${t.seen} wrong)", t.seen > 100 && t.wrong == 0)
+    t.over = true
+}
+priv const SWAPS: u64 = 60
+
+priv const KEY: u32 = 7
+/// Where the crop panel's shapes and its slider are in a 1440 by 900 window.
+priv const SHAPES_Y: f32 = 283.0
+priv const LEVEL_Y: f32 = 438.0
+/// And, with the edit panel scrolled to its end, the lens buttons and the noise slider.
+priv const LENS_Y: f32 = 746.0
+priv const NOISE_Y: f32 = 613.0
+
+/// A corner or side of the crop frame, in window points. -1, 0 and 1 are the near side, middle and far side.
+priv fn corner(a: App, x: f32, y: f32) -> (f32, f32) {
+    let (l, t, w, h) = a.frame()
+    ((a.w - PANEL) * 0.5 + l + w * (x + 1.0) * 0.5, BAR + (a.h - BAR - STRIP) * 0.5 + t + h * (y + 1.0) * 0.5)
+}
+priv const RIGHT_KEY: i32 = 63235
+priv const LEFT_KEY: i32 = 63234
+
+priv fn at16(x: f32) -> i32 { (x * 16.0).to_i32() }
+priv fn press(sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } {
+    let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(x), at16(y))
+    let _ = sh.post_event(ui.engine.EV_DOWN, 0, at16(x), at16(y))
+}
+priv fn lift(sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } { let _ = sh.post_event(ui.engine.EV_UP, 0, at16(x), at16(y)) }
+priv fn click(sh: ui.Window, x: f32, y: f32) needs { ui.WindowHost } { press(sh, x, y); lift(sh, x, y) }
+priv fn key(sh: ui.Window, code: i32, mods: u32) needs { ui.WindowHost } { let _ = sh.post_event(KEY, mods, code, 0) }
+
+priv fn Trial.check(mut t: Trial, what: str, ok: bool) needs { std.sys.Stdio } {
+    if !ok { t.failed += 1 }
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what")
+}
+
+/// Do the next thing once the last has had time to land.
+pub fn Trial.next(mut t: Trial, a: App, e: Eye, sh: ui.Window) needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs } {
+    let now = std.perf.now_ns()
+    if t.since == 0 { t.since = now }
+    if now - t.since > 20000000000 { t.check("step ${t.step} finished in time", false); t.over = true; return }
+    t.wait += 1
+    let ed = a.edit()
+    let raw = e.grade == 3
+    // Started with a single file rather than a folder.
+    if t.step == 0 && a.mode is .Photo && !a.scanning {
+        t.check("opening one file shows it, among ${a.photos.len()} in its folder (${a.photos[a.shown[a.at]].name})", a.at > 0 && a.land_on == "")
+        t.over = true
+        return
+    }
+    let ready = match t.step {
+        0 => !a.scanning && a.photos.len() > 0 && grid_ready(a)
+        2 | 3 | 4 | 14 | 21 | 29 | 32 | 43 | 44 | 45 => raw && t.wait > 4
+        22 | 30 => a.framing && t.wait > 4
+        33 => a.zoomed && a.sharp && e.full.photo == a.shown[a.at] && t.wait > 4
+        37 => raw && e.half.lens is .Never && t.wait > 4
+        38 => raw && e.half.lens is .Always && t.wait > 4
+        39 => raw && e.half.lens is .Camera && t.wait > 4
+        16 | 35 => a.exporting == 0 && t.wait > 4
+        _ => t.wait > 6
+    }
+    if !ready { return }
+    match t.step {
+        0 => {
+            if a.photos[2].work.flag is .Pick {
+                // Second run: what the first one did should be back.
+                t.check("the film look survived a restart", a.photos[2].work.edit.look == 4)
+                t.check("the rotation survived a restart", a.photos[2].work.edit.turns == 1)
+                let framed: u64 = 0
+                for p in a.photos { if !p.work.edit.crop.whole() && p.work.edit.crop.angle != 0.0 { framed += 1 } }
+                t.check("the crop survived a restart", framed == 1)
+                t.over = true
+                return
+            }
+            click(sh, 530.0, 125.0)
+            click(sh, 530.0, 125.0)
+        }
+        1 => { t.check("double-click opens a photo", a.mode is .Photo && a.at == 2); key(sh, RIGHT_KEY, 0) }
+        2 => { t.check("right arrow goes on one", a.at == 3); key(sh, LEFT_KEY, 0) }
+        3 => { t.check("left arrow goes back one", a.at == 2) }
+        4 => { press(sh, 1284.0, 630.0); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1330.0), at16(630.0)) }
+        5 => { t.check("dragging the exposure slider brightens (${shown_value(0, ed.exposure)})", ed.exposure > 1.0 && ed.exposure < 2.4); t.kept = ed.exposure; lift(sh, 1330.0, 630.0); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1200.0), at16(630.0)) }
+        6 => { t.check("letting go leaves it there", ed.exposure == t.kept && a.drag is .None); click(sh, 1330.0, 630.0); click(sh, 1330.0, 630.0) }
+        7 => { t.check("double-clicking a slider resets it", ed.exposure == 0.0); click(sh, 1177.0, 363.0) }
+        8 => { t.check("clicking a film look applies it (${LOOK_NAMES[ed.look]})", ed.look == 4); key(sh, 122, 1) }
+        9 => { t.check("undo takes it off", ed.look == 0); key(sh, 122, 3) }
+        10 => { t.check("redo puts it back", ed.look == 4); key(sh, 112, 0) }
+        11 => { t.check("P picks the photo", a.photos[a.shown[a.at]].work.flag is .Pick); click(sh, 1321.0, 24.0) }
+        12 => { t.check("Picks shows only picks", a.shown.len() == 1); click(sh, 1270.0, 24.0) }
+        13 => { t.check("All shows everything, on the same photo", a.shown.len() == a.photos.len() && a.at == 2); t.kept = a.image_w / a.image_h; key(sh, 114, 0) }
+        14 => { t.check("R turns the photo upright", ed.turns == 1 && std.f32.abs(a.image_w / a.image_h * t.kept - 1.0) < 0.01); let _ = sh.screenshot("${t.to}/4-turned.png") }
+        15 => t.export_to = .Some(a.shown[a.at])
+        16 => {
+            let name = a.photos[a.shown[a.at]].name
+            let out = std.path.join(t.to, "${name[0..name.len() - 4]}.jpg")
+            let img = try { Option<image.Image>.Some(image.decode(std.sys.Fs.read(out)?, image.Caps { max_pixels: 80000000 })?) } catch { std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+            t.check("export writes a full-size, turned JPEG${if img is .Some(j) { " (${j.w}x${j.h})" } else { "" }}", img is .Some(j) && j.h > j.w && j.h > 5000)
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1284.0), at16(600.0))
+            let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-1900.0))
+        }
+        17 => ()
+        18 => { let _ = sh.screenshot("${t.to}/5-panel.png"); key(sh, 27, 0) }
+        19 => { t.check("Escape goes back to the library", a.mode is .Grid); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(700.0), at16(500.0)); let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-3000.0)) }
+        20 => { t.check("scrolling moves the library", a.top > 1000.0); key(sh, 101, 0) }
+        // Cropping, on whichever photo is current.
+        21 => { t.export_to = .None; key(sh, 99, 0) }
+        22 => {
+            t.check("C opens the crop tool with the whole photo framed", a.cropping && a.framing && ed.crop.whole())
+            let _ = sh.screenshot("${t.to}/6-crop.png")
+            let (x, y) = corner(a, 1.0, 1.0)
+            press(sh, x - 2.0, y - 2.0)
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(x - 202.0), at16(y - 42.0))
+        }
+        23 => {
+            let c = ed.crop
+            t.check("dragging a corner crops, keeps the shape and leaves the opposite corner (${c.w}, ${c.h})", !c.whole() && std.f32.abs(c.w - c.h) < 0.002 && std.f32.abs(c.x - c.w * 0.5) < 0.002 && std.f32.abs(c.y - c.h * 0.5) < 0.002)
+            t.kept = c.w
+            lift(sh, 10.0, 10.0)
+            press(sh, 564.0, 402.0)
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(604.0), at16(422.0))
+        }
+        24 => {
+            let c = ed.crop
+            t.check("dragging inside moves the frame without resizing it", std.f32.abs(c.w - t.kept) < 0.001 && c.x > c.w * 0.5 + 0.01)
+            lift(sh, 604.0, 422.0)
+        }
+        25 => { t.check("letting go lets go", a.grip is .None); let _ = sh.screenshot("${t.to}/7-frame.png"); click(sh, 1297.0, SHAPES_Y) }
+        26 => { t.check("the Square button makes it square", ed.crop.w * a.shape / ed.crop.h > 0.996 && ed.crop.w * a.shape / ed.crop.h < 1.004); press(sh, 1284.0, LEVEL_Y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1331.0), at16(LEVEL_Y)) }
+        27 => {
+            t.check("the Straighten slider turns the photo (${ed.crop.angle}) and stays over it", ed.crop.angle > 4.0 && ed.crop.angle < 10.0 && ed.crop.fits(a.shape))
+            let _ = sh.screenshot("${t.to}/8-lean.png")
+            lift(sh, 1331.0, LEVEL_Y)
+        }
+        28 => key(sh, 13, 0)
+        29 => { t.check("Return finishes, and the photo on screen is square", !a.cropping && std.f32.abs(a.image_w / a.image_h - 1.0) < 0.01); t.kept = ed.crop.angle; key(sh, 99, 0) }
+        30 => { t.check("opening it again shows the same frame", a.framing && a.ratio is .Square && ed.crop.angle == t.kept); let (x, y) = corner(a, -1.0, 0.0); press(sh, x, y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(x + 90.0), at16(y)) }
+        31 => { lift(sh, 5.0, 5.0); key(sh, 27, 0) }
+        32 => { t.check("Escape puts the frame back", !a.cropping && ed.crop.angle == t.kept); key(sh, 122, 0) }
+        33 => { t.check("Z zooms into the cropped photo", a.zoomed && e.full.photo == a.shown[a.at] && a.full_w < e.full.scene.w.to_f32() / a.scale * 0.9); let _ = sh.screenshot("${t.to}/9-zoom.png"); key(sh, 122, 0) }
+        34 => t.export_to = .Some(a.shown[a.at])
+        35 => {
+            let name = a.photos[a.shown[a.at]].name
+            let out = std.path.join(t.to, "${name[0..name.len() - 4]}-2.jpg")
+            let img = try { Option<image.Image>.Some(image.decode(std.sys.Fs.read(out)?, image.Caps { max_pixels: 80000000 })?) } catch { std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+            let (w, h) = ed.crop.size(e.full.scene.w, e.full.scene.h)
+            t.check("the exported JPEG is the cropped size, ${w}x${h}", img is .Some(j) && j.w.to_u64() == w && j.h.to_u64() == h)
+            // The zoom hint is back, so the panel is longer again, and may not be at its end.
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1290.0), at16(500.0))
+            let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-1900.0))
+        }
+        36 => click(sh, 1280.0, LENS_Y)
+        37 => { t.check("Off shows the photo as the lens drew it", ed.lens is .Never && a.shot.lens_data == ""); click(sh, 1234.0, LENS_Y) }
+        38 => { t.check("Full corrects everything the file knows about (${a.shot.lens_data})", ed.lens is .Always && a.shot.lens_data != ""); click(sh, 1176.0, LENS_Y) }
+        39 => { t.check("As shot goes back to what the camera did", ed.lens is .Camera && a.shot.lens_data != ""); press(sh, 1350.0, NOISE_Y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1360.0), at16(NOISE_Y)) }
+        40 => { t.check("the Noise slider moves (${ed.noise}), and the picture follows", ed.noise > 55.0 && e.detail.quiet_for is .Some(c) && c.light == ed.noise); lift(sh, 1360.0, NOISE_Y); let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1100.0), at16(NOISE_Y)) }
+        41 => { click(sh, 1350.0, NOISE_Y); click(sh, 1350.0, NOISE_Y) }
+        42 => {
+            t.check("double-clicking puts it back", ed.noise == PARAMS[44].usual)
+            let p = a.photos[a.shown[a.at]].path.clone()
+            t.command = .Some(Ask { act: "change", photos: [Target { path: p.clone(), real: move p, id: a.photos[a.shown[a.at]].work.id }], set: ["look=mono"], label: "a try" })
+            t.kept = ed.look.to_f32()
+        }
+        43 => {
+            t.check("a command from outside changes the photo on screen (colour ${most_colour(e.out)})", ed.look == 12 && most_colour(e.out) <= 8)
+            let _ = sh.screenshot("${t.to}/10-command.png")
+            key(sh, 122, 1)
+        }
+        44 => { t.check("and Command-Z takes it back (colour ${most_colour(e.out)})", ed.look.to_f32() == t.kept && most_colour(e.out) > 30); t.compare = true }
+        45 => t.check("`render` makes the very pixels on screen (${e.plain.w}x${e.plain.h}, ${t.apart} apart)", t.apart == 0)
+        _ => { t.over = true }
+    }
+    t.step += 1
+    t.wait = 0
+    t.since = now
+}
+
+/// The most that any part of the picture on screen differs from the one a command would make.
+pub fn screen_apart(a: App, e: Eye) -> u64 needs { Metal, std.sys.Fs, std.sys.Env, LibRaw, std.tasks.Tasks } {
+    let .Some(i) = a.current() else { return 999 }
+    let s = try { still(a.photos[i].path, a.edit(), std.num.max(e.plain.w, e.plain.h), .All, .Blood)? } catch { std.sys.IoError { .. } | Unreadable { .. } => return 999 }
+    if s.pic.w != e.plain.w || s.pic.h != e.plain.h || s.pic.px.len() != e.out.len() { return 998 }
+    let most: u64 = 0
+    for k in 0..e.out.len() { most = std.num.max(most, (std.num.max(e.out[k], s.pic.px[k]) - std.num.min(e.out[k], s.pic.px[k])).to_u64()) }
+    most
+}
+
+/// The strongest colour in a picture: the most that red and blue are apart.
+priv fn most_colour(px: [u8]) -> u64 {
+    let most: u64 = 0
+    for i in 0..px.len() / 4 { most = std.num.max(most, (std.num.max(px[i * 4], px[i * 4 + 2]) - std.num.min(px[i * 4], px[i * 4 + 2])).to_u64()) }
+    most
+}
+
+
+/// Library checks with a folder of at least four RAWs and a temporary HEMOLUMEN_HOME.
+/// Point the same test at the absent folder after moving it aside to exercise offline browsing.
+pub fn Trial.library(mut t: Trial, mut a: App, e: Eye, sh: ui.Window) needs { ui.WindowHost, std.sys.Stdio, std.sys.Fs } {
+    let now = std.perf.now_ns()
+    if t.since == 0 { t.since = now }
+    if now - t.since > 30000000000 { t.check("library step ${t.step} finished in time", false); t.over = true; return }
+    t.wait += 1
+    if a.scanning || a.lib.pending > 0 || t.wait < 8 { return }
+    if a.photos.len() < 4 { t.check("at least four photos", false); t.over = true; return }
+    if a.photos[0].offline {
+        if t.step != 2 && !grid_ready(a) { return }
+        match t.step {
+            0 => {
+                t.check("ratings and collection survived going offline", a.lib.data.photos[1].stars == 4 && a.lib.data.photos[1].albums.contains("Shortlist"))
+                t.check("the library loads cached thumbnails offline", a.thumbs.len() >= 4 && !a.photos[0].broken)
+                let _ = sh.screenshot("${t.to}/offline.png")
+                library_action(mut a, .Source(std.u64.MAX))
+            }
+            1 => {
+                t.check("All photos can load offline thumbnails", a.lib.all && a.thumbs.len() >= 4 && !a.photos[0].broken)
+                library_action(mut a, .Pair)
+            }
+            2 => {
+                if a.lib.pair[0].is_none() || a.lib.pair[1].is_none() { return }
+                t.check("two cached previews can be compared offline", a.lib.reference != a.current() && a.lib.pair[0] != a.lib.pair[1])
+                library_action(mut a, .Source(0))
+            }
+            _ => {
+                t.check("the folder returns to its last photo", !a.lib.all && a.current() == .Some(1))
+                t.over = true
+            }
+        }
+        t.step += 1
+        t.wait = 0
+        t.since = now
+        return
+    }
+    match t.step {
+        0 => {
+            if !grid_ready(a) { return }
+            let first = a.lib.data.photos[a.photos[0].slot]
+            if raw_suffix(a.photos[0].name) && first.camera == "" {
+                t.check("headerless RAW has a thumbnail and a matching index entry", !a.photos[0].broken && a.thumbs.lookup(0) is .Some(_) && first.id != 0 && first.id == a.photos[0].work.id)
+            } else { t.check("index found camera models", first.camera != "") }
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(330.0), at16(157.0))
+            let _ = sh.post_event(ui.engine.EV_DOWN, 1, at16(330.0), at16(157.0))
+            let _ = sh.post_event(ui.engine.EV_UP, 1, at16(330.0), at16(157.0))
+        }
+        1 => {
+            t.check("Command-click adds a second photo (${a.lib.selected.len()})", a.lib.selected.len() == 2)
+            key(sh, 52, 0)
+        }
+        2 => {
+            t.check("4 rates the selection", a.lib.data.photos[1].stars == 4 && a.lib.data.photos[0].stars == 4)
+            click(sh, BAR_LEFT + 90.0, 24.0)
+        }
+        3 => {
+            t.check("Folders opens the sidebar", a.lib.sidebar)
+            library_action(mut a, .Name("Shortlist"))
+            library_action(mut a, .Create)
+            a.fresh = true
+        }
+        4 => {
+            let _ = sh.screenshot("${t.to}/folders.png")
+            t.check("a collection includes the selection", a.lib.data.photos[1].albums.contains("Shortlist"))
+            key(sh, 98, 0)
+        }
+        5 => {
+            if a.lib.reference is .Some(_) && (a.lib.pair[0].is_none() || a.lib.pair[1].is_none()) { return }
+            if t.kept < 4.0 { t.kept += 1.0; return }
+            t.check("compare shows two different previews", a.lib.reference == .Some(0) && a.current() == .Some(1) && a.lib.pair[0] != a.lib.pair[1])
+            let _ = sh.screenshot("${t.to}/pair.png")
+            key(sh, RIGHT_KEY, 0)
+        }
+        6 => {
+            t.check("the reference stays while the candidate moves", a.lib.reference == .Some(0) && a.current() == .Some(2))
+            key(sh, 27, 0)
+        }
+        7 => {
+            click(sh, 510.0, 73.0)
+            for c in "iso".chars() { key(sh, c.to_i32(), 0) }
+        }
+        8 => {
+            t.check("typing in Search updates the query (${a.lib.query})", a.lib.query == "iso")
+            clear_filters(mut a)
+            library_action(mut a, .Prepare)
+            a.fresh = true
+        }
+        9 => {
+            if a.lib.caching > 0 { return }
+            t.check("all requested previews were saved", a.lib.misses == 0 && a.note == "Previews ready offline")
+            unselect(mut a)
+            go(mut a, 0)
+            see(mut a, .Photo)
+            a.fresh = true
+        }
+        10 => {
+            if e.grade != 3 { return }
+            let _ = std.sys.Fs.write_atomic("${t.to}/swap.cube", SWAP_CUBE) ?? ()
+            try { import_cube(mut a, "${t.to}/swap.cube")? } catch { std.sys.IoError { .. } | Unreadable { .. } => t.check("import a .cube", false) }
+            let edit = a.edit()
+            edit.bloom = 52.0
+            edit.halation = 64.0
+            edit.grain = 15.0
+            edit.grain_size = 2.4
+            edit.curves.line[0] = [4.0, 22.0, 49.0, 79.0, 97.0]
+            apply_style(mut a, edit)
+            a.styles.show = true
+            a.styles.name = "Swapped"
+            keep_style(mut a)
+            a.fresh = true
+        }
+        11 => {
+            let _ = sh.screenshot("${t.to}/presets.png")
+            t.check("the preset and LUT were added", a.styles.list.len() >= 2 && a.edit().lut != 0)
+            t.compare = true
+        }
+        12 => {
+            t.check("LUT, curve and effects on screen match render (${t.apart} apart)", t.apart == 0)
+            click(sh, 1155.0, 457.0)
+        }
+        13 => {
+            t.check("clicking the star sets a favourite", a.styles.list.len() == 2 && a.styles.list[1].favorite)
+            click(sh, 1197.0, 390.0)
+        }
+        14 => {
+            if a.styles.sheet.open && !a.styles.sheet.failed && a.styles.sheet.pics.is_empty() { return }
+            if t.kept < 8.0 { t.kept += 1.0; return }
+            t.check("contact sheet develops the current grade and both recipes", a.styles.sheet.pics.len() == 3)
+            let _ = sh.screenshot("${t.to}/recipes.png")
+            click(sh, 303.0, 24.0)
+        }
+        15 => {
+            if a.styles.sheet.open && !a.styles.sheet.failed && a.styles.sheet.pics.is_empty() { return }
+            if t.kept < 12.0 { t.kept += 1.0; return }
+            t.check("film comparison uses six developed samples per page", a.styles.sheet.pics.len() == 6)
+            let _ = sh.screenshot("${t.to}/films.png")
+            click(sh, 724.0, 631.0)
+        }
+        16 => {
+            t.check("selecting a film on the sheet applies it", !a.styles.sheet.open && a.edit().look == 4 && a.edit().lut == 0)
+            recipe_action(mut a, .Apply)
+            finish_batch(mut a)
+            t.check("a shoot takes the grade", a.styles.batch.len() == a.shown.len() - 1 && a.photos[1].work.edit.look == 4)
+            recipe_action(mut a, .Undo)
+            t.check("undoing the shoot keeps the source", a.photos[1].work.edit.look == 0 && a.edit().look == 4)
+            a.styles.show = false
+            a.fresh = true
+        }
+        17 => {
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1284.0), at16(600.0))
+            let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, at16(-680.0))
+        }
+        18 => {
+            let _ = sh.screenshot("${t.to}/curves.png")
+            click(sh, 1206.0, 277.0)
+        }
+        19 => {
+            t.check("the red curve tab opens", a.graph.channel == 1)
+            press(sh, 1284.0, 374.0)
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, at16(1298.0), at16(342.0))
+        }
+        20 => {
+            t.check("dragging a curve raises its midtones", a.edit().curves.line[1][2] > 60.0 && a.edit().curves.line[0][2] == 49.0)
+            lift(sh, 1298.0, 342.0)
+        }
+        21 => {
+            t.check("the curve releases the pointer", a.drag is .None)
+            key(sh, 122, 1)
+        }
+        22 => {
+            t.check("one undo restores the full curve gesture", a.edit().curves.line[1] == STRAIGHT && a.edit().curves.line[0][2] == 49.0)
+            see(mut a, .Grid)
+            a.fresh = true
+        }
+        23 => {
+            if !grid_ready(a) || e.grade == 0 && a.thumbs.len() == 0 { return }
+            go(mut a, 1)
+            library_action(mut a, .Prepare)
+            a.fresh = true
+        }
+        24 => {
+            if a.lib.caching > 0 { return }
+            t.check("the edited preview is saved for offline comparison", a.lib.misses == 0 && a.note == "Previews ready offline")
+        }
+        _ => { t.over = true }
+    }
+    t.step += 1
+    t.wait = 0
+    t.since = now
+}
+
+// Red and blue swapped in a 2x2x2 3D LUT.
+priv const SWAP_CUBE: str = "TITLE \"swap\"\n# red first\nLUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n"

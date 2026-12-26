@@ -1,0 +1,6 @@
+namespace hemolumen
+
+/// All buffer lifetimes end at return. Zero means the caller must run the CPU path.
+pub shareable extern service Metal {
+    fn grade(src: [f16], w: u64, h: u64, params: [f32], tone: [f32], cube: [f32], mut out: [u8]) -> i32 = "lm_grade"
+}

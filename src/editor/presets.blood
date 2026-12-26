@@ -1,0 +1,171 @@
+namespace hemolumen
+
+pub struct Styles {
+    list: Vec<SavedStyle> = []
+    name: str = ""
+    show: bool = false
+    choose: bool = false
+    share: Option<u64> = .None
+    favorites: bool = false
+    apply: Option<BatchRequest> = .None
+    batch: Vec<PreviousGrade> = []
+    batch_undo: bool = false
+    sheet: Contact = Contact {}
+    dirty: bool = false
+    writable: bool = true
+    active: u64 = 0
+    table: Lut = Lut {}
+    home: str = ""
+}
+
+priv fn load_styles(mut a: App, home: str) needs { std.sys.Fs } {
+    a.styles.home = home.clone()
+    try { a.styles.list = saved_styles(home)? }
+    catch { Refusal { .. } => { a.styles.writable = false; a.note = "Couldn't read your presets" } }
+}
+
+priv fn import_cube(mut a: App, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let st = std.sys.Fs.stat(path)?
+    if !lower_text(path).ends_with(".cube") || !(st.kind is .File) || st.len > 24000000 { fail Unreadable {} }
+    let .Some(lut) = parse_cube(std.sys.Fs.read_text(path) ?? "") else { fail Unreadable {} }
+    let bytes = lut.binary()
+    let id = std.hash.xxh64(bytes, 17)
+    std.sys.Fs.write_atomic(lut_file(a.styles.home, id), bytes)?
+    let name = std.path.file_name(path) ?? "Custom.cube"
+    name = name.replace("\n", " ").replace("\r", " ")
+    let found = false
+    for item in a.styles.list { if item.lut == id { found = true } }
+    if !found {
+        name = unused_name(a.styles.list, name)
+        a.styles.list.push(SavedStyle { name: move name, lut: id })
+        a.styles.dirty = true
+    }
+    a.styles.favorites = false
+    a.styles.active = id
+    a.styles.table = move lut
+    let e = Edit { look: 0, lut: id, strength: 100.0, ..a.edit() }
+    apply_style(mut a, e)
+}
+
+priv fn style_io(mut a: App) needs { std.sys.Fs, ui.desktop.Host } {
+    finish_batch(mut a)
+    if a.styles.share is .Some(k) {
+        a.styles.share = .None
+        if k < a.styles.list.len() {
+            let name = a.styles.list[k].name.replace("/", "-").replace(":", "-")
+            try {
+                let out = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Share recipe"), prompt: .Some("Save"), default_name: .Some("$name.hrecipe"), allowed_extensions: ["hrecipe"] })?
+                if out is .Some(path) {
+                    share_recipe(a.styles.home, a.styles.list[k], path)?
+                    a.note = "Recipe exported"
+                }
+            } catch {
+                Unreadable { .. } => a.note = "Recipe or its LUT is missing"
+                std.sys.IoError { .. } => a.note = "Could not save recipe"
+                ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Unsupported | ui.desktop.Error.Failed { .. } => a.note = "Could not show Save dialog"
+            }
+            a.fresh = true
+        }
+    }
+    if a.styles.choose {
+        a.styles.choose = false
+        if !a.styles.writable { a.note = "Recipes are read-only"; a.fresh = true; return }
+        let picked = ask_where(mut a, ui.desktop.OpenFileOptions { title: .Some("Import a .cube LUT or .hrecipe"), prompt: .Some("Import"), can_choose_files: true, can_choose_directories: false })
+        if picked is .Some(p) && !p.is_empty() {
+            try {
+                if lower_text(p[0]).ends_with(".hrecipe") { import_recipe(mut a, p[0])? }
+                else { import_cube(mut a, p[0])? }
+            } catch {
+                Unreadable { .. } => a.note = "Choose a valid 3D .cube or .hrecipe"
+                std.sys.IoError { .. } => a.note = "Couldn't read or save the recipe"
+            }
+            a.fresh = true
+        }
+    }
+    if a.styles.dirty {
+        if a.styles.writable {
+            try { std.sys.Fs.write_atomic(std.path.join(a.styles.home, "presets.json"), std.json.encode(a.styles.list))? }
+            catch { std.sys.IoError { .. } => a.note = "Couldn't save presets" }
+        } else { a.note = "Presets are read-only" }
+        a.styles.dirty = false
+        a.fresh = true
+    }
+    let id = a.edit().lut
+    if a.mode is .Photo && id != a.styles.active {
+        a.styles.table = load_lut(a.styles.home, id) ?? Lut {}
+        a.styles.active = id
+        if id != 0 && a.styles.table.edge == 0 { a.note = "Missing LUT · import the original .cube again"; a.fresh = true }
+    }
+}
+
+priv fn apply_style(mut a: App, e: Edit) {
+    let current = a.edit()
+    let next = Edit { turns: current.turns, crop: current.crop, ..e }
+    if current == next { return }
+    checkpoint(mut a)
+    change(mut a, next)
+    a.replan = true
+}
+
+priv fn keep_style(mut a: App) {
+    let name = a.styles.name.trim()
+    if !a.styles.writable { a.note = "Recipes are read-only"; return }
+    if name == "" { a.note = "Enter a recipe name"; return }
+    if name.len() > 200 { a.note = "Use a shorter name"; return }
+    for item in a.styles.list { if item.name == name { a.note = "That name is already in use"; return } }
+    a.styles.list.push(as_recipe(name, a.edit()))
+    a.styles.favorites = false
+    a.styles.name = ""
+    a.styles.dirty = true
+    a.note = "Recipe saved"
+}
+
+priv fn recall_style(mut a: App, k: u64) {
+    if k >= a.styles.list.len() { return }
+    let id = a.styles.list[k].lut
+    if id != 0 {
+        let e = Edit { look: 0, lut: id, strength: 100.0, ..a.edit() }
+        apply_style(mut a, e)
+    } else if read_line(a.styles.list[k].line) is .Some(p) { apply_style(mut a, p.1.edit) }
+}
+
+priv fn style_panel(a: App, mut v: ui.View<Msg>) {
+    section(mut v, "custom", "Recipes") { mut v =>
+        v.row("save", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+            let st = entry_style(mut v)
+            v.field("name", "Recipe name", a.styles.name, ui.FieldSpec { style: st, h: .Fixed(30.0) }) { move name => .PresetName(move name) }
+            tool(mut v, "save", "Save", true, .SavePreset)
+        }
+        v.row("import", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            tool(mut v, "load", "Import .cube or .hrecipe", false, .ImportLut)
+            if a.edit().lut != 0 { tool(mut v, "clear", "Remove LUT", false, .Look(0)) }
+        }
+        if a.edit().lut != 0 { slider(a, a.edit(), mut v, 10) }
+        v.row("compare", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            chip(mut v, "sheet", "Contact sheet", true, .Recipes(.Sheet))
+            tool(mut v, "favorites", if a.styles.favorites { "★ Favourites" } else { "☆ Favourites" }, a.styles.favorites, .Recipes(.Favorites))
+        }
+        let order = style_order(a.styles.list, a.styles.favorites)
+        if order.is_empty() { words(mut v, "empty", if a.styles.favorites { "Star a recipe to add it here." } else { "Saved grades and LUTs appear here." }, 11.5, ui.FACE_REGULAR, SOFT) }
+        for i in order {
+            let item = a.styles.list[i]
+            v.row_ix(i, ui.Box { w: .Fill, align: .Center, gap: 1.0 }) { mut v =>
+                let star = v.style(ui.Style { pad: ui.Insets.all(0.0), text_align: .Some(.Center), font: ui.Font.sized(16.0, ui.FACE_MEDIUM), color: tone(if item.favorite { 0xeec377 } else { SOFT }), bg: .Some(ui.Color.clear()) })
+                v.button_box("star", if item.favorite { "★" } else { "☆" }, .Fixed(22.0), .Fixed(28.0), star, .Recipes(.Star(i)))
+                let active = if item.lut != 0 { item.lut == a.edit().lut } else { (style_edit(item, a.edit()) ?? Edit {}) == a.edit() }
+                tool(mut v, "use", shortened(item.name, 19), active, .Preset(i))
+                v.space()
+                tool(mut v, "share", "Share", false, .Recipes(.Share(i)))
+                tool(mut v, "remove", "×", false, .ForgetStyle(i))
+            }
+        }
+    }
+    section(mut v, "batch", "Current grade") { mut v =>
+        let count = a.lib.selected.len()
+        let group = if count > 0 { "$count selected" } else { "all ${a.shown.len()} shown" }
+        chip(mut v, "apply", "Apply to $group", true, .Recipes(.Apply))
+        words(mut v, "hint", "Replaces grades. Keeps crops and rotations.", 11.0, ui.FACE_REGULAR, SOFT)
+        if !a.styles.batch.is_empty() { chip(mut v, "undo", "Undo batch", false, .Recipes(.Undo)) }
+    }
+    chip(mut v, "close", "Back to editing", false, .Presets)
+}

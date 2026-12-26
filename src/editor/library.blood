@@ -1,0 +1,372 @@
+namespace hemolumen
+
+pub struct Library {
+    data: Catalog = Catalog {}
+    paths: Map<str, u64> = Map.new()
+    dirty: bool = false
+    writable: bool = true
+    saved: u64 = 0
+    filtered: u64 = 0
+    pending: u64 = 0
+    cache: str = ""
+    all: bool = false
+    restore_edit: bool = false
+    selected: Set<u64> = Set.new()
+    anchor: u64 = 0
+    query: str = ""
+    field: u64 = 0
+    tokens: Vec<str> = []
+    minimum: u64 = 0
+    album: str = ""
+    name: str = ""
+    sidebar: bool = false
+    reference: Option<u64> = .None
+    pair: [ui.ImageId; 2] = [ui.ImageId.none(), ui.ImageId.none()]
+    sizes: [f32; 2] = [1.0, 1.0]
+    prepare: bool = false
+    batch: u64 = 0
+    caching: u64 = 0
+    misses: u64 = 0
+}
+
+priv fn Library.slot(mut l: Library, path: str) -> u64 {
+    if l.paths.lookup_str(path) is .Some(i) { return i }
+    let i = l.data.photos.len()
+    l.paths.insert(path.clone(), i)
+    l.data.photos.push(Record { path: path.clone() })
+    l.dirty = true
+    i
+}
+
+priv fn load_library(mut a: App, home: str) needs { std.sys.Fs } {
+    a.lib.cache = std.path.join(home, "previews-v1")
+    let _ = std.sys.Fs.make_dir_all(a.lib.cache) ?? ()
+    let file = std.path.join(home, "library.json")
+    if !(std.sys.Fs.exists(file) ?? false) { return }
+    try {
+        a.lib.data = std.json.decode_bytes<Catalog>(std.sys.Fs.read(file)?)?
+        for i in 0..a.lib.data.photos.len() { a.lib.paths.insert(a.lib.data.photos[i].path.clone(), i) }
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => {
+            a.lib.writable = false
+            a.note = "Could not read the library. Library changes won't be saved."
+        }
+    }
+}
+
+priv fn remember(mut a: App) {
+    if a.folder_path == "" && !a.lib.all || a.land_on != "" { return }
+    let .Some(i) = a.current() else { return }
+    let at = a.photos[i].path.clone()
+    let editing = a.mode is .Photo
+    if a.lib.all {
+        if a.lib.data.all_last != at { a.lib.data.all_last = move at; a.lib.dirty = true }
+    } else {
+        for k in 0..a.lib.data.sources.len() {
+            if a.lib.data.sources[k].path != a.folder_path { continue }
+            if a.lib.data.sources[k].last != at || a.lib.data.sources[k].editing != editing {
+                a.lib.data.sources[k].last = move at
+                a.lib.data.sources[k].editing = editing
+                a.lib.dirty = true
+            }
+            break
+        }
+    }
+}
+
+priv fn save_library(mut a: App, home: str) needs { std.sys.Fs } {
+    remember(mut a)
+    if !a.lib.dirty || !a.lib.writable { return }
+    a.lib.saved = std.perf.now_ns()
+    if write_catalog(home, a.lib.data) { a.lib.dirty = false }
+    else { a.note = "Couldn't save the library"; a.fresh = true }
+}
+
+priv fn remember_source(mut a: App, path: str, one: bool) {
+    a.lib.data.last = path.clone()
+    a.lib.dirty = true
+    a.lib.restore_edit = one
+    if a.lib.all { a.land_on = a.lib.data.all_last.clone(); return }
+    let source = Source { path: path.clone() }
+    for k in 0..a.lib.data.sources.len() {
+        if a.lib.data.sources[k].path == path {
+            source = a.lib.data.sources.remove(k) ?? Source { path: path.clone() }
+            if !one { a.land_on = source.last.clone(); a.lib.restore_edit = source.editing }
+            break
+        }
+    }
+    a.lib.data.sources.push(move source)
+}
+
+priv fn belongs(path: str, folder: str) -> bool {
+    path.starts_with(folder) && path.len() > folder.len() && (folder.ends_with("/") || path.byte(folder.len()) == '/')
+}
+
+priv fn list_photo(mut a: App, mut e: Eye, path: str, offline: bool) {
+    let at = place(path)
+    let _ = e.here.insert(std.hash.fnv1a(at))
+    let slot = a.lib.slot(path)
+    let id = a.lib.data.photos[slot].id
+    let work = if id == 0 { e.book.guess(at) } else { e.book.exactly(id, at) ?? Work { id } }
+    a.photos.push(Photo { path: path.clone(), name: std.path.file_name(path) ?? path.clone(), work, slot, offline, sure: offline && id != 0 })
+}
+
+priv fn index_photos(mut a: App, desk: std.sync.Shared<std.sync.Mutex<Desk>>, first: u64) {
+    let batch: Vec<Inspect> = []
+    for j in first..a.photos.len() {
+        let i = a.photos.len() - 1 - (j - first)
+        if a.photos[i].offline { continue }
+        let r = a.lib.data.photos[a.photos[i].slot]
+        batch.push(Inspect { path: a.photos[i].path.clone(), photo: i, round: a.round, size: r.size, modified: r.modified, id: r.id })
+    }
+    a.lib.pending += batch.len()
+    std.sync.Shared.with_mutex(desk) { mut d => for f in move batch { d.files.push(move f) } }
+}
+
+priv fn indexed(mut a: App, mut e: Eye, move rows: Vec<Indexed>) {
+    for row in move rows {
+        if a.lib.pending > 0 { a.lib.pending -= 1 }
+        let i = row.photo
+        if i >= a.photos.len() { continue }
+        let n = a.photos[i].slot
+        if row.id == 0 {
+            a.photos[i].offline = true
+            a.photos[i].sure = a.photos[i].work.id != 0
+            a.photos[i].broken = false
+            continue
+        }
+        identify(mut a, mut e, i, row.id)
+        // A thumbnail can identify the image before its index row arrives. Keep newer
+        // changes in that case, and never borrow marks from a different path.
+        if row.legacy_rgb && !a.photos[i].touched && a.photos[i].work.blank() {
+            let at = place(a.photos[i].path)
+            if e.book.exactly(row.id, at) is .None && e.book.exactly(a.lib.data.photos[n].id, at) is .Some(old) && !old.blank() {
+                a.photos[i].work = Work { id: row.id, ..old }
+                a.unsaved = true
+                a.redraw = true
+                a.replan = true
+            }
+        }
+        if move row.card is .Some(c) {
+            let r = Record { path: a.photos[i].path.clone(), id: row.id, modified: row.modified, size: row.size, camera: move c.camera, lens: move c.lens, date: move c.taken, iso: c.iso }
+            if row.legacy_rgb || a.lib.data.photos[n].id == 0 || a.lib.data.photos[n].id == r.id {
+                r.stars = a.lib.data.photos[n].stars
+                r.albums = a.lib.data.photos[n].albums.clone()
+            }
+            a.lib.data.photos[n] = move r
+            a.lib.dirty = true
+        }
+    }
+    if !a.lib.tokens.is_empty() || a.lib.minimum > 0 || a.lib.album != "" || a.show is .Picks {
+        // Do not rescan 10,000 names on every 32-photo batch while someone is typing.
+        let now = std.perf.now_ns()
+        if a.lib.pending == 0 || now - a.lib.filtered > 140000000 { a.lib.filtered = now; a.refilter() }
+    }
+    a.fresh = true
+}
+
+priv fn pin_folder(mut a: App, desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
+    a.lib.prepare = false
+    a.fresh = true
+    if a.lib.caching > 0 {
+        std.sync.Shared.with_mutex(desk) { mut d => d.pins.clear() }
+        a.lib.caching = 0
+        a.note = "Stopped saving previews"
+        return
+    }
+    if a.scanning || a.lib.pending != 0 && !a.lib.tokens.is_empty() { a.note = "Wait for indexing to finish"; return }
+    a.lib.batch += 1
+    let jobs: Vec<Job> = []
+    for k in 0..a.shown.len() {
+        let i = a.shown[a.shown.len() - 1 - k]
+        if a.photos[i].offline { continue }
+        let r = a.lib.data.photos[a.photos[i].slot]
+        jobs.push(Job { kind: .Store, batch: a.lib.batch, known: r.id, size: r.size, modified: r.modified, home: a.styles.home.clone(), photo: i, path: a.photos[i].path.clone(), round: a.round, edit: a.photos[i].work.edit, w: 1600, h: 1600, cache: a.lib.cache.clone() })
+    }
+    a.lib.misses = 0
+    a.lib.caching = jobs.len()
+    a.note = if jobs.is_empty() { "Reconnect the originals to save previews" } else { "" }
+    std.sync.Shared.with_mutex(desk) { mut d => d.pins = move jobs }
+}
+
+priv fn pinned(mut a: App, batch: u64, ok: bool) {
+    if batch != a.lib.batch || a.lib.caching == 0 { return }
+    a.lib.caching -= 1
+    if !ok { a.lib.misses += 1 }
+    if a.lib.caching == 0 { a.note = if a.lib.misses == 0 { "Previews ready offline" } else { "Couldn't cache ${a.lib.misses} photos" } }
+    a.fresh = true
+}
+
+priv fn passes(a: App, i: u64) -> bool {
+    if a.show is .Picks && !(a.photos[i].work.flag is .Pick) { return false }
+    if a.lib.minimum == 0 && a.lib.album == "" && a.lib.tokens.is_empty() { return true }
+    let n = a.photos[i].slot
+    if n >= a.lib.data.photos.len() { return false }
+    if a.lib.data.photos[n].stars < a.lib.minimum { return false }
+    if a.lib.album != "" && !a.lib.data.photos[n].albums.contains(a.lib.album) { return false }
+    for term in a.lib.tokens { if !matches(a.lib.data.photos[n], term) { return false } }
+    true
+}
+
+priv fn search_for(mut a: App, term: str) {
+    a.lib.query = term.clone()
+    a.lib.tokens.clear()
+    for word in lower_text(term).split(" ") {
+        if word != "" {
+            let prefix = ["", "camera:", "lens:", "date:", "iso:"]
+            a.lib.tokens.push("${prefix[a.lib.field]}$word")
+        }
+    }
+    a.refilter()
+    reveal(mut a)
+}
+
+priv fn clear_filters(mut a: App) {
+    a.lib.minimum = 0
+    a.lib.field = 0
+    a.lib.album = ""
+    a.show = .All
+    search_for(mut a, "")
+}
+
+priv fn unselect(mut a: App) {
+    a.lib.selected = Set.new()
+    a.lib.anchor = a.at
+}
+
+priv fn choose_photos(mut a: App, k: u64, range: bool) {
+    if k >= a.shown.len() { return }
+    if a.lib.selected.len() == 0 {
+        a.lib.anchor = a.at
+        if a.at < a.shown.len() { let _ = a.lib.selected.insert(a.shown[a.at]) }
+    }
+    if range {
+        let start = std.num.min(a.lib.anchor, a.shown.len() - 1)
+        a.lib.selected = Set.new()
+        for pos in std.num.min(start, k)..std.num.max(start, k) + 1 { let _ = a.lib.selected.insert(a.shown[pos]) }
+    } else {
+        a.lib.anchor = k
+        if !a.lib.selected.remove(a.shown[k]) { let _ = a.lib.selected.insert(a.shown[k]) }
+        else if a.lib.selected.len() > 0 {
+            for at in 0..a.shown.len() { if a.lib.selected.contains(a.shown[at]) { go(mut a, at); return } }
+        }
+    }
+    go(mut a, k)
+}
+
+priv fn targets(a: App) -> Vec<u64> {
+    if a.mode is .Grid && a.lib.reference is .None && a.lib.selected.len() > 0 {
+        let photos: Vec<u64> = []
+        for i in a.shown { if a.lib.selected.contains(i) { photos.push(i) } }
+        return move photos
+    }
+    if a.current() is .Some(i) { [i] } else { [] }
+}
+
+priv fn rate(mut a: App, stars: u64) {
+    for i in targets(a) {
+        let n = a.photos[i].slot
+        if n >= a.lib.data.photos.len() { continue }
+        a.lib.data.photos[n].stars = std.num.min(stars, 5)
+        a.lib.dirty = true
+    }
+    if a.lib.minimum > 0 { a.refilter() }
+}
+
+priv fn add_album(mut a: App, name: str, remove: bool) {
+    let album = name.trim()
+    if album == "" { a.note = "Enter a collection name"; return }
+    if !a.lib.data.albums.contains(album) && !remove { a.lib.data.albums.push(album.clone()) }
+    let photos = targets(a)
+    for i in photos {
+        let n = a.photos[i].slot
+        if n >= a.lib.data.photos.len() { continue }
+        let list = a.lib.data.photos[n].albums.clone()
+        if remove {
+            for k in 0..list.len() { if list[k] == album { let _ = list.remove(k) ?? ""; break } }
+        } else if !list.contains(album) { list.push(album.clone()) }
+        a.lib.data.photos[n].albums = move list
+    }
+    a.lib.dirty = true
+    a.lib.name = ""
+    a.note = if remove { "Removed ${photos.len()} from $album" } else { "Added ${photos.len()} to $album" }
+    if remove && a.lib.album == album { a.refilter() }
+}
+
+priv fn pair_up(mut a: App) {
+    if a.lib.reference is .Some(_) { a.lib.reference = .None; unselect(mut a); a.replan = true; reveal(mut a); return }
+    if a.shown.len() < 2 { a.note = "Show at least two photos to compare"; return }
+    let current = a.shown[a.at]
+    let fixed = if a.at == 0 { a.shown[1] } else { a.shown[a.at - 1] }
+    for i in a.shown { if i != current && a.lib.selected.contains(i) { fixed = i; break } }
+    a.lib.reference = .Some(fixed)
+    a.note = ""
+    a.redraw = true
+    a.replan = true
+}
+
+priv fn walk_pair(mut a: App, d: i64) {
+    let next = a.at.to_i64() + d
+    while next >= 0 && next.to_u64() < a.shown.len() {
+        let i = a.shown[next.to_u64()]
+        if a.lib.reference != .Some(i) && (a.lib.selected.len() <= 2 || a.lib.selected.contains(i)) { go(mut a, next.to_u64()); return }
+        next += d
+    }
+}
+
+priv fn library_action(mut a: App, move action: Browse) {
+    match move action {
+        .Sidebar => { a.lib.sidebar = !a.lib.sidebar; reveal(mut a); a.replan = true }
+        .Source(k) => {
+            if k < a.lib.data.sources.len() { a.want_path = .Some(a.lib.data.sources[k].path.clone()) }
+            else { a.want_path = .Some("") }
+        }
+        .Refresh => a.want_path = .Some(a.folder_path.clone())
+        .Prepare => a.lib.prepare = true
+        .Search(value) => search_for(mut a, value)
+        .Field => { a.lib.field = (a.lib.field + 1) % 5; let q = a.lib.query.clone(); search_for(mut a, q) }
+        .Clear => clear_filters(mut a)
+        .Stars(n) => rate(mut a, n)
+        .Minimum(n) => { a.lib.minimum = n; a.refilter(); reveal(mut a) }
+        .Choose { at, range } => choose_photos(mut a, at, range)
+        .All => { for i in a.shown { let _ = a.lib.selected.insert(i) } }
+        .None => unselect(mut a)
+        .Name(value) => a.lib.name = move value
+        .Create => { let name = a.lib.name.clone(); add_album(mut a, name, false) }
+        .Album(k) => {
+            if k >= a.lib.data.albums.len() { return }
+            let name = a.lib.data.albums[k].clone()
+            a.lib.album = if a.lib.album == name { "" } else { move name }
+            a.refilter()
+            reveal(mut a)
+        }
+        .Collect { k, remove } => { if k >= a.lib.data.albums.len() { return }; let name = a.lib.data.albums[k].clone(); add_album(mut a, name, remove) }
+        .Pair => pair_up(mut a)
+        .Swap => {
+            if a.lib.reference is .Some(fixed) && a.current() is .Some(i) {
+                for k in 0..a.shown.len() { if a.shown[k] == fixed { a.lib.reference = .Some(i); go(mut a, k); break } }
+            }
+        }
+    }
+}
+
+pub enum Browse {
+    Sidebar
+    Source(u64)
+    Refresh
+    Prepare
+    Search(str)
+    Field
+    Clear
+    Stars(u64)
+    Minimum(u64)
+    Choose { at: u64, range: bool }
+    All
+    None
+    Name(str)
+    Create
+    Album(u64)
+    Collect { k: u64, remove: bool }
+    Pair
+    Swap
+}
