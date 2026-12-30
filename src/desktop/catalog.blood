@@ -1,0 +1,89 @@
+namespace hemolumen
+
+/// Merge only the fields owned by the caller. Ratings and keywords can change
+/// while Vision is processing an image. Recheck the original at commit time.
+priv fn annotate(mut a: App, home: str, q: Ask) -> Reply needs { std.sys.Fs, LibRaw } {
+    if !a.lib.writable { return refuse("unreadable","Library is read-only.") }
+    let items = std.json.decode<Vec<Annotation>>(q.base) ?? { return refuse("usage","Invalid photo metadata.") }
+    let catalog = a.lib.data.clone()
+    let places = a.lib.paths.clone()
+    for item in items {
+        let c = read_card(item.path) ?? Card {}
+        if c.id == 0 || c.id != item.id { return refuse("replaced","Photo changed or went offline. No metadata saved.") }
+        if item.stars < -1 || item.stars > 5 { return refuse("usage","Invalid star rating.") }
+        let k = places.lookup_str(item.path) ?? catalog.photos.len()
+        if k == catalog.photos.len() {
+            places.insert(item.path.clone(),k)
+            catalog.photos.push(Record { path: item.path.clone(), id: c.id, camera: c.camera.clone(), lens: c.lens.clone(), iso: c.iso, date: c.taken.clone() })
+        }
+        if catalog.photos[k].id != 0 && catalog.photos[k].id != item.id { return refuse("replaced","Refresh the library before adding metadata.") }
+        catalog.photos[k].id = c.id
+        if item.person is .Some(label) {
+            let previous = ""
+            let others: Vec<FaceName> = []
+            for p in catalog.photos[k].people {
+                if p.face == label.face { previous = p.name.clone() }
+                else { others.push(p.clone()) }
+            }
+            if previous != item.previous { return refuse("conflict","That face label changed. Review it before retrying.") }
+            if label.name != "" { others.push(label.clone()) }
+            catalog.photos[k].people = move others
+            continue
+        }
+        if item.stars >= 0 { catalog.photos[k].stars = item.stars.to_u64() }
+        if item.faces >= 0 {
+            catalog.photos[k].tags = item.tags.clone()
+            catalog.photos[k].faces = item.faces
+        } else {
+            for tag in item.tags {
+                if !catalog.photos[k].keywords.contains(tag) { catalog.photos[k].keywords.push(tag.clone()) }
+            }
+        }
+    }
+    if !write_catalog(home,catalog) { return refuse("not-saved","Could not save the catalogue.") }
+    a.lib.data = move catalog
+    a.lib.paths = move places
+    a.refilter()
+    a.fresh = true
+    Reply { changed: items.len() }
+}
+
+priv fn repath(path: str, old: str, new: str) -> str {
+    if path == old { return new.clone() }
+    if !belongs(path,old) { return path.clone() }
+    std.path.join(new,path[old.len()+1..].clone())
+}
+
+/// Relinking never moves originals. The old folder may already be offline.
+/// Verify every image and destination collision before replacing the catalogue.
+pub fn relink(home: str, old: str, new: str, dry: bool) -> Reply needs { std.sys.Fs, LibRaw } {
+    if old == new || old == "/" || new == "/" { return refuse("usage","Choose two different folders below the volume root.") }
+    let a = App {}
+    load_library(mut a,home)
+    if !a.lib.writable { return refuse("unreadable","The library is unreadable.") }
+    let n: u64 = 0
+    let seen: Set<str> = Set.new()
+    for i in 0..a.lib.data.photos.len() {
+        let r = a.lib.data.photos[i]
+        let path = repath(r.path,old,new)
+        if !seen.insert(path.clone()) { return refuse("conflict","Destination already in the library. Nothing changed.") }
+        if r.path == path { continue }
+        let c = read_card(path) ?? Card {}
+        if r.id == 0 || c.id != r.id { return refuse("replaced","Cannot confirm the original at $path. Nothing changed.") }
+        let origin = if r.origin == "" { place(r.path) } else { r.origin.clone() }
+        a.lib.data.photos[i].origin = if place(path) == origin { "" } else { move origin }
+        a.lib.data.photos[i].path = move path
+        n += 1
+    }
+    if n == 0 { return refuse("not-found","No indexed photos under $old.") }
+    let sources: Set<str> = Set.new()
+    for source in mut a.lib.data.sources {
+        source.path = repath(source.path,old,new)
+        if !sources.insert(source.path.clone()) { return refuse("conflict","Duplicate destination folder.") }
+        source.last = repath(source.last,old,new)
+    }
+    a.lib.data.last = repath(a.lib.data.last,old,new)
+    a.lib.data.all_last = repath(a.lib.data.all_last,old,new)
+    if !dry && !write_catalog(home,a.lib.data) { return refuse("not-saved","Cannot save the new paths.") }
+    Reply { changed: n }
+}

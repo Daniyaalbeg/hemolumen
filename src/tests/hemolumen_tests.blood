@@ -15,16 +15,11 @@ test "an edit survives being written and read back" {
     assert w.edit == e
 }
 
-test "saved lines that make no sense are skipped, and wild values are held in range" {
-    let text = "nonsense\n\n0\t-\texposure=1 \t/a\n5\tp\texposure=99 look=400 turns=9 nope=3 contrast=abc wa0=-5 \t/b\n6\tp\n"
-    let book = read_book(text)
-    assert book.works.len() == 1
-    let w = book.guess("/b")
-    assert w.edit.exposure == 5.0
-    assert w.edit.look == LOOKS.len() - 1
-    assert w.edit.turns == 1
-    assert w.edit.contrast == 0.0
-    assert w.edit.wheels[0].amount == 0.0
+test "a damaged row refuses the entire book before a rewrite" {
+    for row in ["nonsense", "", "0\t-\texposure=1 \t/a", "5\tp\texposure=99 \t/b", "6\tp", "7\t-\tcontrast=abc \t/c", "8\t-\tfuture=1 \t/d"] {
+        let book = read_book("4\tp\t\t/ok\n$row\n")
+        assert book.damaged && book.works.is_empty()
+    }
 }
 
 test "a drive's name isn't part of where a photo is" {

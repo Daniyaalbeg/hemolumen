@@ -21,17 +21,18 @@ priv struct SaveState {
 priv fn write_catalog(home: str, catalog: Catalog) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(home)?
-        std.sys.Fs.write_atomic(std.path.join(home, "library.json"), std.json.encode(catalog))?
+        protected_write(home, "library.json", std.json.encode(catalog))?
         true
-    } catch { std.sys.IoError { .. } => false }
+    } catch { std.sys.IoError { .. } | Unreadable { .. } => false }
 }
 
 priv fn write_edits(home: str, edits: Book) -> bool needs { std.sys.Fs } {
+    if edits.damaged { return false }
     try {
         std.sys.Fs.make_dir_all(home)?
-        std.sys.Fs.write_atomic(std.path.join(home, "edits.tsv"), write_book(edits))?
+        protected_write(home, "edits.tsv", session_bytes(edits))?
         true
-    } catch { std.sys.IoError { .. } => false }
+    } catch { std.sys.IoError { .. } | Unreadable { .. } => false }
 }
 
 priv fn persist(home: str, snap: Snapshot) -> WriteResult needs { std.sys.Fs } {

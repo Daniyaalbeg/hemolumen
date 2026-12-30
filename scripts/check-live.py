@@ -43,6 +43,36 @@ def value(photo, name):
     return run("list", photo)[1]["photos"][0]["settings"].get(name)
 
 
+def drop_reply():
+    # Forward a real undo and discard the final JSON after the window has
+    # committed it. A second undo would consume the preceding adjustment.
+    path, live = home / "control.sock", home / "live.sock"
+    path.rename(live)
+    try:
+        with socket.socket(socket.AF_UNIX) as proxy, socket.socket(socket.AF_UNIX) as upstream:
+            proxy.bind(str(path))
+            proxy.listen(1)
+            proxy.settimeout(10)
+            upstream.settimeout(10)
+            upstream.connect(str(live))
+            with ThreadPoolExecutor(1) as tasks:
+                request = tasks.submit(run, "undo")
+                client, _ = proxy.accept()
+                with client:
+                    client.settimeout(10)
+                    with client.makefile("rb") as incoming, upstream.makefile("rb") as answer:
+                        upstream.sendall(incoming.readline())
+                        marker = answer.read(1)
+                        assert marker == b" "
+                        client.sendall(marker)
+                        assert json.loads(answer.readline())["changed"] == 1
+                        live.replace(path)
+                check("a lost undo reply is reported", request.result()[1].get("code"), "no-answer")
+    finally:
+        if live.exists():
+            live.replace(path)
+
+
 def check_recipes():
     # A fixed RGB gradient avoids differences between RAW decoders on repeated renders.
     photo, lut, recipe = top / "ramp.raw", top / "swap.cube", top / "graded.hrecipe"
@@ -93,10 +123,14 @@ try:
     check("status sees the folder", run("status")[1]["folder"], str(trip))
     run("open", names[1])
     check("open goes to a photo", (run("status")[1]["photo"], run("status")[1]["view"]), (names[1], "photo"))
+    check("a live window can save a named version", run("versions", "current", "--save", "Start")[0], 0)
+    check("library tools respect the active writer lock", run("backup")[1]["code"], "busy")
+    check("a live keyword update is searchable", (run("tag", "current", "--keyword", "travel")[0],
+          run("library", "tag:travel")[1].get("total")), (0, 1))
     check("current is that photo", run("set", "current", "exposure=0.7")[1]["photos"][0]["path"], names[1])
     check("a photo elsewhere in the folder", run("set", names[2], "look=cinema")[1]["photos"][0]["settings"], {"look": "Cinema"})
     check("a photo that isn't open", run("set", outside, "contrast=20")[1]["changed"], 1)
-    check("all three are saved", len((home / "edits.tsv").read_text().splitlines()), 3)
+    check("all three are saved", len((home / "edits.tsv").read_text().split("#undo\n")[0].splitlines()) - 1, 3)
     check("undo goes back through them", [run("undo")[1]["changed"] for _ in range(2)], [1, 1])
     check("and stops at the one before", (value(outside, "contrast"), value(names[2], "look"), value(names[1], "exposure")), (None, None, 0.7))
     check("marks count", (run("pick", "more")[1]["changed"], run("list", ".", "--picks")[1]["total"]), (len(names) - 2,) * 2)
@@ -121,13 +155,17 @@ try:
     for junk in (b"hello\n", b"{}\n", b'{"v":99,"act":"quit"}\n', b"\xff\xfe\n", b"[" * 20000 + b"\n", b'{"act":"change","photos":[{"path":"/x","id":1}],"set":["nope=1"]}\n'):
         s = dial()
         s.sendall(junk)
-        check(f"nonsense is refused: {junk[:24]!r}", b'"ok":false' in s.recv(4000))
+        with s, s.makefile("rb") as reply:
+            check(f"nonsense is refused: {junk[:24]!r}", json.loads(reply.readline())["ok"], False)
 
     for _ in range(20): run("set", names[0], "exposure+=0.01")
     check("twenty small steps add up", value(names[0], "exposure"), 0.2)
     with ThreadPoolExecutor(12) as many:
         list(many.map(lambda _: run("set", names[0], "contrast+=1"), range(12)))
     check("twelve at once all count", value(names[0], "contrast"), 12)
+    run("set", names[0], "tint=19")
+    drop_reply()
+    check("a lost reply never consumes two inverses", (value(names[0], "contrast"), value(names[0], "tint")), (12, None))
     check_recipes()
 
     w.send_signal(signal.SIGKILL); w.wait()

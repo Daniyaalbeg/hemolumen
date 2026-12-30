@@ -37,8 +37,8 @@ def verified(directory):
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             raise SystemExit(f"Missing or incorrect RAW fixture {path}")
         found[path.suffix] = path.resolve()
-    if set(found) != {".ARW", ".CR2", ".RAF", ".NEF"}:
-        raise SystemExit("The four camera families must be represented")
+    if set(found) != {".ARW", ".CR2", ".RAF", ".NEF", ".CR3", ".DNG"}:
+        raise SystemExit("The six RAW formats must be represented")
     return found
 
 
@@ -99,6 +99,19 @@ def pictures(app, photos, temp, require_metal):
             compare(FIXTURES / "approved" / name, cpu, name)
             if suffix == "-effects":
                 parity(raw, settings, 384, cpu)
+    # Compare actual camera JPEG patches with the RAF developed in the
+    # matching Classic Chrome mode. Allow different detail and sharpening.
+    import importlib.util
+    from PIL import Image
+    spec = importlib.util.spec_from_file_location("fuji", ROOT / "scripts/check-fuji.py")
+    fuji = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fuji)
+    chrome, _ = render(photos[".RAF"], ["look=chrome"], 480, "paired-chrome.jpg", "cpu")
+    with Image.open(chrome) as rendered:
+        paired = fuji.score(list(zip(fuji.patches(rendered), fuji.patches(fuji.reference(photos[".RAF"])))))
+    print(f"X-T3 Classic Chrome paired JPEG patch MAE {paired:.2f}/255")
+    if paired > 20:
+        raise SystemExit("Review the X-T3 paired camera JPEG")
     # Two demosaicers can differ at fine edges. Check colour separately on
     # averaged patches from the same full-resolution crop, without resizing
     # the underlying RAW to its preview resolution.
@@ -123,7 +136,7 @@ def pictures(app, photos, temp, require_metal):
         parity(raw, settings, 1537, cpu)
     if 0 < count < attempted:
         raise SystemExit(f"Only {count}/{attempted} GPU frames completed")
-    print(f"12 references passed. Metal completed {count}/{attempted} checks."
+    print(f"{len(CASES) * len(photos)} references passed. Metal completed {count}/{attempted} checks."
           + ("" if count else " CPU fallback only."))
 
 
@@ -172,6 +185,39 @@ def window(app, photos, temp):
     subprocess.run([sys.executable, ROOT / "scripts/check-live.py", app, mixed], check=True, timeout=240)
 
 
+def large_batch(app, roll, home):
+    """Use separate processes and a fresh library to exercise full batch history."""
+    env = dict(os.environ, HEMOLUMEN_HOME=str(home))
+
+    def command(*args, ok=True):
+        p = subprocess.run([app, *args, "--json"], env=env, capture_output=True, text=True, timeout=180)
+        result = json.loads(p.stdout)
+        assert (p.returncode == 0) == ok == result["ok"], (args, p.stdout[:400], p.stderr[-400:])
+        return result
+
+    def originals():
+        # The 10,000 hard links share four underlying image files.
+        return [hashlib.sha256(p.read_bytes()).digest() for p in sorted(roll.glob("p0000[0-3].*"))]
+
+    before = originals()
+    assert len(before) == 4
+    assert command("set", roll, "exposure=0.7", "look=chrome")["changed"] == 10000
+    assert command("list", roll, "--edited", "--limit", "1")["total"] == 10000
+    book = home / "edits.tsv"
+    good = book.read_bytes()
+    command("backup")
+    truncated = good[:len(good)//2]
+    book.write_bytes(truncated)
+    assert command("set", roll / "p00001.ARW", "contrast=30", ok=False)["code"] == "unreadable"
+    assert book.read_bytes() == truncated
+    command("recover", "edits.tsv")
+    assert book.read_bytes() == good
+    assert command("undo")["changed"] == 10000
+    assert command("list", roll, "--edited", "--limit", "1")["total"] == 0
+    assert originals() == before
+    print("Passed 10,000 edits, restart, truncated book, exact restore, full undo and source integrity.")
+
+
 def performance(app, photos, temp, require_metal):
     sample = photos[".RAF"]
     if "sensor values identical" not in run([app, "--raf-check", sample], temp / "home"):
@@ -199,6 +245,9 @@ def performance(app, photos, temp, require_metal):
         "sharp": r"whole first screen sharp ([\d.]+) ms",
         "preview": r"camera preview on screen in ([\d.]+) ms \(middle\), ([\d.]+) ms",
         "slider": r"dragging a slider: ([\d.]+) ms a frame \(middle\), ([\d.]+) ms",
+        "noise_p95": r"dragging Noise at 1:1: [\d.]+ ms a frame \(middle\), ([\d.]+)",
+        "pan_p95": r"moving about at 1:1: [\d.]+ ms a frame \(middle\), ([\d.]+)",
+        "straighten_p95": r"dragging Straighten: [\d.]+ ms a frame \(middle\), ([\d.]+)",
         "autosave": r"longest autosave handoff: ([\d.]+) ms",
     }.items():
         match = re.search(pattern, log)
@@ -213,6 +262,7 @@ def performance(app, photos, temp, require_metal):
     if failures:
         raise SystemExit("\n".join(failures))
     print("All 10,000-entry tour budgets passed.")
+    large_batch(app, roll, temp / "batch-home")
 
 
 def main():
@@ -230,6 +280,8 @@ def main():
             if name == "pictures":
                 pictures(app, photos, temp, args.require_metal)
                 subprocess.run([sys.executable, ROOT / "scripts/check-exports.py", app, photos[".RAF"]], check=True)
+                subprocess.run([sys.executable, ROOT / "scripts/check-recovery.py", app,
+                                photos[".ARW"], photos[".CR2"]], check=True, timeout=240)
                 # Native foreground selection needs the local Vision model.
                 if args.require_metal:
                     subprocess.run([sys.executable, ROOT / "scripts/check-assist.py", app,

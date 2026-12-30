@@ -1,4 +1,6 @@
 """Fit the Blood wavelet network on aligned SIDD-CC RAW pairs. See docs/ml.md."""
+import argparse
+import ast
 import os
 from pathlib import Path
 import numpy as np
@@ -8,7 +10,10 @@ from scipy.optimize import minimize
 from model_assets import acquire
 
 data = Path(os.environ.get('HEMOLUMEN_TRAINING', 'build/training'))
-files = acquire('raw-pairs.tsv', data)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--check", action="store_true", help="Check shipped weights on the held-out real RAW pair")
+args = parser.parse_args()
+files = acquire('raw-pairs.tsv', data, last=3 if args.check else None)
 
 
 def channels(path, wb):
@@ -71,11 +76,20 @@ def fit(data):
     return result.x[:-1].reshape(-1, 4), result.x[-1]
 
 
-weights, bias = fit(samples(files[:-3]))
+if args.check:
+    source = (Path(__file__).resolve().parents[1]/'src/core/denoise.blood').read_text()
+    bias = float(source.split("GAIN_BIAS: f32 = ")[1].splitlines()[0])
+    weights = np.array(ast.literal_eval(source.split("GAIN_NET: ")[1].split(" = ",1)[1].split("@inline")[0].strip()))
+    assert weights.shape == (6,4)
+else:
+    weights, bias = fit(samples(files[:-3]))
 u, v, d, t = samples(files[-3:])
 gain = np.clip(np.maximum(0, np.column_stack((u, v, np.ones_like(u))) @ weights[:, :3].T) @ weights[:, 3]+bias, 0, 1)
 print('Held out scene 0181, normalised coefficient MSE, input / estimate:', np.mean((d-t)**2), np.mean((gain*d-t)**2))
 assert np.mean((gain*d-t)**2) < np.mean((d-t)**2)
+if args.check:
+    assert np.mean((gain*d-t)**2) < 0.60
+    raise SystemExit(0)
 print('priv const GAIN_BIAS: f32 = %.8f' % bias)
 print('priv const GAIN_NET: [[f32; 4]; 6] = [')
 for row in weights:

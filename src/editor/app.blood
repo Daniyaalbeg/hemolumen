@@ -24,6 +24,8 @@ pub enum Msg {
     Presets
     PresetName(str)
     SavePreset
+    VersionName(str)
+    Version(VersionAction)
     Recipes(RecipeAction)
     Preset(u64)
     ForgetStyle(u64)
@@ -176,11 +178,13 @@ pub struct App {
 
     pub clip: Option<Edit> = .None
     pub past: Past = Past {}
+    read_only: bool = false
     pub unsaved: bool = false
     pub saved_ns: u64 = 0
     output_open: bool = false
     output: Output = Output {}
     pub exporting: u64 = 0
+    export_failures: u64 = 0
 
     // Requests for the parts of the program that can touch the system.
     pub want_open: bool = false
@@ -334,6 +338,29 @@ priv fn change(mut a: App, e: Edit) {
     if turned || relens { a.replan = true }
 }
 
+priv fn quick_detail(a: App) -> bool {
+    a.pan_from is .Some(_) || a.drag == .Some(44) || a.drag == .Some(45) || a.drag == .Some(52)
+}
+
+priv fn undo_edit(mut a: App) {
+    if a.styles.batch.len() > 0 && a.styles.batch_undo { undo_grade(mut a); return }
+    if a.current() is .Some(i) && a.past.photo == i && (try a.past.back.pop()).ok() is .Some(e) {
+        a.past.ahead.push(a.edit())
+        change(mut a, e)
+        a.drawn = e.crop
+        a.replan = true
+    }
+}
+
+priv fn redo_edit(mut a: App) {
+    if a.current() is .Some(i) && a.past.photo == i && (try a.past.ahead.pop()).ok() is .Some(e) {
+        a.past.back.push(a.edit())
+        change(mut a, e)
+        a.drawn = e.crop
+        a.replan = true
+    }
+}
+
 pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if a.styles.sheet.open {
         match msg {
@@ -342,6 +369,13 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
     }
     let _ = cmds.is_empty()
+    if a.read_only {
+        match msg {
+            .Browse(_) | .Go(_) | .Step(_) | .See(_) | .Enter(_) | .Filter(_) | .Open | .Scroll(_) | .Save |
+            .Woke | .Listen | .Resized(_) | .Settled | .Zoom { .. } | .PanStart { .. } | .Pan { .. } | .Drop => ()
+            _ => { a.note = "Saved edits unreadable · use hemolumen recover"; return }
+        }
+    }
     if a.current() is .Some(i) && a.photos[i].offline {
         match msg {
             .Cull(_) | .Browse(_) | .Go(_) | .Step(_) | .See(_) | .Enter(_) | .Filter(_) | .Open | .Mark(_) | .Scroll(_) | .Save | .Woke | .Listen | .Resized(_) | .Settled | .Export | .Output(_) | .Copy => ()
@@ -374,6 +408,8 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .PresetName(name) => a.styles.name = move name
         .Preset(k) => recall_style(mut a, k)
         .SavePreset => keep_style(mut a)
+        .VersionName(name) => a.styles.versions.name = move name
+        .Version(action) => a.styles.versions.pending = .Some(move action)
         .ForgetStyle(k) => { if (try a.styles.list.remove(k)).ok() is .Some(_) { a.styles.dirty = true } }
         .Monitor(action) => monitor_action(mut a,action)
         .Cull(action) => cull(mut a, action)
@@ -412,7 +448,13 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             slide(mut a, id, to)
         }
         .Slide { id, to } => slide(mut a, id, to)
-        .Drop => { a.drag = .None; a.pan_from = .None; a.grip = .None; a.replan = true }
+        .Drop => {
+            if a.drag == .Some(ANGLE) || a.zoomed && quick_detail(a) { a.redraw = true }
+            a.drag = .None
+            a.pan_from = .None
+            a.grip = .None
+            a.replan = true
+        }
         .Usual(id) => {
             checkpoint(mut a)
             a.drag = .None
@@ -464,23 +506,8 @@ pub fn on(mut a: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 a.note = "Pasted edits"
             }
         }
-        .Undo => {
-            if a.styles.batch.len() > 0 && a.styles.batch_undo { undo_grade(mut a); return }
-            if a.current() is .Some(i) && a.past.photo == i && (try a.past.back.pop()).ok() is .Some(e) {
-                a.past.ahead.push(a.edit())
-                change(mut a, e)
-                a.drawn = e.crop
-                a.replan = true
-            }
-        }
-        .Redo => {
-            if a.current() is .Some(i) && a.past.photo == i && (try a.past.ahead.pop()).ok() is .Some(e) {
-                a.past.back.push(a.edit())
-                change(mut a, e)
-                a.drawn = e.crop
-                a.replan = true
-            }
-        }
+        .Undo => undo_edit(mut a)
+        .Redo => redo_edit(mut a)
         .Reset => { checkpoint(mut a); change(mut a, Edit { turns: a.edit().turns }); a.replan = true }
         .Export => a.output_open = true
         .Output(action) => output_action(mut a, action)
@@ -588,7 +615,7 @@ pub fn App.can_frame(mut a: App, shape: f32) {
 priv fn reframe(mut a: App, angle: f32) {
     if !a.framing { return }
     let e = a.edit()
-    e.crop = Crop { angle, ..a.drawn }.covering(a.held_ratio(), a.shape).within(a.shape).neat(a.shape)
+    e.crop = Crop { angle, projection: e.crop.projection, ..a.drawn }.covering(a.held_ratio(), a.shape).within(a.shape).neat(a.shape)
     change(mut a, e)
 }
 

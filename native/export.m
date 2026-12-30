@@ -98,3 +98,58 @@ int32_t lm_export(const uint8_t *px, size_t count, uint64_t width, uint64_t heig
         return rc == 0;
     }
 }
+
+#import <CoreText/CoreText.h>
+
+// Draw only the glyph coverage into a small temporary mask. The photograph
+// stays in its output colour space and retains all 16 bits for TIFF and PNG.
+int32_t lm_watermark(uint8_t *px, size_t count, uint64_t w, uint64_t h,
+                     const uint8_t *text, size_t n, int32_t bits) {
+    @autoreleasepool {
+        if ((bits != 8 && bits != 16) || w < 8 || h < 8 || w > 100000 || h > 100000 ||
+            count != w*h*bits/2 || !n || n > 512) return 0;
+        NSString *label = string(text,n);
+        if (!label.length) return 0;
+        CTFontRef font = CTFontCreateWithName(CFSTR("HelveticaNeue-Medium"), 48, NULL);
+        if (!font) return 0;
+        NSDictionary *attrs = @{(__bridge id)kCTFontAttributeName:(__bridge id)font,
+                                (__bridge id)kCTForegroundColorFromContextAttributeName:@YES};
+        NSAttributedString *s = [[NSAttributedString alloc] initWithString:label attributes:attrs];
+        CFRelease(font);
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)s);
+        if (!line) return 0;
+        CGFloat ascent = 0, descent = 0;
+        double length = CTLineGetTypographicBounds(line, &ascent, &descent, NULL);
+        CGFloat scale = MIN(.65*w / MAX(length,1), MAX(5.0, MIN(w,h)*.036)/48);
+        size_t pad = MAX(1, MIN(w,h)/45);
+        size_t mw = MIN(w-pad, (size_t)ceil((length+12)*scale)+2);
+        size_t mh = MIN(h-pad, (size_t)ceil((ascent+descent+6)*scale)+2);
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGContextRef ctx = CGBitmapContextCreate(NULL, mw, mh, 8, 0, gray, (CGBitmapInfo)kCGImageAlphaNone);
+        CGColorSpaceRelease(gray);
+        if (!ctx) { CFRelease(line); return 0; }
+        CGContextSetGrayFillColor(ctx, 0, 1);
+        CGContextFillRect(ctx, CGRectMake(0,0,mw,mh));
+        CGContextSetGrayFillColor(ctx, 1, 1);
+        CGContextScaleCTM(ctx, scale, scale);
+        CGContextSetTextPosition(ctx, 6, descent+3);
+        CTLineDraw(line, ctx);
+        CFRelease(line);
+        const uint8_t *mask = CGBitmapContextGetData(ctx);
+        size_t stride = CGBitmapContextGetBytesPerRow(ctx);
+        for (size_t y=0; y<mh; y++) for (size_t x=0; x<mw; x++) {
+            unsigned alpha = (mask[y*stride+x]*4)/5;
+            unsigned shade = x && y ? mask[(y-1)*stride+x-1]/2 : 0;
+            if (!(alpha || shade)) continue;
+            size_t base = 4*((h-pad-mh+y)*w + w-pad-mw+x);
+            for (size_t i=base; i<base+3; i++) {
+                unsigned c = bits==16 ? ((uint16_t *)px)[i] : px[i];
+                c = ((c*(255-shade)/255)*(255-alpha) + alpha*(bits==16 ? 65535 : 255) + 127)/255;
+                if (bits==16) ((uint16_t *)px)[i] = c;
+                else px[i] = c;
+            }
+        }
+        CGContextRelease(ctx);
+        return 1;
+    }
+}

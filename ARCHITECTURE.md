@@ -72,7 +72,9 @@ changing the footprint of edits or pixel kernels.
    The host bridges to Vision and Core ML for larger networks.
 3. [Colour](src/develop/develop.blood) builds a camera matrix, an 8,192-entry
    tone table and a 33³ colour table. Curves, looks and imported LUTs are
-   composed in Blood. The output stage applies the matrix, optional diffusion,
+   composed in Blood. Interactive frames reuse that cube for light and white
+   balance changes. The cache key includes all other settings, camera input
+   space, target profile and LUT availability. The output stage applies the matrix, optional diffusion,
    vignette, tone and colour tables, grain and dither, then quantizes once.
 4. [Film](src/develop/film.blood) extracts exposed highlight energy before
    tone mapping. A wide blur gives bloom, and a tighter, warm spill gives
@@ -122,6 +124,9 @@ from populating a newly opened folder.
 
 The window holds the application lock while it is open. [Commands](src/desktop/control.blood)
 use its local socket. A standalone command takes the lock itself.
+The window queues a leading JSON space before executing a write. If the connection
+breaks after that marker the client reports an uncertain result and stops. A
+request dropped before acceptance can retry during shutdown.
 [Autosave](src/editor/persistence.blood) allows one immutable snapshot at a time.
 
 - The UI updates its lookup table and copies only the dirty stores into the
@@ -132,8 +137,36 @@ use its local socket. A standalone command takes the lock itself.
   outstanding writes before a synchronous flush. A store that failed to load
   stays protected. Unidentified photos stay pending until their IDs are known.
 
-The file formats are unchanged. A snapshot still costs time proportional to
-the size of the dirty store. The tour measures this cost on the window thread.
+The [edit book](src/library/store.blood) reads legacy TSV and validates the separate
+undo log until the first write. Version 2 stores JSON-escaped paths and a checksum
+over edits and inverses in one atomic replacement. A command stages both before
+mutating open photos. An invalid record makes the store read-only. The
+[recovery layer](src/library/recovery.blood) validates file names, contents and
+checksums and retains replaced data on restore. Each file has its own recovery
+generation. Independent files can have different save times.
+
+Relinking updates catalogue paths only after every fingerprint matches. The original
+edit location stays attached to each relocated record, including across another move.
+Versions contain an edit line, up to 100 previous states per copy and
+references to immutable assets. The preview cache
+continues using the old empty location sentinel to preserve offline cache keys.
+
+Face labels store a crop number and descriptor checksum. A changed detection
+order invalidates the example for matching. Visual search reads quantized
+Vision descriptors from the disposable cache. Suggestions never modify the
+catalogue. Names and descriptors stay out of sidecars and exports.
+
+For commands derived from inference, a single resolved photo travels with the expected
+path, fingerprint, mark and complete starting edit. The writer compares them inside
+the lock. Competing edits and active gestures cancel the result. The desktop worker
+uses a typed analysis request and checks identity around inference. In-flight saves
+still cost time proportional to the size of the dirty store.
+
+During Noise or pan gestures at 1× the viewport can use the resident half-resolution
+RAW. Straighten can use a lower backing scale while dragging. Releasing returns to
+the full render. Perspective and manual lens distortion share inverse sampling with
+brush masks, detail crops and exports. Core Text draws a small coverage mask, which
+is composited directly into the requested 8- or 16-bit export samples.
 
 ## Verification
 
@@ -143,16 +176,17 @@ packages and verifies the signed app, then runs the following isolated suites.
 
 | Command | Checks |
 |---|---|
-| `make check-pictures` | Twelve camera references, seven CPU versus automatic renderer cases, and profile-tagged exports checked for colours outside sRGB |
+| `make check-pictures` | Eighteen camera references, nine CPU versus automatic renderer cases, and profile-tagged exports checked for colours outside sRGB |
 | `make check-metal` | Mandatory Metal execution, native RAF crops, Vision selections, culling and edit round trips |
 | `make check-window` | Mouse and key events, exports, restart, offline browsing, folder switching and live CLI commands |
-| `make check-performance` | Fresh 10,000-entry catalogue, 120 timed flips, slider interaction and autosave handoff |
+| `make check-performance` | Fresh 10,000-entry catalogue, 120 timed flips, sliders and autosave, followed by 10,000 edits, truncation, restore and full batch undo |
 
-[The photo manifest](tests/photos/sources.tsv) pins four CC0 originals from
+[The photo manifest](tests/photos/sources.tsv) pins six CC0 originals from
 [raw.pixls.us](https://raw.pixls.us) by SHA-256. The runner downloads them
 to `build/photo-sources/` or reads an exact local set from `RAW_FIXTURES`.
-The eight neutral and graded JPEGs come from the pre-refactor renderer.
-The four diffusion references come from the reviewed linear CPU path.
+Each of the six formats has a neutral, graded and diffusion reference. The CR3
+and DNG cases add the Canon EOS R6 Mark II and Ricoh GR III. The X-T3 check
+also compares the Chrome look with the embedded camera JPEG.
 The comparison fails above 0.15 mean absolute error in any channel or a
 peak difference above 20 on the 8-bit scale. Inspect the candidate and
 amplified difference in `build/photo-results/` after a failure. For intentional
@@ -166,4 +200,7 @@ actual app loop with repeated file data. Unique RAWs on external storage
 need a separate drive test. See `build/tour.log` for the full distribution
 summary. The [Mac workflow](.github/workflows/check.yml) runs the same
 verification on pushes and pull requests. A runner without Metal checks the
-CPU fallback. Use `make verify REQUIRE_METAL=1` on a GPU-equipped Mac.
+CPU fallback. The hardware job runs `make verify-hardware` on a trusted
+`hemolumen-metal` runner with Apple silicon, models, Blood, Xcode and uv. Dispatch
+manually on main, or set the repository variable `HEMOLUMEN_HARDWARE=true` for
+pushes to main. Pull requests use the hosted job.

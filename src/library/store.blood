@@ -15,6 +15,10 @@ pub struct Work { pub id: u64 = 0, pub flag: Flag = .None, pub edit: Edit = Edit
 /// Everything saved. Work is filed under both the photo's fingerprint and its place, because cards
 /// get reused: next month's DSC00001 mustn't replace this month's.
 pub struct Book {
+    // Edits and command history are committed by a single atomic replacement.
+    history: str = ""
+    damaged: bool = false
+    origins: Map<str, str> = Map.new()
     works: Map<str, Work> = Map.new()
     /// The photo last seen at each place, and the place each photo was last seen.
     at_place: Map<str, u64> = Map.new()
@@ -22,6 +26,13 @@ pub struct Book {
 }
 
 priv fn filed(id: u64, at: str) -> str { "$id $at" }
+
+/// A verified folder relink changes the catalogue only. Keep editing and
+/// undoing at the original location even across several subsequent moves.
+pub fn Book.location(b: Book, id: u64, path: str) -> str {
+    if b.origins.len() > 0 && b.origins.lookup_str(filed(id,path)) is .Some(origin) { return origin }
+    place(path)
+}
 
 /// The work for whatever photo was last at a place.
 pub fn Book.guess(b: Book, at: str) -> Work {
@@ -91,7 +102,8 @@ pub fn write_line(mut out: std.bytes.Bytes, at: str, w: Work) {
     }
     let c = w.edit.crop
     if !c.whole() { for k in 0..5u64 { put(mut out, FRAME[k], [c.x, c.y, c.w, c.h, c.shape][k], -1.0) } }
-    out.push_str("\t$at\n")
+    if at == "preset" || at == "" { out.push_str("\t$at\n") }
+    else { out.push_str("\t${std.json.encode(at)}\n") }
 }
 
 pub fn read_line(line: str) -> Option<(str, Work)> {
@@ -99,44 +111,138 @@ pub fn read_line(line: str) -> Option<(str, Work)> {
     if part.len() != 4 { return .None }
     let w = Work { id: std.num.parse_u64(part[0]) ?? 0 }
     if w.id == 0 { return .None }
-    w.flag = match part[1] { "p" => .Pick, "x" => .Reject, _ => .None }
+    w.flag = match part[1] { "p" => .Pick, "x" => .Reject, "-" => .None, _ => return .None }
+    // Legacy absolute paths and "preset" remain readable. JSON strings protect
+    // tabs, CR, LF, backslashes and terminal whitespace in macOS filenames.
+    let at = if part[3].starts_with("\"") { std.json.decode<str>(part[3]) ?? { return .None } } else { part[3].clone() }
+    if at.is_empty() { return .None }
+    let seen: Set<str> = Set.new()
     for pair in part[2].split(" ") {
+        if pair.is_empty() { continue }
         let eq = pair.find("=") ?? 0
-        if eq == 0 { continue }
+        if eq == 0 { return .None }
         let name: view str = pair[0..eq]
+        if !seen.insert(name.to_owned()) { return .None }
+        let value: view str = pair[eq + 1..]
         if name.starts_with("curve") {
-            for k in 0..4u64 { if name == "curve$k" && read_curve(pair[eq + 1..]) is .Some(c) { w.edit.curves.line[k] = c } }
+            let index = std.num.parse_u64(name[5..]) ?? 4
+            if index >= 4 { return .None }
+            w.edit.curves.line[index] = read_curve(value) ?? { return .None }
             continue
         }
-        if name == "masks" { w.edit.masks = std.num.parse_u64(pair[eq + 1..]) ?? 0; continue }
-        if name == "lut" { w.edit.lut = std.num.parse_u64(pair[eq + 1..]) ?? 0; continue }
-        let v = (std.num.parse_f64(pair[eq + 1..]) ?? 0.0).to_f32()
-        if !std.f32.is_finite(v) { continue }
-        for p in PARAMS { if p.key == name { set_param(mut w.edit, p.id, v) } }
-        for k in 0..3u64 {
-            if name == "wh$k" { w.edit.wheels[k].hue = v }
-            if name == "wa$k" { w.edit.wheels[k].amount = std.f32.clamp(v, 0.0, 100.0) }
+        if name == "masks" || name == "lut" {
+            let id = std.num.parse_u64(value) ?? { return .None }
+            if name == "masks" { w.edit.masks = id } else { w.edit.lut = id }
+            continue
         }
-        if name == "cx" { w.edit.crop.x = v }
-        if name == "cy" { w.edit.crop.y = v }
-        if name == "cw" { w.edit.crop.w = v }
-        if name == "ch" { w.edit.crop.h = v }
-        if name == "cs" { w.edit.crop.shape = v }
-        if name == "look" { w.edit.look = std.num.min(v.to_u64(), LOOKS.len() - 1) }
-        if name == "turns" { w.edit.turns = v.to_u64() % 4 }
-        if name == "lens" { w.edit.lens = if v == 1.0 { .Always } else if v == 2.0 { .Never } else { .Camera } }
+        let v = (std.num.parse_f64(value) ?? { return .None }).to_f32()
+        if !std.f32.is_finite(v) { return .None }
+        let known = for p in PARAMS {
+            if p.key != name { continue }
+            if v < p.low || v > p.high { return .None }
+            set_param(mut w.edit, p.id, v)
+            break true
+        } else { false }
+        if known { continue }
+        for k in 0..3u64 {
+            if name == "wh$k" { w.edit.wheels[k].hue = v; known = true }
+            if name == "wa$k" && v >= 0.0 && v <= 100.0 { w.edit.wheels[k].amount = v; known = true }
+        }
+        if known { continue }
+        match name {
+            "cx" => w.edit.crop.x = v
+            "cy" => w.edit.crop.y = v
+            "cw" => w.edit.crop.w = v
+            "ch" => w.edit.crop.h = v
+            "cs" => w.edit.crop.shape = v
+            "look" => { if v < 0.0 || v >= LOOKS.len().to_f32() || std.f32.round(v) != v { return .None }; w.edit.look = v.to_u64() }
+            "turns" => { if v < 0.0 || v > 3.0 || std.f32.round(v) != v { return .None }; w.edit.turns = v.to_u64() }
+            "lens" => { if v != 0.0 && v != 1.0 && v != 2.0 { return .None }; w.edit.lens = if v == 1.0 { .Always } else if v == 2.0 { .Never } else { .Camera } }
+            _ => return .None
+        }
     }
-    // A frame that makes no sense is no frame.
     let c = w.edit.crop
-    if !c.whole() { w.edit.crop = if c.shape > 0.05 && c.shape < 20.0 && c.fits(c.shape) { c } else { Crop {} } }
-    .Some((part[3].clone(), w))
+    if !(Crop { projection: Projection {}, ..c }).whole() && !(c.shape > 0.05 && c.shape < 20.0 && c.fits(c.shape)) { return .None }
+    .Some((move at, w))
+}
+
+priv const BOOK_HEADER: str = "#hemolumen-2\t"
+priv const UNDO_MARK: str = "#undo\n"
+
+priv fn session_bytes(book: Book) -> std.bytes.Bytes {
+    let rows = write_book(book)
+    rows.push_str(UNDO_MARK)
+    rows.push_str(book.history)
+    let out = std.bytes.Bytes.new()
+    out.push_str("$BOOK_HEADER${std.hash.xxh64(rows, 2)}\n")
+    out.push_bytes(rows)
+    move out
+}
+
+// An inverse belongs to one path and one original. A dangling row or
+// mismatched pair must never consume an undo step.
+priv fn valid_history(text: str) -> bool {
+    if text.is_empty() { return true }
+    if !text.ends_with("\n") { return false }
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let header = lines[i].split("\t")
+        if header.len() != 3 || header[0] != "#" || (try std.num.parse_u64(header[1])).ok() is .None { return false }
+        i += 1
+        let start = i
+        while i < lines.len() && !lines[i].starts_with("#\t") {
+            if i + 1 >= lines.len() { return false }
+            let .Some(a) = read_line(lines[i]) else { return false }
+            let .Some(b) = read_line(lines[i + 1]) else { return false }
+            if a.0 != b.0 || a.1.id != b.1.id { return false }
+            i += 2
+        }
+        if i == start { return false }
+    }
+    true
 }
 
 pub fn read_book(text: str) -> Book {
     let book = Book {}
-    for line in text.lines() {
-        if read_line(line) is .Some(got) {
-            book.keep(got.0, got.1)
+    let rows = text.clone()
+    if text.starts_with(BOOK_HEADER) {
+        let end = text.find("\n") ?? { return Book { damaged: true } }
+        let checksum = std.num.parse_u64(text[BOOK_HEADER.len()..end]) ?? { return Book { damaged: true } }
+        let body: view str = text[end + 1..]
+        if std.hash.xxh64(body, 2) != checksum { return Book { damaged: true } }
+        let split = body.find(UNDO_MARK) ?? { return Book { damaged: true } }
+        if split > 0 && body.byte(split - 1) != '\n' { return Book { damaged: true } }
+        rows = body[0..split].clone()
+        book.history = body[split + UNDO_MARK.len()..].clone()
+        if !valid_history(book.history) { return Book { damaged: true } }
+    }
+    if !rows.is_empty() && !rows.ends_with("\n") { return Book { damaged: true } }
+    for line in rows.lines() {
+        let .Some(got) = read_line(line) else { return Book { damaged: true } }
+        if book.exactly(got.1.id, got.0) is .Some(_) { return Book { damaged: true } }
+        book.keep(got.0, got.1)
+    }
+    move book
+}
+
+pub fn load_edits(home: str) -> Book needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Unreadable } {
+    let file = std.path.join(home, "edits.tsv")
+    let text = if std.sys.Fs.exists(file)? { std.sys.Fs.read_text(file)? } else { "" }
+    if !text.starts_with(BOOK_HEADER) && !known_copy(home,"edits.tsv",text) { fail Unreadable {} }
+    let book = read_book(text)
+    if book.damaged { fail Unreadable {} }
+    let c = read_catalog(home)?
+    for r in c.photos {
+        if r.origin != "" { book.origins.insert(filed(r.id,r.path), r.origin.clone()) }
+    }
+    if !text.starts_with(BOOK_HEADER) {
+        let undo = std.path.join(home, "undo.tsv")
+        if std.sys.Fs.exists(undo)? {
+            book.history = std.sys.Fs.read_text(undo)?
+            if !valid_history(book.history) || !known_copy(home,"undo.tsv",book.history) { fail Unreadable {} }
+        } else if has_recovery(home,"undo.tsv") {
+            fail Unreadable {}
         }
     }
     move book
@@ -150,7 +256,7 @@ pub struct Param { pub id: u64, pub key: str, pub name: str, pub low: f32 = -100
 /// The straightening slider.
 pub const ANGLE: u64 = 43
 
-pub const PARAMS: [Param; 53] = [
+pub const PARAMS: [Param; 56] = [
     Param { id: 0, key: "exposure", name: "Exposure", low: -5.0, high: 5.0, decimals: 2 }
     Param { id: 1, key: "contrast", name: "Contrast" }
     Param { id: 2, key: "highlights", name: "Highlights" }
@@ -204,6 +310,9 @@ pub const PARAMS: [Param; 53] = [
     Param { id: 50, key: "primary-green", name: "Green primary" }
     Param { id: 51, key: "primary-blue", name: "Blue primary" }
     Param { id: 52, key: "denoise", name: "AI denoise", low: 0.0 }
+    Param { id: 53, key: "horizontal", name: "Horizontal" }
+    Param { id: 54, key: "vertical", name: "Vertical" }
+    Param { id: 55, key: "distortion", name: "Distortion" }
 ]
 
 pub fn param(e: Edit, id: u64) -> f32 {
@@ -226,6 +335,9 @@ pub fn param(e: Edit, id: u64) -> f32 {
         49 => e.primary[0]
         50 => e.primary[1]
         51 => e.primary[2]
+        53 => e.crop.projection.horizontal.to_f32()
+        54 => e.crop.projection.vertical.to_f32()
+        55 => e.crop.projection.distortion.to_f32()
         52 => e.denoise
         _ => 0.0
     }
@@ -263,6 +375,9 @@ pub fn set_param(mut e: Edit, id: u64, to: f32) {
         49 => e.primary[0] = v
         50 => e.primary[1] = v
         51 => e.primary[2] = v
+        53 => e.crop.projection.horizontal = std.f32.round(v).to_i8()
+        54 => e.crop.projection.vertical = std.f32.round(v).to_i8()
+        55 => e.crop.projection.distortion = std.f32.round(v).to_i8()
         52 => e.denoise = v
         48 => e.grain_size = v
         _ => ()

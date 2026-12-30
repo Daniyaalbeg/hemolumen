@@ -1,0 +1,94 @@
+namespace hemolumen
+
+// Versions keep the full edit, including crop and immutable mask/LUT references.
+// Bind them to the original fingerprint so renaming the photo preserves them.
+@derive(std.Json)
+pub struct Version { pub name: str, pub line: str, past: Vec<str> = [] }
+
+priv fn version_line(work: Work) -> str {
+    let bytes = std.bytes.Bytes.new()
+    write_line(mut bytes, "version", work)
+    (bytes.to_str() ?? "").trim_end()
+}
+
+priv fn valid_versions(id: u64, items: Vec<Version>) -> bool {
+    let used: Set<str> = Set.new()
+    for v in items {
+        if v.name.trim().is_empty() || v.name.len() > 256 || !used.insert(v.name.clone()) { return false }
+        let .Some(entry) = read_line(v.line) else { return false }
+        if entry.1.id != id || entry.0 != "version" || v.past.len() > 100 { return false }
+        for line in v.past {
+            let .Some(previous) = read_line(line) else { return false }
+            if previous.1.id != id || previous.0 != "version" { return false }
+        }
+    }
+    true
+}
+
+pub fn versions(home: str, id: u64) -> Vec<Version> needs { std.sys.Fs } fails { Refusal } {
+    let path = std.path.join(home, "versions-$id.json")
+    if !(std.sys.Fs.exists(path) ?? true) && !has_recovery(home,"versions-$id.json") { return [] }
+    let bytes = std.sys.Fs.read(path) ?? []
+    if !known_copy(home,"versions-$id.json",bytes) { fail Refusal { code: "unreadable", message: "Saved versions differ from their recovery copies." } }
+    let items = std.json.decode_bytes<Vec<Version>>(bytes) ?? {
+        fail Refusal { code: "unreadable", message: "Cannot read saved versions." }
+    }
+    if !valid_versions(id, items) { fail Refusal { code: "unreadable", message: "Invalid saved versions for this photo." } }
+    move items
+}
+
+priv fn add_version(home: str, name: str, work: Work) needs { std.sys.Fs } fails { Refusal } {
+    if name.trim().is_empty() || name.len() > 256 { fail Refusal { code: "usage", message: "Choose a version name up to 256 bytes." } }
+    if (try assets_for(home,work.edit)).ok() is .None {
+        fail Refusal { code: "unreadable", message: "Restore missing masks or LUT first." }
+    }
+    let items = versions(home, work.id)?
+    for v in items { if v.name == name { fail Refusal { code: "exists", message: "A version named $name already exists." } } }
+    items.push(Version { name: name.clone(), line: version_line(work) })
+    save_versions(home, work.id,items)?
+}
+
+priv fn save_versions(home: str, id: u64, items: Vec<Version>) needs { std.sys.Fs } fails { Refusal } {
+    try {
+        protected_write(home, "versions-$id.json", std.json.encode(items))?
+    } catch {
+        std.sys.IoError { .. } | Unreadable { .. } => fail Refusal { code: "not-saved", message: "Could not save the version." }
+    }
+}
+
+/// Copies have their own undo stacks. The master and its history are never
+/// used as scratch space, even for preview or export.
+priv fn update_version(home: str, name: str, before: Work, after: Option<Work>, dry: bool) needs { std.sys.Fs } fails { Refusal } {
+    let items = versions(home,before.id)?
+    let k = for i in 0..items.len() { if items[i].name == name { break i } }
+        else { fail Refusal { code: "not-found", message: "No version named $name for this photo." } }
+    let .Some(old) = read_line(items[k].line) else { fail Refusal { code: "unreadable", message: "Invalid saved copy." } }
+    if old.1.edit != before.edit { fail Refusal { code: "conflict", message: "The saved copy changed. Review it before retrying." } }
+    if after is .Some(w) {
+        if items[k].past.len() == 100 { let _ = items[k].past.remove(0) ?? "" }
+        let prior = std.mem.replace(mut items[k].line,version_line(w))
+        items[k].past.push(move prior)
+    } else {
+        let prior = items[k].past.pop() ?? { fail Refusal { code: "nothing-to-undo", message: "No earlier edit for this copy." } }
+        items[k].line = move prior
+    }
+    if dry { return }
+    let .Some(next) = read_line(items[k].line) else { fail Refusal { code: "unreadable", message: "Invalid copy history." } }
+    if (try assets_for(home,next.1.edit)).ok() is .None {
+        fail Refusal { code: "unreadable", message: "Recover the copy's masks or LUT before saving." }
+    }
+    save_versions(home,before.id,items)?
+}
+
+pub fn version_edit(home: str, id: u64, name: str) -> Edit needs { std.sys.Fs } fails { Refusal } {
+    for v in versions(home,id)? {
+        if v.name != name { continue }
+        let .Some(entry) = read_line(v.line) else { break }
+        let e = entry.1.edit
+        if (try assets_for(home, e)).ok() is .None {
+            fail Refusal { code: "unreadable", message: "Recover this version's masks or LUT before restoring it." }
+        }
+        return e
+    }
+    fail Refusal { code: "not-found", message: "No version named $name for this photo." }
+}

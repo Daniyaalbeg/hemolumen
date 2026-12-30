@@ -31,9 +31,10 @@ pub enum Kind {
     Store
 }
 
+pub enum Analysis { Match(str), Generate(u64), Select(str) }
+
 pub struct Job {
-    operation: str = ""
-    layer: u64 = 0
+    analysis: Option<Analysis> = .None
     cx: f32 = 0.5, cy: f32 = 0.5
     output: Output = Output {}
     entries: Vec<Sample> = []
@@ -68,7 +69,7 @@ pub enum Done {
     Contact { photo: u64, serial: u64, pics: Vec<Pic> }
     Index(Vec<Indexed>)
     Stored { batch: u64, ok: bool }
-    Found { photos: Vec<str>, last: bool }
+    Found { photos: Vec<str>, last: bool, skipped: u64 = 0 }
     Pic { kind: Kind, photo: u64, id: u64, edit: Edit, pic: Pic, fresh: bool = false }
     Developed { photo: u64, id: u64, turns: u64, lens: Fix, full: bool, scene: Scene, base: f32, shot: Shot, took: u64 }
     Looks { photo: u64, edit: Edit, pics: Vec<Pic> }
@@ -219,10 +220,10 @@ pub fn is_raw(name: str) -> bool {
 }
 
 /// What is in one folder: its RAW files in order, and the folders in it, last one first.
-priv fn look_in(folder: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+priv fn look_in(folder: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let found: Vec<str> = []
     let deeper: Vec<str> = []
-    for e in std.sys.Fs.list(folder) ?? [] {
+    for e in std.sys.Fs.list(folder)? {
         if e.name.starts_with(".") { continue }
         if e.kind is .Dir { deeper.push(std.path.join(folder, e.name)) }
         else if is_raw(e.name) { found.push(std.path.join(folder, e.name)) }
@@ -232,35 +233,38 @@ priv fn look_in(folder: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
     deeper.reverse()
     (move found, move deeper)
 }
-priv const DEEPEST: u64 = 12
+// Only actual directories go on the stack, never links back to an ancestor.
+priv struct Scan { folders: Vec<str>, skipped: Vec<str> = [] }
 
-/// Every RAW file under a folder, in the order the window lists them.
-pub fn raws_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn Scan.next(mut scan: Scan) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Ok(folder) = try scan.folders.pop() else { return .None }
+    let (found, deeper) = look_in(folder) ?? { scan.skipped.push(folder.clone()); return .Some([]) }
+    for f in move deeper { scan.folders.push(move f) }
+    .Some(move found)
+}
+
+pub fn raws_in(path: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let scan = Scan { folders: [path.clone()] }
     let out: Vec<str> = []
-    let folders: Vec<(str, u64)> = [(path.clone(), 0u64)]
-    while (try folders.pop()).ok() is .Some(at) {
-        let (found, deeper) = look_in(at.0)
-        if at.1 < DEEPEST { for f in deeper { folders.push((f.clone(), at.1 + 1)) } }
-        for f in move found { out.push(move f) }
+    while scan.next() is .Some(files) {
+        for f in move files { out.push(move f) }
     }
-    move out
+    (move out, move scan.skipped)
 }
 
 /// List the RAW files under `path`, sending each folder's files as soon as they are known.
 priv fn search(path: str, round: u64, desk: std.sync.Shared<std.sync.Mutex<Desk>>, out: std.sync.Channel<Sent>, bell: i32) needs { std.sys.Fs, Bell } {
-    let folders: Vec<(str, u64)> = [(path.clone(), 0u64)]
-    while (try folders.pop()).ok() is .Some(at) {
+    let scan = Scan { folders: [path.clone()] }
+    while scan.next() is .Some(found) {
         // Another folder was opened: stop looking through this one.
         let replaced = std.sync.Shared.with_mutex(desk) { mut d => d.search is .Some(_) }
         if replaced { return }
-        let (found, deeper) = look_in(at.0)
-        if at.1 < DEEPEST { for f in deeper { folders.push((f.clone(), at.1 + 1)) } }
         if found.len() > 0 {
             let _ = out.send(Sent { round, done: .Found { photos: move found, last: false } })
             Bell.ring(bell)
         }
     }
-    let _ = out.send(Sent { round, done: .Found { photos: [], last: true } })
+    let _ = out.send(Sent { round, done: .Found { photos: [], last: true, skipped: scan.skipped.len() } })
     Bell.ring(bell)
 }
 

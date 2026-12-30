@@ -1,7 +1,10 @@
 namespace hemolumen
 
 /// Goes up when `Ask` or `Reply` changes, in case an older window is still open.
-pub const SPEECH: u64 = 3
+pub const SPEECH: u64 = 5
+
+@derive(Copy, Eq, std.Json)
+pub enum VersionOp { Save, Edit, Undo }
 
 /// A photo something is asked for: where it is, with and without links followed, and its fingerprint.
 @derive(std.Json)
@@ -15,6 +18,11 @@ pub struct Ask {
     pub path: str = ""
     pub real: str = ""
     pub photos: Vec<Target> = []
+    /// For work derived from one image. The writer must still see this exact snapshot.
+    pub expected: str = ""
+    pub version_op: VersionOp = .Save
+    pub version_source: str = ""
+    pub version_expected: str = ""
     /// The edit to start from, as a line of the saved file, and whether its crop and turns come along.
     pub base: str = ""
     pub masks: Option<u64> = .None

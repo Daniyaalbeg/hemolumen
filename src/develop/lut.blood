@@ -79,13 +79,18 @@ priv fn lut_sample(l: Lut, p: [f32; 3]) -> [f32; 3] {
 
 // Compose into the existing 33³ table. No new pass over the image, even for full-size exports.
 priv fn styled(e: Edit, scene: Scene, base: f32, assets: Assets, srgb: bool) -> Recipe needs { std.tasks.Tasks } {
-    let r = target_recipe(e, scene.cam, scene.white, base, srgb, assets.profile)
+    style_with_cube(e,scene,base,assets,srgb,[])
+}
+
+priv fn style_with_cube(e: Edit, scene: Scene, base: f32, assets: Assets, srgb: bool, move table: Vec<f32>) -> Recipe needs { std.tasks.Tasks } {
+    let composed = !table.is_empty()
+    let r = target_recipe(e, scene.cam, scene.white, base, srgb, assets.profile,move table)
     r.deep = assets.deep
     if (e.masks != 0 || assets.preview) && !assets.layers.is_empty() {
         r.local = LocalGrade { layers: assets.layers.clone(), turns: e.turns, crop: e.crop, overlay: assets.overlay }
     }
     let lut = assets.lut
-    if e.lut == 0 || lut.edge == 0 || e.strength == 0.0 { return move r }
+    if composed || e.lut == 0 || lut.edge == 0 || e.strength == 0.0 { return move r }
     let mix = e.strength * 0.01
     std.tasks.par_for_chunks_mut(mut r.cube, SIDE * SIDE * 4) { _, mut row =>
         for j in 0..row.len() / 4 {

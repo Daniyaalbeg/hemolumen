@@ -13,7 +13,15 @@ priv const VERSION: str = "0.1.0"
 
 priv struct Command { name: str, args: str, about: str, options: str = "", more: str = "" }
 
-priv const COMMANDS: [Command; 23] = [
+priv const COMMANDS: [Command; 31] = [
+    Command { name: "people", args: "[PHOTO]", about: "Confirm or forget a face label, list people or suggest more matches", options: "face name forget limit" }
+    Command { name: "relink", args: "OLD_FOLDER NEW_FOLDER", about: "Repoint indexed originals after checking every fingerprint", options: "dry-run" }
+    Command { name: "xmp", args: "PHOTO", about: "Import ratings and keywords or write a new sidecar", options: "import output" }
+    Command { name: "similar", args: "PHOTO", about: "Find visually similar photos or face crops in the local index", options: "face limit" }
+    Command { name: "tag", args: "PHOTO...", about: "Classify photos locally and index suggested tags and face counts", options: "dry-run visual keyword" }
+    Command { name: "versions", args: "PHOTO", about: "Create, edit, undo or restore virtual copies", options: "save apply edit undo variant preset masks" }
+    Command { name: "backup", args: "", about: "Verify and back up library data with the window closed" }
+    Command { name: "recover", args: "[FILE]", about: "List recovery copies, or restore one library file", options: "previous dry-run", more: "With no file, list protected names. Choose a name, e.g. edits.tsv. Close the window to restore. --dry-run checks the copy and --previous chooses the older generation." }
     Command { name: "calibrate", args: "PHOTO", about: "Save the current primary adjustments for this camera model" }
     Command { name: "cull", args: "PHOTO|FOLDER...", about: "Rank bursts and similar photos by focus and estimated blinks without changing flags" }
     Command { name: "masks", args: "PHOTO", about: "Print the local adjustment layers as JSON", more: "Save this array to a file and apply it with set --masks FILE." }
@@ -21,7 +29,7 @@ priv const COMMANDS: [Command; 23] = [
     Command { name: "presets", args: "[PHOTO]", about: "List, save, star or share recipes and LUTs", options: "save import favorite unfavorite share output force favorites", more: "Use --save NAME PHOTO to save its current grade, --import FILE for a .cube or .hrecipe, or --share NAME -o FILE.hrecipe. Use --favorite NAME and --unfavorite NAME to change stars." }
     Command { name: "list", args: "[FOLDER|PHOTO...]", about: "Photos with their marks and settings", options: "picks rejects unmarked edited unedited from limit", more: "Without a folder this is the one open in the window, or the last one that was. It stops at 200 photos unless --limit says otherwise; --limit 0 is all of them." }
     Command { name: "info", args: "PHOTO...", about: "Everything about a photo: camera, lens, settings, and how bright it comes out", options: "picks rejects unmarked edited unedited from limit" }
-    Command { name: "render", args: "PHOTO [NAME=VALUE...]", about: "Make a JPEG of a photo to look at, and say how bright it is", options: "output force size before at preset scope proof profile clip", more: "It shows the photo as the window and an export would. Settings given here are tried out on top of the photo's own, not saved; with --before, on top of none. The file goes to a temporary folder unless -o says where." }
+    Command { name: "render", args: "PHOTO [NAME=VALUE...]", about: "Make a JPEG of a photo to look at, and say how bright it is", options: "output force size before at preset scope proof profile clip variant", more: "It shows the photo as the window and an export would. Settings given here are tried out on top of the photo's own, not saved; with --before, on top of none. The file goes to a temporary folder unless -o says where." }
     Command { name: "sheet", args: "[FOLDER|PHOTO...] [NAME=VALUE...]", about: "Many photos on one numbered JPEG", options: "picks rejects unmarked edited unedited from limit output force columns cell looks recipes favorites preset", more: "Preview settings without saving them. Use --looks for Natural and the 20 film looks, or --recipes to compare your grades on a single RAW. Photo and recipe sheets default to 24 cells. Use --from to skip cells." }
     Command { name: "set", args: "PHOTO... [NAME=VALUE...]", about: "Change settings", options: "picks rejects unmarked edited unedited dry-run preset masks auto generate match calibration", more: "NAME+=VALUE and NAME-=VALUE add and subtract, and NAME=default puts one back. Run `hemolumen settings` for the names. Several settings are one change: all of them or none." }
     Command { name: "reset", args: "PHOTO...", about: "Put every setting back, except turns", options: "picks rejects unmarked edited unedited dry-run" }
@@ -30,7 +38,7 @@ priv const COMMANDS: [Command; 23] = [
     Command { name: "reject", args: "PHOTO...", about: "Mark as rejected; the file stays where it is", options: "unmarked edited unedited dry-run" }
     Command { name: "unmark", args: "PHOTO...", about: "Take the mark off", options: "picks rejects edited unedited dry-run" }
     Command { name: "undo", args: "", about: "Take back the last command that changed something", more: "Run it again for the one before, up to 100 back. Photos changed again since are left alone." }
-    Command { name: "export", args: "PHOTO... --to FOLDER", about: "Export JPEG, 16-bit TIFF or PNG, or HEIF", options: "picks rejects unmarked edited unedited to size quality format profile metadata", more: "Full size unless --size gives the longest side. It never writes over a file: a taken name gets a number." }
+    Command { name: "export", args: "PHOTO... --to FOLDER", about: "Export JPEG, 16-bit TIFF or PNG, or HEIF", options: "picks rejects unmarked edited unedited to size quality format profile metadata name watermark save-settings settings resume variant", more: "Full size unless --size gives the longest side. It never writes over a file: a taken name gets a number." }
     Command { name: "open", args: "FOLDER|PHOTO", about: "Show a folder or a photo in the window, opening it if need be" }
     Command { name: "status", args: "", about: "What the window is showing" }
     Command { name: "quit", args: "", about: "Save and close the window" }
@@ -41,7 +49,21 @@ priv const COMMANDS: [Command; 23] = [
 
 priv struct Option1 { name: str, value: str = "", about: str }
 
-priv const OPTIONS: [Option1; 42] = [
+priv const OPTIONS: [Option1; 56] = [
+    Option1 { name: "forget", about: "Remove a confirmed label from one face" }
+    Option1 { name: "edit", value: "NAME", about: "Change settings on a named copy only" }
+    Option1 { name: "undo", value: "NAME", about: "Undo the last edit to a named copy" }
+    Option1 { name: "visual", about: "Index local image and face-crop features for similarity search" }
+    Option1 { name: "face", value: "N", about: "Find similar face crops, numbered from the left starting at 1" }
+    Option1 { name: "keyword", value: "TEXT", about: "Add a manual keyword instead of classifying" }
+    Option1 { name: "name", value: "TEXT", about: "Person name or export filename stem using {name} or {index}" }
+    Option1 { name: "watermark", value: "TEXT", about: "Draw a text watermark at bottom right" }
+    Option1 { name: "settings", value: "FILE", about: "Use a saved export settings file" }
+    Option1 { name: "save-settings", value: "FILE", about: "Save reusable export options to a new JSON file" }
+    Option1 { name: "resume", about: "Record completed exports and reuse verified files on subsequent runs" }
+    Option1 { name: "apply", value: "NAME", about: "Restore a named edit" }
+    Option1 { name: "variant", value: "NAME", about: "Read a named version without changing the active edit" }
+    Option1 { name: "previous", about: "Choose the previous backup" }
     Option1 { name: "format", value: "TYPE", about: "jpeg (default), tiff, png or heif" }
     Option1 { name: "profile", value: "SPACE", about: "srgb (default), p3 or adobe-rgb" }
     Option1 { name: "metadata", about: "Include camera and exposure EXIF without GPS" }
@@ -53,8 +75,8 @@ priv const OPTIONS: [Option1; 42] = [
     Option1 { name: "proof", value: "ICC", about: "Soft proof through a printer and paper profile" }
     Option1 { name: "clip", about: "Show clipped highlights and shadows on the preview" }
     Option1 { name: "masks", value: "FILE", about: "Replace local adjustments with a JSON array (empty array clears)" }
-    Option1 { name: "save", value: "NAME", about: "Save the photo's grade, without crop or rotation" }
-    Option1 { name: "import", value: "FILE", about: "Add a .cube or .hrecipe" }
+    Option1 { name: "save", value: "NAME", about: "Save a recipe or named edit version" }
+    Option1 { name: "import", value: "FILE", about: "Import a .cube, .hrecipe or XMP sidecar" }
     Option1 { name: "share", value: "NAME", about: "Export a portable .hrecipe file including any LUT" }
     Option1 { name: "favorite", value: "NAME", about: "Star a recipe" }
     Option1 { name: "unfavorite", value: "NAME", about: "Remove a recipe star" }
@@ -164,7 +186,7 @@ priv fn read_line(args: Vec<str>) -> Line needs { std.sys.Fs } fails { hemolumen
     for m in ["picks", "rejects", "unmarked"] { if l.has(m) { marks += 1 } }
     if marks > 1 { fail usage("Only one of --picks, --rejects and --unmarked at a time.") }
     if l.has("edited") && l.has("unedited") { fail usage("Only one of --edited and --unedited at a time.") }
-    if l.set.len() > 0 && l.verb != "set" && l.verb != "render" && l.verb != "sheet" { fail usage("`${l.verb}` doesn't take settings such as ${l.set[0]}. Use `hemolumen set`.") }
+    if l.set.len() > 0 && l.verb != "set" && l.verb != "render" && l.verb != "versions" && l.verb != "sheet" { fail usage("`${l.verb}` doesn't take settings such as ${l.set[0]}. Use `hemolumen set`.") }
     move l
 }
 
@@ -211,9 +233,10 @@ priv fn passes(l: Line, w: hemolumen.Work) -> bool {
 priv fn saved(home: str) -> hemolumen.Book needs { Hands } fails { hemolumen.Refusal } {
     let r = hemolumen.ask(home, hemolumen.Ask { act: "save" })
     if !r.ok && r.code != "not-running" { fail hemolumen.Refusal { code: r.code.clone(), message: r.message.clone() } }
-    let at = std.path.join(home, "edits.tsv")
-    if !(std.sys.Fs.exists(at) ?? false) { return hemolumen.Book {} }
-    try { hemolumen.read_book(std.sys.Fs.read_text(at)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail hemolumen.Refusal { code: "unreadable", message: "The saved edits in $at can't be read." } }
+    try { hemolumen.load_edits(home)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | hemolumen.Unreadable { .. } =>
+            fail hemolumen.Refusal { code: "unreadable", message: "Saved edits or undo history in $home are unreadable. Use hemolumen recover to inspect backups." }
+    }
 }
 
 /// The folder in the window, or the last one that was.
@@ -241,7 +264,11 @@ priv fn gather(l: Line, words: Vec<str>, home: str, from: u64, limit: u64) -> Ba
         let kind = try { Option<std.sys.FileKind>.Some(std.sys.Fs.stat(real)?.kind) } catch { std.sys.IoError { .. } => .None }
         let .Some(is) = kind else { fail hemolumen.Refusal { code: "not-found", message: "There is nothing at $path." } }
         if is is .Dir {
-            for p in hemolumen.raws_in(path) { if seen.insert(p.clone()) { paths.push(p.clone()) } }
+            let (found, skipped) = hemolumen.raws_in(path)
+            if !skipped.is_empty() {
+                fail hemolumen.Refusal { code: "incomplete-scan", message: "Could not scan ${std.text.join(skipped, ", ")}. Check access and reconnect missing drives." }
+            }
+            for p in found { if seen.insert(p.clone()) { paths.push(p.clone()) } }
             continue
         }
         if !hemolumen.is_raw(std.path.file_name(path) ?? "") { fail hemolumen.Refusal { code: "not-raw", message: "$path isn't a RAW photo." } }
@@ -342,7 +369,7 @@ priv fn typed(l: Line) -> str {
     if out.len() > 160 { out[0..out.floor_char_boundary(160)].clone() } else { move out }
 }
 
-priv fn do_change(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
+priv fn do_change(l: Line, home: str, move pinned: Option<Found>) needs { Hands } fails { hemolumen.Refusal } {
     let q = hemolumen.Ask { act: "change", base: l.preset.clone(), lut: l.lut, masks: l.masks, set: l.set.clone(), dry: l.has("dry-run"), label: typed(l) }
     let shaped = check_settings(l.set)?
     let words = l.words.clone()
@@ -364,7 +391,11 @@ priv fn do_change(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal 
         }
     }
     if words.is_empty() { fail usage("Say which photos: a folder, one or more files, or `current` for the one in the window.") }
-    let b = gather(l, words, home, 0, 0)?
+    // A folder, selection or `current` can point elsewhere after inference.
+    let b = if move pinned is .Some(f) {
+        q.expected = hemolumen.revision(f.path, f.work)
+        Batch1 { photos: [move f], total: 1 }
+    } else { gather(l, words, home, 0, 0)? }
     for f in b.photos { q.photos.push(f.target(if shaped { shape_of(f.path, f.work.edit)? } else { 0.0 })) }
     let r = if b.photos.is_empty() { hemolumen.Reply {} } else { hemolumen.ask(home, q) }
     if !r.ok { fail hemolumen.Refusal { code: r.code.clone(), message: r.message.clone() } }
@@ -395,28 +426,6 @@ priv fn do_undo(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } 
     if !r.ok { fail hemolumen.Refusal { code: r.code.clone(), message: r.message.clone() } }
     if l.has("json") { answer(l, "\"undone\":${quote(r.message)},\"changed\":${r.changed},\"left_alone\":${r.same}"); return }
     std.sys.Stdio.eprintln("Took back \"${r.message}\" on ${many(r.changed, "photo")}${if r.same > 0 { "; ${many(r.same, "photo")} changed since and left alone" } else { "" }}.")
-}
-
-priv fn do_export(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
-    if l.words.is_empty() || !l.has("to") { fail usage("`export` takes photos and a folder: hemolumen export PHOTO... --to FOLDER") }
-    let side = l.number("size", 0, 16, 20000)?
-    let output = output_options(l, side)?
-    let folder = hemolumen.absolute(l.value("to"))
-    let b = gather(l, l.words, home, 0, 0)?
-    if b.photos.is_empty() { fail hemolumen.Refusal { code: "not-found", message: "No RAW photos there${if l.on.len() > 1 { " that match" } else { "" }}." } }
-    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => fail hemolumen.Refusal { code: "not-saved", message: "Can't make the folder $folder." } }
-    let done: Vec<str> = []
-    let failed: Vec<str> = []
-    let taken: Vec<str> = []
-    for f in b.photos {
-        let to = hemolumen.free_name(folder, std.path.file_name(f.path) ?? "photo.raw", taken, output.suffix())
-        let went = (try hemolumen.export_photo(f.path, home, f.work.edit, output, to, .Blood)).ok()
-        let .Some(size) = went else { failed.push(f.path.clone()); std.sys.Stdio.eprintln("hemolumen: couldn't export ${f.path}"); continue }
-        taken.push(to.clone())
-        if l.has("json") { done.push("{\"path\":${quote(f.path)},\"file\":${quote(to)},\"width\":${size.0},\"height\":${size.1}}") } else { tell(to) }
-    }
-    if l.has("json") && failed.is_empty() { answer(l, "\"files\":[${std.text.join(done, ",")}]${skipped_json(b)}") }
-    if failed.len() > 0 { fail hemolumen.Refusal { code: "failed", message: "${many(failed.len(), "photo")} of ${b.photos.len()} couldn't be exported to $folder: ${std.text.join(failed, ", ")}" } }
 }
 
 // ---- The window ----
@@ -549,21 +558,30 @@ pub fn run(args: Vec<str>) -> u8 needs { hemolumen.Metal, Hands } {
         help(about)
         return 0
     }
-    try { act(args)?; 0u8 } catch { hemolumen.Refusal { code, message } => sorry(json, hemolumen.Refusal { code, message }) }
+    try { act(args)? } catch { hemolumen.Refusal { code, message } => sorry(json, hemolumen.Refusal { code, message }) }
 }
 
-priv fn act(args: Vec<str>) needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
+priv fn act(args: Vec<str>) -> u8 needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
     let l = read_line(args)?
-    if l.has("help") { help(command(l.verb)); return }
+    if l.has("help") { help(command(l.verb)); return 0 }
     let home = hemolumen.home_dir()
     if l.has("preset") {
         let preset = hemolumen.named_style(home, l.value("preset"))?
         l.preset = preset.line.clone()
         l.lut = preset.lut
     }
-    if l.has("auto") || l.has("generate") || l.has("match") || l.has("calibration") { automatic_options(mut l,home)? }
+    let pinned: Option<Found> = if l.has("auto") || l.has("generate") || l.has("match") || l.has("calibration") {
+        .Some(automatic_options(mut l, home)?)
+    } else { .None }
     if l.has("masks") { l.masks = .Some(import_layers(l, home)?) }
     match l.verb {
+        "people" => do_people(l,home)?
+        "similar" => do_similar(l,home)?
+        "tag" => do_tags(l,home)?
+        "relink" => do_relink(l,home)?
+        "xmp" => do_xmp(l,home)?
+        "versions" => do_versions(l, home)?
+        "backup" | "recover" => do_recovery(l, home)?
         "masks" => print_layers(l, home)?
         "calibrate" => save_camera(l,home)?
         "cull" => do_cull(l, home)?
@@ -574,15 +592,16 @@ priv fn act(args: Vec<str>) needs { hemolumen.Metal, Hands } fails { hemolumen.R
         "render" => do_render(l, home)?
         "sheet" => do_sheet(l, home)?
         "undo" => do_undo(l, home)?
-        "export" => do_export(l, home)?
+        "export" => return do_export(l, home)?
         "open" => do_open(l, home)?
         "status" => do_status(l, home)?
         "quit" => do_quit(l, home)?
         "settings" => do_settings(l)?
         "looks" => do_looks(l)
         "skill" => tell(SKILL.trim())
-        _ => do_change(l, home)?
+        _ => do_change(l, home, move pinned)?
     }
+    0
 }
 
 priv fn do_library(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
@@ -591,14 +610,7 @@ priv fn do_library(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal
     let limit = l.number("limit", 200, 0, 100000000)?
     let collection = l.value("collection")
     let terms = hemolumen.lower_text(std.text.join(l.words, " ")).split(" ")
-    let reply = hemolumen.ask(home, hemolumen.Ask { act: "library" })
-    if !reply.ok && reply.code != "not-running" { fail hemolumen.Refusal { code: reply.code.clone(), message: reply.message.clone() } }
-    let file = std.path.join(home, "library.json")
-    let catalog = hemolumen.Catalog {}
-    if std.sys.Fs.exists(file) ?? false {
-        try { catalog = std.json.decode_bytes<hemolumen.Catalog>(std.sys.Fs.read(file)?)? }
-        catch { std.sys.IoError { .. } | std.json.Bad { .. } => fail hemolumen.Refusal { code: "unreadable", message: "Couldn't read the photo library." } }
-    }
+    let catalog = catalog_for(home)?
     let rows: Vec<str> = []
     let total: u64 = 0
     for r in catalog.photos {
@@ -608,7 +620,7 @@ priv fn do_library(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal
         total += 1
         if total <= from || limit > 0 && total > from + limit { continue }
         if l.has("json") {
-            rows.push("{\"path\":${quote(r.path)},\"camera\":${or_null(r.camera)},\"lens\":${or_null(r.lens)},\"taken\":${or_null(r.date)},\"iso\":${r.iso},\"stars\":${r.stars},\"collections\":${std.json.encode(r.albums)}}")
+            rows.push("{\"path\":${quote(r.path)},\"camera\":${or_null(r.camera)},\"lens\":${or_null(r.lens)},\"taken\":${or_null(r.date)},\"iso\":${r.iso},\"stars\":${r.stars},\"keywords\":${std.json.encode(r.keywords)},\"tags\":${std.json.encode(r.tags)},\"faces\":${r.faces},\"people\":${std.json.encode(r.people)},\"collections\":${std.json.encode(r.albums)}}")
         } else { tell("${r.path}  ${r.stars}★  ${r.camera}  ${r.lens}  ${r.date}  ISO ${r.iso}") }
     }
     if l.has("json") { answer(l, "\"total\":$total,\"from\":$from,\"photos\":[${std.text.join(rows, ",")}]") }

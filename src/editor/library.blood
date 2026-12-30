@@ -41,13 +41,11 @@ priv fn Library.slot(mut l: Library, path: str) -> u64 {
 priv fn load_library(mut a: App, home: str) needs { std.sys.Fs } {
     a.lib.cache = std.path.join(home, "previews-v1")
     let _ = std.sys.Fs.make_dir_all(a.lib.cache) ?? ()
-    let file = std.path.join(home, "library.json")
-    if !(std.sys.Fs.exists(file) ?? false) { return }
     try {
-        a.lib.data = std.json.decode_bytes<Catalog>(std.sys.Fs.read(file)?)?
+        a.lib.data = read_catalog(home)?
         for i in 0..a.lib.data.photos.len() { a.lib.paths.insert(a.lib.data.photos[i].path.clone(), i) }
     } catch {
-        std.sys.IoError { .. } | std.json.Bad { .. } => {
+        std.sys.IoError { .. } | Unreadable { .. } => {
             a.lib.writable = false
             a.note = "Could not read the library. Library changes won't be saved."
         }
@@ -103,10 +101,10 @@ priv fn belongs(path: str, folder: str) -> bool {
 }
 
 priv fn list_photo(mut a: App, mut e: Eye, path: str, offline: bool) {
-    let at = place(path)
-    let _ = e.here.insert(std.hash.fnv1a(at))
     let slot = a.lib.slot(path)
     let id = a.lib.data.photos[slot].id
+    let at = e.book.location(id,path)
+    let _ = e.here.insert(std.hash.fnv1a(at))
     let work = if id == 0 { e.book.guess(at) } else { e.book.exactly(id, at) ?? Work { id } }
     a.photos.push(Photo { path: path.clone(), name: std.path.file_name(path) ?? path.clone(), work, slot, offline, sure: offline && id != 0 })
 }
@@ -150,6 +148,11 @@ priv fn indexed(mut a: App, mut e: Eye, move rows: Vec<Indexed>) {
         if move row.card is .Some(c) {
             let r = Record { path: a.photos[i].path.clone(), id: row.id, modified: row.modified, size: row.size, camera: move c.camera, lens: move c.lens, date: move c.taken, iso: c.iso }
             if row.legacy_rgb || a.lib.data.photos[n].id == 0 || a.lib.data.photos[n].id == r.id {
+                r.origin = a.lib.data.photos[n].origin.clone()
+                r.people = a.lib.data.photos[n].people.clone()
+                r.keywords = a.lib.data.photos[n].keywords.clone()
+                r.tags = a.lib.data.photos[n].tags.clone()
+                r.faces = a.lib.data.photos[n].faces
                 r.stars = a.lib.data.photos[n].stars
                 r.albums = a.lib.data.photos[n].albums.clone()
             }

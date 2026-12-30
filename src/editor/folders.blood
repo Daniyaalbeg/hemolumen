@@ -1,11 +1,12 @@
 namespace hemolumen
 
 priv fn load_book(mut e: Eye, mut a: App, home: str) needs { std.sys.Fs } {
-    let at = std.path.join(home, "edits.tsv")
-    if !(std.sys.Fs.exists(at) ?? false) { return }
-    try { e.book = read_book(std.sys.Fs.read_text(at)?) } catch {
-        // Never write over edits that couldn't be read.
-        std.sys.IoError { .. } | std.Malformed { .. } => { e.can_save = false; a.note = "Saved edits can't be read, so new ones won't be saved" }
+    try { e.book = load_edits(home)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | Unreadable { .. } => {
+            e.can_save = false
+            a.read_only = true
+            a.note = "Saved edits unreadable · use hemolumen recover"
+        }
     }
 }
 
@@ -16,7 +17,7 @@ priv fn collect_edits(a: App, mut e: Eye) -> bool {
     for p in a.photos {
         // Its file hasn't been read yet, so there is nothing to file this under. Try again shortly.
         if !p.sure { if p.touched && !p.broken { waiting = true }; continue }
-        let at = place(p.path)
+        let at = e.book.location(p.work.id,p.path)
         if !p.work.blank() || p.touched || e.book.exactly(p.work.id, at) is .Some(_) { e.book.keep(at, p.work) }
     }
     waiting
@@ -86,7 +87,7 @@ priv fn open_folder(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Sh
     a.folder = if a.lib.all { "All photos" } else { std.path.file_name(path) ?? path.clone() }
     a.folder_path = path.clone()
     a.scanning = true
-    a.note = if a.lib.writable { "" } else { "Library unavailable · changes will not be saved" }
+    a.note = if !e.can_save { "Saved edits unreadable · use hemolumen recover" } else if a.lib.writable { "" } else { "Library unavailable · changes will not be saved" }
     e.flips.clear()
     e.half = Raw {}
     e.full = Raw {}
@@ -153,8 +154,9 @@ priv fn send_export(mut a: App, desk: std.sync.Shared<std.sync.Mutex<Desk>>, whi
     for i in which {
         let to = free_name(folder, a.photos[i].name, names, a.output.suffix())
         names.push(to.clone())
-        jobs.push(Job { kind: .Export, output: a.output, home: a.styles.home.clone(), photo: i, path: a.photos[i].path.clone(), round: a.round, edit: a.photos[i].work.edit, to: move to })
+        jobs.push(Job { kind: .Export, known: a.photos[i].work.id, output: a.output, home: a.styles.home.clone(), photo: i, path: a.photos[i].path.clone(), round: a.round, edit: a.photos[i].work.edit, to: move to })
     }
+    if a.exporting == 0 { a.export_failures = 0 }
     a.exporting += jobs.len()
     std.sync.Shared.with_mutex(desk) { mut d => for j in move jobs { d.exports.push(move j) } }
 }

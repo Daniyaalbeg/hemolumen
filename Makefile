@@ -1,10 +1,12 @@
 # The app bundles LibRaw, Little CMS and their runtime dependencies.
 BREW ?= /opt/homebrew
 PYTHON ?= python3
-export MACOSX_DEPLOYMENT_TARGET := 26.0
 .NOTPARALLEL:
 APP := build/Hemolumen.app/Contents
 LIBS := libraw/lib/libraw_r.25.dylib libomp/lib/libomp.dylib jpeg-turbo/lib/libjpeg.8.dylib little-cms2/lib/liblcms2.2.dylib
+
+# Honor the newest required runtime among the libraries actually being linked.
+export MACOSX_DEPLOYMENT_TARGET := $(shell $(PYTHON) scripts/bundle-os.py --target $(addprefix $(BREW)/opt/,$(LIBS)))
 
 # Where `make install-cli` puts the `hemolumen` command. It has to be on your PATH.
 BIN ?= $(HOME)/.local/bin
@@ -14,7 +16,7 @@ all: app
 
 # Without --lto, Blood 0.0.23 calls small functions of its standard library (is_nan, to_f16) once per
 # pixel instead of building them into the loops, and a photo takes about 15% more work.
-build/hemolumen: src/*/*.blood native/*.c native/*.m native/*.h package.blood package.lock Makefile
+build/hemolumen: src/*/*.blood native/*.c native/*.m native/*.h scripts/bundle-os.py package.blood package.lock Makefile
 	mkdir -p build
 	blood build hemolumen.main --lto thin -o $@
 
@@ -31,6 +33,7 @@ app: build/hemolumen packaging/Info.plist
 	  otool -L $$f | awk '/\/opt\/homebrew|\/usr\/local/{print $$1}' | while read d; do \
 	    install_name_tool -change $$d @executable_path/../Frameworks/$$(basename $$d) $$f 2>/dev/null; done; done
 	for f in $(APP)/Frameworks/*.dylib; do install_name_tool -id @executable_path/../Frameworks/$$(basename $$f) $$f 2>/dev/null; codesign --force --sign - $$f; done
+	$(PYTHON) scripts/bundle-os.py "$(APP)" "$(REQUIRE_MACOS)"
 	codesign --force --sign - build/Hemolumen.app
 	codesign --verify --strict --deep build/Hemolumen.app
 
@@ -66,6 +69,7 @@ check-live: build/hemolumen
 
 check: build/hemolumen
 	blood check
+	$(PYTHON) scripts/check-google.py
 	$(PYTHON) scripts/lint.py
 	$(PYTHON) scripts/architecture.py
 	blood test
@@ -98,3 +102,12 @@ check-window: app
 
 verify: check app
 	$(PHOTO_CHECK) all
+
+# For a trusted Apple silicon runner with Metal, Xcode, uv and installed models.
+.PHONY: verify-hardware check-quality
+verify-hardware: REQUIRE_METAL=1
+verify-hardware: verify check-models check-quality
+
+check-quality: app
+	VECLIB_MAXIMUM_THREADS=1 uv run --no-project --python 3.12 --with numpy==2.5.5 --with scipy==1.18.1 scripts/train-denoise.py --check
+	uv run --no-project --python 3.12 --with numpy==2.5.5 --with Pillow==13.0.0 scripts/check-film.py --app "$(APP)/MacOS/Hemolumen"

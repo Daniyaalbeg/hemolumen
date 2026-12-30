@@ -112,7 +112,9 @@ priv fn do_render(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { h
         aim = .Close { x: x.to_f32(), y: y.to_f32() }
     }
     let f = one(l, home)?
-    let from = if l.has("before") { hemolumen.Work { edit: f.work.edit.as_shot(), ..f.work } } else { f.work }
+    if l.has("variant") && l.has("before") { fail usage("Choose --variant or --before.") }
+    let from = if l.has("variant") { hemolumen.Work { edit: hemolumen.version_edit(home, f.card.id, l.value("variant"))?, ..f.work } }
+        else if l.has("before") { hemolumen.Work { edit: f.work.edit.as_shot(), ..f.work } } else { f.work }
     let w = trying(l, f, from, shaped)?
     let what = std.bytes.Bytes.new()
     hemolumen.write_line(mut what, f.path, w)
@@ -125,7 +127,7 @@ priv fn do_render(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { h
     put_picture(s.pic, to, 92)?
     let n = hemolumen.numbers_of(s.pic)
     if l.has("json") {
-        answer(l, "\"file\":${quote(to)},\"width\":${s.pic.w},\"height\":${s.pic.h},\"path\":${quote(f.path)},\"settings\":${settings_json(w.edit)},\"saved\":${if l.set.len() == 0 && !l.has("before") && !l.has("preset") { "true" } else { "false" }},\"numbers\":${numbers_json(n)}")
+        answer(l, "\"file\":${quote(to)},\"width\":${s.pic.w},\"height\":${s.pic.h},\"path\":${quote(f.path)},\"settings\":${settings_json(w.edit)},\"saved\":${if l.set.len() == 0 && !l.has("before") && !l.has("variant") && !l.has("preset") { "true" } else { "false" }},\"numbers\":${numbers_json(n)}")
     } else {
         tell(to)
         std.sys.Stdio.eprintln("${s.pic.w} x ${s.pic.h}; ${numbers_text(n)}")

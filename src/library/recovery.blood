@@ -1,0 +1,284 @@
+namespace hemolumen
+
+// Only library-owned basenames may be backed up or restored. The checksum
+// covers the name too, so two valid copies cannot be swapped accidentally.
+priv const BACKUPS: str = "backups-v1"
+priv fn protected_name(name: str) -> bool {
+    if name == "edits.tsv" || name == "library.json" || name == "presets.json" || name == "undo.tsv" { return true }
+    for spec in [("masks-v1-", ".json"), ("lut-", ".bin"), ("camera-", ".json"), ("versions-", ".json")] {
+        if !name.starts_with(spec.0) || !name.ends_with(spec.1) || name.len() <= spec.0.len() + spec.1.len() { continue }
+        let n = std.num.parse_u64(name[spec.0.len()..name.len()-spec.1.len()]) ?? { return false }
+        return name == "${spec.0}$n${spec.1}"
+    }
+    false
+}
+
+priv fn valid_catalog(c: Catalog) -> bool {
+    let paths: Set<str> = Set.new()
+    let locations: Set<str> = Set.new()
+    for r in c.photos {
+        if !std.path.is_abs(r.path) || std.path.normalize(r.path) != r.path || r.stars > 5 || !paths.insert(r.path.clone()) { return false }
+        if !r.people.is_empty() {
+            let seen: Set<u64> = Set.new()
+            for label in r.people {
+                if label.face < 1 || label.face > 8 || label.name.trim() == "" || label.name.len() > 128 || !seen.insert(label.face) { return false }
+            }
+        }
+        if r.id != 0 && !locations.insert(filed(r.id,if r.origin == "" { r.path } else { r.origin })) { return false }
+        if r.origin != "" && (!std.path.is_abs(r.origin) || std.path.normalize(r.origin) != r.origin || r.id == 0) { return false }
+    }
+    true
+}
+
+priv fn safe_data(name: str, bytes: [u8]) -> bool {
+    if name == "edits.tsv" {
+        let s = std.text.from_utf8_slice(bytes) ?? { return false }
+        return !read_book(s).damaged
+    }
+    if name == "undo.tsv" {
+        let s = std.text.from_utf8_slice(bytes) ?? { return false }
+        return valid_history(s)
+    }
+    if name.starts_with("versions-") {
+        let id = std.num.parse_u64(name[9..name.len()-5]) ?? { return false }
+        let items = std.json.decode_bytes<Vec<Version>>(bytes) ?? { return false }
+        return valid_versions(id,items)
+    }
+    if name == "library.json" {
+        let c = std.json.decode_bytes<Catalog>(bytes) ?? { return false }
+        return valid_catalog(c)
+    }
+    if name == "presets.json" {
+        let items = std.json.decode_bytes<Vec<SavedStyle>>(bytes) ?? { return false }
+        let names: Set<str> = Set.new()
+        for item in items {
+            if item.name == "" || !names.insert(item.name.clone()) || (try style_edit(item, Edit {})).ok() is .None { return false }
+        }
+        return true
+    }
+    if name.starts_with("masks-v1-") {
+        return name == "masks-v1-${mask_key(bytes)}.json" && (try read_masks(bytes)).ok() is .Some(_)
+    }
+    if name.starts_with("lut-") {
+        let id = std.hash.xxh64(bytes, 17)
+        return name == "lut-$id.bin" && (try unpack_lut(bytes, id)).ok() is .Some(_)
+    }
+    if name.starts_with("camera-") {
+        let p = std.json.decode_bytes<CameraProfile>(bytes) ?? { return false }
+        return name == "camera-${std.hash.xxh64(p.camera, 15)}.json" && p.camera != ""
+            && std.f32.abs(p.red) <= 100.0 && std.f32.abs(p.green) <= 100.0 && std.f32.abs(p.blue) <= 100.0
+    }
+    false
+}
+
+priv fn envelope(name: str, bytes: [u8]) -> std.bytes.Bytes {
+    let file = std.bytes.Bytes.new()
+    file.push_u64_le(std.hash.xxh64(bytes, std.hash.xxh64(name, 1)))
+    file.push_bytes(bytes)
+    move file
+}
+
+priv fn backup_path(home: str, name: str, previous: bool) -> str {
+    std.path.join(std.path.join(home, BACKUPS), if previous { "$name.previous" } else { "$name.latest" })
+}
+
+priv fn has_recovery(home: str, name: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists(backup_path(home,name,false)) ?? true) ||
+        (std.sys.Fs.exists(backup_path(home,name,true)) ?? true)
+}
+
+// A valid JSON value such as [] or a single surviving legacy edit row can
+// still mean the rest of the data vanished. Only v2 books check themselves.
+// Accept legacy files before their first backup, a deliberate restore of
+// either generation, or a committed primary awaiting recovery-copy promotion.
+priv fn known_copy(home: str, name: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if !has_recovery(home,name) { return true }
+    let latest = backup_path(home,name,false)
+    let previous = backup_path(home,name,true)
+    let hash = std.hash.xxh64(bytes,std.hash.xxh64(name,1))
+    for path in [latest.clone(),previous.clone(),"$latest.pending"] {
+        let copy = std.sys.Fs.read(path) ?? { continue }
+        if copy.len() == bytes.len()+8 && std.bytes.load_u64_le(copy,0) == hash && copy.view_of()[8..] == bytes {
+            return true
+        }
+    }
+    false
+}
+
+priv fn backup_bytes(home: str, name: str, previous: bool) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    if !protected_name(name) { fail Unreadable {} }
+    let file = std.sys.Fs.read(backup_path(home, name, previous))?
+    if file.len() < 8 { fail Unreadable {} }
+    let content = file.view_of()[8..]
+    if std.hash.xxh64(content, std.hash.xxh64(name, 1)) != std.bytes.load_u64_le(file, 0) || !safe_data(name, content) { fail Unreadable {} }
+    content.to_vec()
+}
+
+// First preserve the old file, then stage the new recovery copy on the same
+// volume. Only promote the staging file once the live replacement succeeded.
+// Recovery ignores staging files left behind by an interruption.
+priv fn protected_write(home: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    if !protected_name(name) || !safe_data(name, bytes) { fail Unreadable {} }
+    let path = std.path.join(home, name)
+    let latest = backup_path(home, name, false)
+    let previous = backup_path(home, name, true)
+    std.sys.Fs.make_dir_all(std.path.join(home, BACKUPS))?
+    // Immutable objects may be produced concurrently by several inference
+    // workers. No shared staging name or rotation is necessary for these.
+    let immutable = name.starts_with("masks-v1-") || name.starts_with("lut-")
+    if std.sys.Fs.exists(path)? {
+        let old = std.sys.Fs.read(path)?
+        let legacy = name == "edits.tsv" && !(std.text.from_utf8_slice(old) ?? "").starts_with(BOOK_HEADER)
+        if !immutable && (name.ends_with(".json") || legacy) && !known_copy(home,name,old) { fail Unreadable {} }
+        if !safe_data(name, old) {
+            // Re-importing exactly the same immutable asset repairs its hash-addressed file.
+            if !immutable { fail Unreadable {} }
+            std.sys.Fs.write_atomic("$latest.before-${std.hash.xxh64(old, 0)}", old)?
+            std.sys.Fs.write_atomic(latest, envelope(name, bytes))?
+            std.sys.Fs.write_atomic(path, bytes)?
+            return
+        }
+        if old.view_of() == bytes {
+            if (std.sys.Fs.read(latest) ?? []) != envelope(name,old).view_of() { std.sys.Fs.write_atomic(latest, envelope(name, old))? }
+            return
+        }
+        if immutable { fail Unreadable {} }
+        if legacy {
+            let undo = std.path.join(home,"undo.tsv")
+            if std.sys.Fs.exists(undo)? {
+                let history = std.sys.Fs.read(undo)?
+                if !safe_data("undo.tsv",history) || !known_copy(home,"undo.tsv",history) { fail Unreadable {} }
+                std.sys.Fs.write_atomic(backup_path(home,"undo.tsv",false),envelope("undo.tsv",history))?
+            }
+        }
+        // Empty legacy files have no rows to recover. Do not create a
+        // different previous generation that would block retry after a short write.
+        if !old.is_empty() { std.sys.Fs.write_atomic(previous, envelope(name, old))? }
+    } else if immutable {
+        std.sys.Fs.write_atomic(latest,envelope(name, bytes))?
+        std.sys.Fs.write_atomic(path,bytes)?
+        return
+    } else if has_recovery(home,name) {
+        // A deleted catalogue or edit book must not be replaced by a new empty one.
+        fail Unreadable {}
+    }
+    if std.sys.Fs.exists(latest)? && !(std.sys.Fs.stat(latest)?.kind is .File) { fail Unreadable {} }
+    let stage = "$latest.pending"
+    std.sys.Fs.write_atomic(stage, envelope(name, bytes))?
+    errdefer { let _ = std.sys.Fs.remove(stage) ?? () }
+    std.sys.Fs.write_atomic(path, bytes)?
+    // The primary is already committed. A failed promotion must not report
+    // a failed edit or cause a relative adjustment to be applied twice.
+    try { std.sys.Fs.rename(stage, latest)? }
+    catch {
+        std.sys.IoError { .. } => {
+            // The app library and staged copy are both intact. Try a second
+            // atomic replacement, leaving the staged copy if that fails too.
+            try { std.sys.Fs.write_atomic(latest,envelope(name,bytes))?; std.sys.Fs.remove(stage)? }
+            catch { std.sys.IoError { .. } => return }
+        }
+    }
+}
+
+pub fn recovery_files(home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(home, BACKUPS)
+    if !std.sys.Fs.exists(folder)? { return [] }
+    let seen: Set<str> = Set.new()
+    for entry in std.sys.Fs.list(folder)? {
+        if !(entry.kind is .File) { continue }
+        let suffix = if entry.name.ends_with(".latest") { 7u64 } else if entry.name.ends_with(".previous") { 9u64 } else { continue }
+        let name = entry.name[0..entry.name.len()-suffix].clone()
+        if protected_name(name) { let _ = seen.insert(move name) }
+    }
+    let files = seen.items()
+    files.sort()
+    move files
+}
+
+@derive(Copy)
+pub struct Recovery { pub previous: bool = false, pub dry: bool = false }
+
+/// Caller holds the same exclusive lock as the window and command writer.
+pub fn recover_file(home: str, name: str, options: Recovery) -> str needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let data = backup_bytes(home, name, options.previous)?
+    let path = std.path.join(home, name)
+    if options.dry { return "" }
+    let retained = ""
+    if std.sys.Fs.exists(path)? {
+        let old = std.sys.Fs.read(path)?
+        retained = "${backup_path(home, name, false)}.before-${std.hash.xxh64(old, 0)}"
+        std.sys.Fs.write_atomic(retained, old)?
+    }
+    std.sys.Fs.write_atomic(path, data)?
+    move retained
+}
+
+priv fn check_assets(present: Set<str>, edit: Edit) fails { Unreadable } {
+    if edit.masks != 0 && !present.contains("masks-v1-${edit.masks}.json") { fail Unreadable {} }
+    if edit.lut != 0 && !present.contains("lut-${edit.lut}.bin") { fail Unreadable {} }
+}
+
+// Check references before rotating any backup. Include assets only reachable
+// through a previous edit, an inactive version or a recipe. The second pass
+// verifies the content hash of each asset once, even on a large batch.
+priv fn check_references(home: str, present: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    for name in recovery_files(home)? {
+        if name != "undo.tsv" && !present.contains(name) { fail Unreadable {} }
+    }
+    for name in present.items_view() {
+        if name.starts_with("masks-") || name.starts_with("lut-") { continue }
+        let data = std.sys.Fs.read(std.path.join(home,name))?
+        if !safe_data(name,data) { fail Unreadable {} }
+        if name.ends_with(".json") && !known_copy(home,name,data) { fail Unreadable {} }
+        if name == "edits.tsv" || name == "undo.tsv" {
+            let text = std.text.from_utf8_slice(data) ?? { fail Unreadable {} }
+            if !text.starts_with(BOOK_HEADER) && !known_copy(home,name,data) { fail Unreadable {} }
+            for line in text.lines() {
+                if line.starts_with("#") { continue }
+                let .Some(entry) = read_line(line) else { fail Unreadable {} }
+                check_assets(present,entry.1.edit)?
+            }
+        } else if name == "presets.json" {
+            let items = std.json.decode_bytes<Vec<SavedStyle>>(data) ?? { fail Unreadable {} }
+            for item in items { check_assets(present,style_edit(item,Edit {})?)? }
+        } else if name.starts_with("versions-") {
+            let items = std.json.decode_bytes<Vec<Version>>(data) ?? { fail Unreadable {} }
+            for item in items {
+                let .Some(entry) = read_line(item.line) else { fail Unreadable {} }
+                check_assets(present,entry.1.edit)?
+                for line in item.past {
+                    let .Some(previous) = read_line(line) else { fail Unreadable {} }
+                    check_assets(present,previous.1.edit)?
+                }
+            }
+        }
+    }
+}
+
+/// Bring pre-existing files into the backup set without rewriting live data.
+pub fn snapshot_library(home: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let n: u64 = 0
+    std.sys.Fs.make_dir_all(std.path.join(home, BACKUPS))?
+    let entries = std.sys.Fs.list(home)?
+    let present: Set<str> = Set.new()
+    for item in entries {
+        if !protected_name(item.name) { continue }
+        if !(item.kind is .File) { fail Unreadable {} }
+        let _ = present.insert(item.name.clone())
+    }
+    check_references(home,present)?
+    for item in entries {
+        if !present.contains(item.name) { continue }
+        let data = std.sys.Fs.read(std.path.join(home, item.name))?
+        if item.name == "edits.tsv" && data.is_empty() { continue }
+        if !safe_data(item.name, data) { fail Unreadable {} }
+        let path = backup_path(home, item.name, false)
+        if std.sys.Fs.exists(path)? {
+            let backup = backup_bytes(home, item.name, false)?
+            if backup != data { std.sys.Fs.write_atomic(backup_path(home, item.name, true), envelope(item.name, backup))? }
+        }
+        std.sys.Fs.write_atomic(path, envelope(item.name, data))?
+        n += 1
+    }
+    n
+}

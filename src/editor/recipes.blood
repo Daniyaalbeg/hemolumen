@@ -14,7 +14,7 @@ priv fn import_recipe(mut a: App, path: str) needs { std.sys.Fs } fails { std.sy
     if e.lut != 0 {
         let raw = data.view_of()[end..]
         let table = unpack_lut(raw, e.lut)?
-        std.sys.Fs.write_atomic(lut_file(a.styles.home, e.lut), raw)?
+        protected_write(a.styles.home, "lut-${e.lut}.bin", raw)?
         a.styles.table.lut = move table
         a.styles.active = e.lut
         a.redraw = true
@@ -162,8 +162,8 @@ priv fn recipe_command(mut a: App, home: str, q: Ask) -> Reply needs { std.sys.F
         }
         _ => return refuse("usage", "Unknown recipe operation.")
     }
-    try { std.sys.Fs.write_atomic(std.path.join(home, "presets.json"), std.json.encode(staged.styles.list))? }
-    catch { std.sys.IoError { .. } => return refuse("not-saved", "Couldn't save recipes.") }
+    try { protected_write(home, "presets.json", std.json.encode(staged.styles.list))? }
+    catch { std.sys.IoError { .. } | Unreadable { .. } => return refuse("not-saved", "Couldn't save recipes.") }
     a.styles.list = move staged.styles.list
     if q.label == "import" && staged.styles.active != 0 && staged.styles.active == a.edit().lut {
         a.styles.active = staged.styles.active

@@ -34,9 +34,12 @@ pub struct SavedStyle { pub name: str, pub line: str = "", pub lut: u64 = 0, pub
 
 pub fn saved_styles(home: str) -> Vec<SavedStyle> needs { std.sys.Fs } fails { Refusal } {
     let file = std.path.join(home, "presets.json")
-    if !(std.sys.Fs.exists(file) ?? false) { return [] }
-    try { std.json.decode_bytes<Vec<SavedStyle>>(std.sys.Fs.read(file)?)? }
-    catch { std.sys.IoError { .. } | std.json.Bad { .. } => fail Refusal { code: "unreadable", message: "Couldn't read saved presets." } }
+    if !(std.sys.Fs.exists(file) ?? true) && !has_recovery(home,"presets.json") { return [] }
+    let bytes = std.sys.Fs.read(file) ?? []
+    if !known_copy(home,"presets.json",bytes) || !safe_data("presets.json",bytes) {
+        fail Refusal { code: "unreadable", message: "Check saved presets and recovery copies." }
+    }
+    std.json.decode_bytes<Vec<SavedStyle>>(bytes) ?? { fail Refusal { code: "unreadable", message: "Couldn't read saved presets." } }
 }
 
 pub fn named_style(home: str, name: str) -> SavedStyle needs { std.sys.Fs } fails { Refusal } {

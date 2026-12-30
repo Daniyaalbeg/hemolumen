@@ -22,9 +22,9 @@ Package {
     ffi: Ffi {
         symbols: ["lm_*"]
         macos: Link {
-            c_sources: ["native/libraw_shim.c", "native/raf.c", "native/metal.m", "native/export.m", "native/vision.m", "native/models.m", "native/proof.m"]
+            c_sources: ["native/libraw_shim.c", "native/raf.c", "native/metal.m", "native/export.m", "native/vision.m", "native/catalog.m", "native/models.m", "native/proof.m"]
             c_flags: ["-O3", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
-            frameworks: ["Foundation", "Metal", "ImageIO", "CoreGraphics", "Vision", "CoreImage", "CoreVideo", "CoreML"]
+            frameworks: ["Foundation", "Metal", "ImageIO", "CoreGraphics", "CoreText", "Vision", "CoreImage", "CoreVideo", "CoreML"]
             libs: ["raw_r", "lcms2"]
             ld_flags: ["-L/opt/homebrew/lib"]
         }

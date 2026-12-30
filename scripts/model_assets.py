@@ -4,9 +4,10 @@ from pathlib import Path
 import subprocess
 
 
-def acquire(manifest, root):
+def acquire(manifest, root, *, last=None):
     paths = []
-    for row in Path(__file__).with_name(manifest).read_text().splitlines():
+    rows = Path(__file__).with_name(manifest).read_text().splitlines()
+    for row in rows[-last:] if last else rows:
         expected, name, url = row.split('\t')
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)

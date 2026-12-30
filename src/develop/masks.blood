@@ -41,13 +41,18 @@ priv struct LocalGrade {
     turns: u64 = 0
 }
 
-priv fn unframe(c: Crop, turns: u64, aspect: f32, u: f32, v: f32) -> (f32, f32) {
+priv fn affine_point(c: Crop, turns: u64, aspect: f32, u: f32, v: f32) -> (f32, f32) {
     let (s, k) = lean(c.angle)
     let dx = (u - 0.5) * c.w * aspect
     let dy = (v - 0.5) * c.h
     let x = c.x + (dx * k + dy * s) / aspect
     let y = c.y + dy * k - dx * s
     match turns % 4 { 1 => (y, 1.0 - x), 2 => (1.0 - x, 1.0 - y), 3 => (1.0 - y, x), _ => (x, y) }
+}
+
+priv fn unframe(c: Crop, turns: u64, aspect: f32, u: f32, v: f32) -> (f32,f32) {
+    let (x,y) = affine_point(c,turns,aspect,u,v)
+    c.projection.turned(4-turns%4).source(x,y)
 }
 
 // Rasterise only the bounding boxes of connected stroke segments. The
@@ -59,9 +64,10 @@ priv fn strokes(layer: Layer, aspect: f32) -> Vec<f32> {
     let z = (n - 1).to_f32()
     let mask = Vec.filled<f32>(n * n, 0.0)
     if layer.automatic() && layer.alpha.len() == n*n {
+        let background = layer.operation() is .Some(.Background)
         for i in 0..n*n {
             let a = alpha_at(layer.alpha,i)
-            mask[i] = if layer.kind == "background" { 1.0-a } else { a }
+            mask[i] = if background { 1.0-a } else { a }
         }
     }
     let x: f32 = 0.0
@@ -116,16 +122,18 @@ priv fn apply_local(s: Scene, r: Recipe) -> Scene needs { std.tasks.Tasks } {
     let turns = r.local.turns
     let aspect = part[2] * c.h / (part[3] * c.w)
     let shape = if turns % 2 == 0 { aspect } else { 1.0 / aspect }
-    let (ox, oy) = unframe(c, turns, aspect, (part[0] + 0.5) / part[2], (part[1] + 0.5) / part[3])
-    let (ax, ay) = unframe(c, turns, aspect, (part[0] + 0.5) / part[2] + 1.0, (part[1] + 0.5) / part[3])
-    let (bx, by) = unframe(c, turns, aspect, (part[0] + 0.5) / part[2], (part[1] + 0.5) / part[3] + 1.0)
+    let projection = c.projection.turned(4-turns%4)
+    let (ox, oy) = affine_point(c, turns, aspect, (part[0] + 0.5) / part[2], (part[1] + 0.5) / part[3])
+    let (ax, ay) = affine_point(c, turns, aspect, (part[0] + 0.5) / part[2] + 1.0, (part[1] + 0.5) / part[3])
+    let (bx, by) = affine_point(c, turns, aspect, (part[0] + 0.5) / part[2], (part[1] + 0.5) / part[3] + 1.0)
     let w = s.w
     let px = s.px.clone()
     for k in 0..r.local.layers.len() {
         let m = r.local.layers[k]
-        if !m.enabled || m.opacity == 0.0 || m.kind == "brush" && m.points.is_empty() && !m.invert { continue }
-        let kind: u64 = if m.paintable() { 0 } else { match m.kind { "linear" => 1, "radial" => 2, _ => 3 } }
-        let grid: Vec<f32> = if kind == 0 { strokes(m, shape) } else { [] }
+        let .Some(operation) = m.operation() else { continue }
+        if !m.enabled || m.opacity == 0.0 || operation is .Brush && m.points.is_empty() && !m.invert { continue }
+        let paint = m.paintable()
+        let grid: Vec<f32> = if paint { strokes(m, shape) } else { [] }
         let generated = m.generated()
         if m.repair() && !generated && r.local.overlay != .Some(k) {
             if m.points.is_empty() { continue }
@@ -135,16 +143,15 @@ priv fn apply_local(s: Scene, r: Recipe) -> Scene needs { std.tasks.Tasks } {
                     let v = (chunk*16+j).to_f32()/part[3]
                     for i in 0..w {
                         let u = i.to_f32()/part[2]
-                        let x = ox+(ax-ox)*u+(bx-ox)*v
-                        let y = oy+(ay-oy)*u+(by-oy)*v
+                        let (x,y) = projection.source(ox+(ax-ox)*u+(bx-ox)*v,oy+(ay-oy)*u+(by-oy)*v)
                         rows[j*w+i] = (255.0*ink(grid,x,y)).to_u8()
                     }
                 }
             }
-            fill_patch(mut px,mask,w,m.kind == "heal",m.opacity*0.01)
+            fill_patch(mut px,mask,w,operation is .Heal,m.opacity*0.01)
             continue
         }
-        let portrait = m.kind == "portrait" && r.local.overlay != .Some(k)
+        let portrait = operation is .Portrait && r.local.overlay != .Some(k)
         // The source already gives the first layer a read-only neighbour
         // buffer. Only a portrait on top of earlier edits needs another copy.
         let original: Vec<f16> = if portrait && k > 0 { px.clone() } else { [] }
@@ -163,17 +170,16 @@ priv fn apply_local(s: Scene, r: Recipe) -> Scene needs { std.tasks.Tasks } {
                 let v = (chunk * 16 + j).to_f32() / part[3]
                 for i in 0..w {
                     let u = i.to_f32() / part[2]
-                    let x = ox + (ax - ox) * u + (bx - ox) * v
-                    let y = oy + (ay - oy) * u + (by - oy) * v
+                    let (x,y) = projection.source(ox+(ax-ox)*u+(bx-ox)*v,oy+(ay-oy)*u+(by-oy)*v)
                     let at = (j * w + i) * 4
                     let a = rows[at].to_f32()
                     let b = rows[at + 1].to_f32()
                     let d = rows[at + 2].to_f32()
                     let gray = a * r.luma[0] + b * r.luma[1] + d * r.luma[2]
-                    let f = if kind == 0 { ink(grid, x, y) } else if kind == 1 {
+                    let f = if paint { ink(grid, x, y) } else if operation is .Linear {
                         let t = ((x - m.x) * shape * dx + (y - m.y) * dy) * inv
                         1.0 - smooth(0.5 - feather * 0.5, 0.5 + feather * 0.5, t)
-                    } else if kind == 2 {
+                    } else if operation is .Radial {
                         let tx = (x - m.x) * rx
                         let ty = (y - m.y) * ry
                         1.0 - smooth(1.0 - feather, 1.0, std.f32.sqrt(tx * tx + ty * ty))

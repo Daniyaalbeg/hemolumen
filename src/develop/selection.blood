@@ -2,14 +2,37 @@ namespace hemolumen
 
 pub const MATTE: u64 = 512
 
-pub fn Layer.automatic(m: Layer) -> bool {
+/// Keep the stable spelling in the JSON format and reject unknown operations
+/// at the boundary. The renderer receives a known operation.
+@derive(Copy, Eq)
+pub enum MaskKind { Brush, Linear, Radial, Luminosity, Heal, Remove, Subject, Background, Sky, Vegetation, People, Skin, Hair, Portrait }
+
+pub fn Layer.operation(m: Layer) -> Option<MaskKind> {
     match m.kind {
-        "subject" | "background" | "sky" | "vegetation" | "people" | "skin" | "hair" | "portrait" => true
-        _ => false
+        "brush" => .Some(.Brush)
+        "linear" => .Some(.Linear)
+        "radial" => .Some(.Radial)
+        "luminosity" => .Some(.Luminosity)
+        "heal" => .Some(.Heal)
+        "remove" => .Some(.Remove)
+        "subject" => .Some(.Subject)
+        "background" => .Some(.Background)
+        "sky" => .Some(.Sky)
+        "vegetation" => .Some(.Vegetation)
+        "people" => .Some(.People)
+        "skin" => .Some(.Skin)
+        "hair" => .Some(.Hair)
+        "portrait" => .Some(.Portrait)
+        _ => .None
     }
 }
-pub fn Layer.repair(m: Layer) -> bool { m.kind == "heal" || m.kind == "remove" }
-pub fn Layer.paintable(m: Layer) -> bool { m.kind == "brush" || m.repair() || m.automatic() }
+
+pub fn Layer.automatic(m: Layer) -> bool {
+    let .Some(kind) = m.operation() else { return false }
+    kind is .Subject | .Background | .Sky | .Vegetation | .People | .Skin | .Hair | .Portrait
+}
+pub fn Layer.repair(m: Layer) -> bool { m.operation() is .Some(.Heal) | .Some(.Remove) }
+pub fn Layer.paintable(m: Layer) -> bool { m.operation() is .Some(.Brush) || m.repair() || m.automatic() }
 
 // One printable character per sample, 64 alpha levels, excluding backslash.
 // No image pixels or paths end up in an automatic selection.

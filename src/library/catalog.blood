@@ -1,9 +1,19 @@
 namespace hemolumen
 
+// A label belongs to a particular face crop. Reindexing may change the
+// detection order, so never use the ordinal alone as a training example.
+@derive(std.Json)
+pub struct FaceName { pub face: u64, pub stamp: u64, pub name: str }
+
 // The catalogue contains no image bytes. The editable originals and edits.tsv remain independent
 // of both this index and the disposable JPEG cache.
 @derive(std.Json)
 pub struct Record {
+    people: Vec<FaceName> = []
+    keywords: Vec<str> = []
+    tags: Vec<str> = []
+    faces: i32 = -1
+    origin: str = ""
     analysis: Option<Assessment> = .None
     path: str = ""
     id: u64 = 0
@@ -27,6 +37,21 @@ pub struct Catalog {
     albums: Vec<str> = []
     last: str = ""
     all_last: str = ""
+}
+
+/// Read the same validated catalogue in the window, CLI and relink path.
+/// A missing file is a new library only when no recovery copy exists.
+pub fn read_catalog(home: str) -> Catalog needs { std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let file = std.path.join(home,"library.json")
+    if !std.sys.Fs.exists(file)? {
+        if has_recovery(home,"library.json") { fail Unreadable {} }
+        return Catalog {}
+    }
+    let bytes = std.sys.Fs.read(file)?
+    if !known_copy(home,"library.json",bytes) { fail Unreadable {} }
+    let c = std.json.decode_bytes<Catalog>(bytes) ?? { fail Unreadable {} }
+    if !valid_catalog(c) { fail Unreadable {} }
+    move c
 }
 
 // Cameras only need the first EXIF tables. The workers check the interactive queue between small batches.
@@ -56,5 +81,13 @@ pub fn matches(r: Record, term: str) -> bool {
     if term.starts_with("iso:") { return r.iso > 0 && r.iso == (std.num.parse_u64(term[4..]) ?? 0) }
     if term.starts_with("iso>=") { return r.iso > 0 && r.iso >= (std.num.parse_u64(term[5..]) ?? std.u64.MAX) }
     if term.starts_with("iso<=") { return r.iso > 0 && r.iso <= (std.num.parse_u64(term[5..]) ?? 0) }
+    if term == "faces" { return r.faces > 0 }
+    let person = if term.starts_with("person:") { term[7..].clone() } else { term.clone() }
+    for label in r.people { if lower_text(label.name).contains(person) { return true } }
+    if term.starts_with("person:") { return false }
+    let tag = if term.starts_with("tag:") { term[4..].clone() } else { term.clone() }
+    for word in r.keywords { if lower_text(word).contains(tag) { return true } }
+    for word in r.tags { if lower_text(word).contains(tag) { return true } }
+    if term.starts_with("tag:") { return false }
     lower_text(r.camera).contains(term) || lower_text(r.lens).contains(term) || r.date.contains(term) || (r.iso > 0 && "iso${r.iso}".contains(term)) || lower_text(r.path).contains(term)
 }

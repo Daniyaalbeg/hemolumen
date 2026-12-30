@@ -35,7 +35,32 @@ If that isn't found, the command is inside the app: `Hemolumen.app/Contents/MacO
    `hemolumen set PHOTO exposure=0.4 look=chrome temperature=8`
 5. **Check** with another `render`, and go on in small steps with `+=` and `-=`.
 
+## Protect work
+
+- Close the window before `hemolumen backup` or restoring data. List recovery copies with
+  `hemolumen recover`. Check a copy first with `hemolumen recover edits.tsv --dry-run`.
+  Restore only with explicit permission. Originals and preview caches are outside these backups.
+- If an analysis returns `conflict` or `replaced`, read the current photo and its masks again.
+  Do not replay a relative adjustment if you lost the acknowledgement.
+- Save a version including framing and masks with `hemolumen versions PHOTO --save Coast`.
+  Preview it with `hemolumen render PHOTO --variant Coast`. Restore with
+  `hemolumen versions PHOTO --apply Coast` and undo that change with `hemolumen undo`.
+  Make an independent copy with `versions PHOTO --save Dusk --variant Coast exposure-=0.4`.
+  Use `versions PHOTO --edit Dusk contrast=5`, `versions PHOTO --undo Dusk` and
+  `export PHOTO --variant Dusk --to FOLDER` without changing the main grade.
+
 ## Library and custom looks
+
+- Use `hemolumen relink OLD NEW --dry-run` before relinking a moved folder with the window closed.
+- `hemolumen tag PHOTO --keyword coast` adds a keyword. Use `tag PHOTO --dry-run` to check local
+  suggestions or `tag FOLDER --visual` to index image and face similarity. Search with
+  `library tag:coast`, `library faces` or `similar PHOTO`. Face crop suggestions require review.
+- With a confirmed label, use `people PHOTO --face 1 --name Sam` and `people --name Sam`
+  for local match suggestions. Only confirmed labels match `library person:sam`.
+  Use `people PHOTO --face 1 --forget` to remove the label.
+- `hemolumen xmp PHOTO --import FILE.xmp` merges keywords and imports the rating. Write to
+  a new sidecar with `hemolumen xmp PHOTO -o FILE.xmp`.
+- Framing includes `horizontal`, `vertical` and `distortion`, each from -100 to 100.
 
 - Search the saved index with `hemolumen library camera:sony date:2024 --stars 3 --json` or
   `hemolumen library --collection Shortlist --json`. Paths may be offline. Connect the originals
@@ -171,6 +196,11 @@ hemolumen export PHOTO --to ~/Desktop --format heif --quality 90
 
 Export defaults to JPEG at quality 93 in sRGB. TIFF and PNG use 16 bits per channel.
 Use --metadata only when camera EXIF is wanted. GPS is omitted. Export picks an unused filename.
+
+For a batch, use `--resume` on the first run and on retries. Review `files`, `failed` and
+`unrecorded` even when the exit code is nonzero. Use `--name '{index}-{name}'` and
+`--watermark 'Studio'` for delivery. Save a preset with `--save-settings FILE.json` and use
+it on later exports with `--settings FILE.json`.
 
 ## The window
 

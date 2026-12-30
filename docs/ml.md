@@ -93,8 +93,15 @@ cover the bridge and Core ML. RAW decoding and mask preparation are separate.
 
 The second suite exercises actual inference through the signed executable
 using a checksum-verified Sony ARW and NASA portrait. It checks distinct
-regions, dry runs, undo, missing models, offline rendering, PNG export and
-round trips. It uses a temporary library.
+regions, dry runs, undo, missing models, offline rendering, PNG export,
+visual search and face label privacy. It pauses a live command at the window
+socket to verify that a growing folder cannot redirect generated pixels and
+a newer mask wins over a late inference result. It uses a temporary library.
+
+Run `make verify-hardware PYTHON=/path/to/python-with-pillow` for both suites
+plus the camera JPEG comparisons and an evaluation of the shipped denoising
+weights against the held-out sensor pair. This target needs installed models,
+Metal and `uv`.
 
 Reproduce the small weights from the project root with
 

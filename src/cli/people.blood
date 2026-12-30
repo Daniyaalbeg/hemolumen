@@ -1,0 +1,95 @@
+namespace hemolumen.cli
+
+// Confirmed labels live in the catalogue. Candidate groups are computed on
+// demand from the local index and never change a label, rating or keyword.
+priv fn face_stamp(data: [u8], face: u64) -> u64 {
+    if data.len() < 9 || face == 0 || face > data[8].to_u64() { return 0 }
+    let at = 9+768*face
+    std.hash.xxh64(data[at..at+768],face)
+}
+
+priv fn label_face(l: Line, home: str, c: hemolumen.Catalog, name: str) needs { Hands } fails { hemolumen.Refusal } {
+    if !l.has("face") || l.has("forget") == l.has("name") || l.has("limit") {
+        fail usage("Use people PHOTO --face N with --name NAME or --forget.")
+    }
+    let f = one(l,home)?
+    let face = l.number("face",1,1,8)?
+    let data = features(std.path.join(home,"visual-v1"),f.card.id)
+    let stamp = face_stamp(data,face)
+    if stamp == 0 && !l.has("forget") { fail usage("Run tag PHOTO --visual and choose an indexed face.") }
+    let previous = ""
+    for r in c.photos {
+        if r.id != f.card.id || r.path != f.path { continue }
+        for label in r.people { if label.face == face { previous = label.name.clone() } }
+    }
+    if previous != "" && name != "" && previous != name { fail usage("Forget the existing face name before assigning a new one.") }
+    if previous == "" && l.has("forget") { fail usage("That face has no confirmed name.") }
+    let label = hemolumen.FaceName { face, stamp, name: name.clone() }
+    annotate(home,[hemolumen.Annotation { path: f.path.clone(), id: f.card.id, person: .Some(move label), previous: move previous }])?
+    if l.has("json") { answer(l,"\"path\":${quote(f.path)},\"face\":$face,\"name\":${or_null(name)}") }
+    else { tell(if name == "" { "Removed face name" } else { "Saved $name" }) }
+}
+
+priv fn do_people(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
+    let name = l.value("name").trim()
+    if l.has("name") && (name == "" || name.len() > 128 || name.contains("\n") || name.contains("\r")) {
+        fail usage("Choose a single-line name up to 128 bytes.")
+    }
+    let c = catalog_for(home)?
+    if !l.words.is_empty() { label_face(l,home,c,name)?; return }
+    if l.has("face") || l.has("forget") { fail usage("Choose a photo to label.") }
+    let folder = std.path.join(home,"visual-v1")
+    let names: Set<str> = Set.new()
+    let examples: Vec<Vec<u8>> = []
+    let confirmed: Vec<Match> = []
+    for r in c.photos {
+        for label in r.people {
+            let _ = names.insert(label.name.clone())
+            if label.name != name { continue }
+            confirmed.push(Match { path: r.path.clone(), face: label.face, similarity: 1.0 })
+            if examples.len() >= 16 { continue }
+            let data = features(folder,r.id)
+            if label.stamp == 0 || face_stamp(data,label.face) != label.stamp { continue }
+            let at = 9+768*label.face
+            examples.push(data.view_of()[at..at+768].to_vec())
+        }
+    }
+    if name == "" {
+        let all = names.items()
+        all.sort()
+        if l.has("json") { answer(l,"\"people\":${std.json.encode(all)}") }
+        else { for person in all { tell(person) } }
+        return
+    }
+    if confirmed.is_empty() { fail usage("Label an example with people PHOTO --face N --name NAME.") }
+    let candidates: Vec<Match> = []
+    let limit = l.number("limit",24,1,10000)?
+    for r in c.photos {
+        if examples.is_empty() { break }
+        if r.id == 0 || r.faces == 0 { continue }
+        let known = for label in r.people { if label.name == name { break true } } else { false }
+        if known { continue }
+        let data = features(folder,r.id)
+        if data.is_empty() { continue }
+        let best = Match { path: r.path.clone(), face: 0, similarity: -2.0 }
+        for n in 1..(1+data[8].to_u64()) {
+            let labelled = for label in r.people { if label.face == n { break true } } else { false }
+            if labelled { continue }
+            let at = 9+768*n
+            for sample in examples {
+                let score = similarity(sample,data.view_of()[at..at+768])
+                if score > best.similarity { best.similarity = score; best.face = n }
+            }
+        }
+        if best.similarity >= 0.8 { candidates.push(move best) }
+    }
+    candidates.sort_by { a,b => std.Ord.cmp((b.similarity*1000000.0).to_i64(),(a.similarity*1000000.0).to_i64()) }
+    let top = candidates.slice(0,std.num.min(limit,candidates.len()))
+    if l.has("json") {
+        answer(l,"\"name\":${quote(name)},\"examples\":${examples.len()},\"confirmed\":${std.json.encode(confirmed)},\"suggestions\":${std.json.encode(top)}")
+    } else {
+        for m in confirmed { tell("Confirmed  ${m.path}  face ${m.face}") }
+        for m in top { tell("Review  ${m.path}  face ${m.face}  (${hemolumen.say(m.similarity)})") }
+        if examples.is_empty() { tell("Reindex a confirmed example with tag PHOTO --visual and confirm its label again.") }
+    }
+}

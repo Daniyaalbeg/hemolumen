@@ -16,6 +16,13 @@ Agents have a guide of their own, [SKILL.md](../skills/hemolumen/SKILL.md), whic
 | | |
 |---|---|
 | `library [QUERY...]` | Search the saved index across drives, including disconnected folders. Supports `--stars N`, `--collection NAME`, `--from` and `--limit` |
+| `backup`, `recover [FILE]` | Verify, list and restore local recovery copies |
+| `relink OLD NEW` | Verify and update an indexed folder location |
+| `versions PHOTO` | Create, adjust, undo or apply named virtual copies |
+| `xmp PHOTO` | Exchange ratings and manual keywords |
+| `tag PHOTO...` | Classify locally or append a manual keyword |
+| `similar PHOTO` | Rank indexed images or face crops by visual similarity |
+| `people [PHOTO]` | Confirm or remove a label and review likely matches |
 | `presets [PHOTO]` | List, save, star, share or import recipes and 3D LUTs |
 | `list [FOLDER\|PHOTO...]` | Paths, dates, camera, ISO, marks and settings. 200 at a time unless `--limit` says otherwise |
 | `cull FOLDER` | Group bursts and near-duplicates, estimate focus and blinks, and suggest keepers |
@@ -37,6 +44,82 @@ Agents have a guide of their own, [SKILL.md](../skills/hemolumen/SKILL.md), whic
 
 A PHOTO is a RAW file, a folder for everything in it, or `current` for the one in the window. `--picks`,
 `--rejects`, `--unmarked`, `--edited` and `--unedited` narrow a folder down.
+
+## Recovery and moved folders
+
+Close the window to take a snapshot, restore data or relink a folder. These operations
+use the same application lock as commands and the desktop editor.
+
+```sh
+hemolumen backup --json
+hemolumen recover --json
+hemolumen recover edits.tsv --dry-run
+hemolumen recover edits.tsv
+hemolumen relink /Volumes/Old/Trip /Volumes/New/Trip --dry-run
+```
+
+A restore verifies the selected copy and preserves the previous live file. JSON
+`retained` is the location of that file, or null if none was saved. Add `--previous`
+to restore the older generation. Backups are local, per file, and contain no originals.
+The backup command checks for missing mask and LUT files, including references
+in command history, saved copies and recipes.
+An older two-file library migrates on first save. Avoid opening the migrated book
+in an older editor. Relinking verifies every indexed fingerprint and rejects path
+collisions. Run again without `--dry-run` to save the paths.
+
+## Versions, tags and sidecars
+
+```sh
+hemolumen versions A.RAF --save Evening
+hemolumen versions A.RAF --save Dusk --variant Evening exposure-=0.4
+hemolumen versions A.RAF --edit Dusk look=chrome
+hemolumen versions A.RAF --undo Dusk
+hemolumen export A.RAF --variant Dusk --to Delivery --format tiff
+hemolumen render A.RAF --variant Evening
+hemolumen versions A.RAF --apply Evening
+hemolumen tag Trip --dry-run
+hemolumen tag Trip --visual
+hemolumen similar A.RAF --limit 12 --json
+hemolumen similar A.RAF --face 1
+hemolumen people A.RAF --face 1 --name Sam
+hemolumen people --name Sam --json
+hemolumen library person:sam
+hemolumen people A.RAF --face 1 --forget
+hemolumen tag A.RAF B.RAF --keyword Family
+hemolumen library tag:family faces --json
+hemolumen xmp A.RAF --import A.xmp
+hemolumen xmp A.RAF -o reviewed.xmp
+```
+
+Versions share a RAW fingerprint and include framing, colour, LUT and mask references.
+Saving a duplicate name is refused. Use `--variant` with `--save` to start
+from another copy. Each copy supports settings, `--preset` and `--masks`
+and retains its own last 100 changes. The main edit and flags stay intact.
+Use `versions PHOTO --undo NAME` for a copy, or `undo` after applying one to
+the main edit. The window groups copies under **Recipes → Versions of this photo**.
+
+Vision tags and face counts are separate from manual keywords. `--visual` saves
+compact scene and face descriptors under `visual-v1` for optional offline searches.
+The folder is disposable. Delete it to remove those descriptors. Face search
+compares up to eight crops at least 24 pixels across per preview, numbered from
+left to right. Review suggestions before confirming a face label. Scores
+measure visual similarity and can reflect lighting or background. The app does
+not automatically name people.
+
+Use `people` to list confirmed names. After labelling an example, `people --name Sam`
+returns confirmed photos separately from suggestions for review. It compares
+unlabelled crops against up to 16 confirmed examples and shows the closest crop
+per photo with cosine similarity of at least 0.8. This score is not a probability
+of identity. Confirm a suggestion by labelling that face explicitly. Only confirmed
+names match `person:sam` in the library or the command line. Confirmed labels
+stay in the local catalogue and recovery copies. A name entered as a manual
+keyword will appear in exported XMP. Removing the visual index
+disables suggestions until you index the photos again.
+
+XMP import reads a 0–5 rating and merges Dublin Core subject keywords. It skips
+unrelated fields, including Lightroom develop settings. Export writes a new file
+with only the current rating and manual keywords. Use a separate filename to
+preserve the original sidecar. For Google originals see [import options](google.md).
 
 ## Library and recipes
 
@@ -169,7 +252,35 @@ hemolumen export A.RAF --to phone --format heif --quality 90
 colours into that gamut before encoding and embeds its profile. `--metadata` includes available camera and
 exposure fields and excludes GPS. Existing filenames get numeric suffixes.
 
+### Delivery presets and resume
+
+```sh
+hemolumen export Trip --to proofs --size 2048 --name 'Trip-{index}-{name}' --watermark '© Studio' --save-settings web.json --resume --json
+hemolumen export Trip --to proofs --settings web.json --resume --json
+```
+
+A preset contains output options, naming and watermark text. It excludes paths
+and filters. Use a new file for `--save-settings`. A name template is a filename
+stem. `{index}` starts at 0001, `{name}` is the source stem and the format supplies
+the extension. A watermark is one line, at most 512 UTF-8 bytes, at bottom right.
+
+Use `--resume` on the initial export and retries. Keep the order and filters
+unchanged for stable numbering. Each completed output gets a local receipt in
+`exports-v1`. Reuse requires the same source fingerprint, saved work, destination
+and settings, plus matching output size and checksum. Missing or changed
+outputs are rendered again using an unused name. If interrupted between publishing
+and recording a file, the retry can create an additional numbered copy.
+
+Even on failure, JSON includes `files` for successful outputs, `reused` for the
+number verified on disk and `unrecorded` for completed outputs missing a receipt.
+The `failed` array identifies sources to retry. A scan with inaccessible subfolders
+stops with `incomplete-scan` before processing photos.
+
 ## Settings
+
+Use `horizontal` or `vertical` for perspective and `distortion` for radial lens
+correction, each from −100 to 100 in whole steps. All three travel with the crop.
+
 
 `name=value` sets, `name+=value` and `name-=value` add and subtract, and `name=default` puts one back.
 A number that is out of range is refused; a sum that is stops at the end of the range. Several settings
@@ -207,8 +318,11 @@ object on one line:
 | 2 | The command makes no sense: `usage`, `unknown-setting` or `invalid-value` |
 | 3 | It needs the window, and that isn't open: `not-running` |
 
-The other codes are `not-found`, `not-raw`, `unreadable`, `exists`, `not-saved`, `nothing-to-undo`,
-`no-answer` (for one, while the window is asking for a folder), `replaced` (the file is another photo now than when the window opened its folder), `busy` (a slider is
+A `conflict` means the starting photo or edit changed while work was running.
+If a command returns `no-answer`, inspect the saved result before trying again.
+The window may have saved the change before the connection closed.
+Other codes include `not-found`, `not-raw`, `unreadable`, `exists`, `not-saved`, `nothing-to-undo`,
+`incomplete-scan`, `replaced` (the file is another photo now than when the window opened its folder), `busy` (a slider is
 being dragged, or that photo is being cropped), `outdated` (the open window is another
 version) and `failed`.
 

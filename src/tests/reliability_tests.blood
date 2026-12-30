@@ -1,0 +1,240 @@
+namespace hemolumen
+
+test "an inference result cannot retarget a second file or overwrite a newer mask" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let a = opened(["a.arw","b.arw"])
+        let e = Eye {}
+        let before = revision("/p/a.arw", a.photos[0].work)
+        let q = Ask { act: "change", expected: before.clone(), photos: [target("a.arw",1)], masks: .Some(99), label: "generate" }
+        q.photos.push(target("b.arw",2))
+        assert carry_out(mut a,mut e,q,"/h").code == "conflict"
+        q.photos = [target("b.arw",2)]
+        assert carry_out(mut a,mut e,q,"/h").code == "conflict"
+        q.photos = [target("a.arw",1)]
+        a.tools.pen = true
+        assert carry_out(mut a,mut e,q,"/h").code == "conflict"
+        a.tools.pen = false
+        a.photos[0].work.edit.masks = 42
+        assert carry_out(mut a,mut e,q,"/h").code == "conflict"
+        assert a.photos[0].work.edit.masks == 42 && a.photos[1].work.blank()
+        assert e.book.history == "" && a.past.back.is_empty()
+        assert !(std.sys.Fs.exists("/h/edits.tsv") ?? false)
+    }
+}
+
+test "a failed save never applies a command to the open window or consumes its inverse" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let a = opened(["a.arw"])
+        let e = Eye {}
+        let q = Ask { act: "change", label: "grade", photos: [target("a.arw",1)], set: ["exposure+=1"] }
+        assert carry_out(mut a,mut e,q,"/h").ok
+        let initial = std.sys.Fs.read("/h/edits.tsv")?
+        // A directory blocks staging, as when the volume refuses new data.
+        std.sys.Fs.make_dir_all("/h/backups-v1/edits.tsv.latest.pending")?
+        assert !carry_out(mut a,mut e,q,"/h").ok
+        assert !carry_out(mut a,mut e,Ask { act: "undo" },"/h").ok
+        assert a.edit().exposure == 1.0 && a.past.back.len() == 1
+        assert std.sys.Fs.read("/h/edits.tsv")? == initial
+        std.sys.Fs.remove("/h/backups-v1/edits.tsv.latest.pending")?
+        assert carry_out(mut a,mut e,Ask { act: "undo" },"/h").changed == 1
+        assert a.edit().exposure == 0.0
+    }
+}
+
+test "legacy edits migrate with history and recover without overwriting damaged bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/h")?
+        let old = "1\t-\texposure=1 \t/p/a.arw\n"
+        std.sys.Fs.write_atomic("/h/edits.tsv",old)?
+        std.sys.Fs.write_atomic("/h/undo.tsv","#\t100\told\n1\t-\t\t/p/a.arw\n$old")?
+        let a = App {}
+        let e = Eye {}
+        load_book(mut e,mut a,"/h")
+        assert e.can_save && e.book.guess("/p/a.arw").edit.exposure == 1.0
+        let name = "a\tb\nc\r.arw"
+        let q = Ask { act: "change", label: "tab\tand\nnewline", photos: [target(name,2)], set: ["contrast=12"] }
+        assert carry_out(mut a,mut e,q,"/h").ok
+        let path = "/h/edits.tsv"
+        let fresh = std.sys.Fs.read_text(path)?
+        assert fresh.starts_with(BOOK_HEADER)
+        assert load_edits("/h")?.guess("/p/$name").edit.contrast == 12.0
+        let damaged = fresh.replace("exposure=1 ", "exposure=broken ")
+        std.sys.Fs.write_atomic(path,damaged)?
+        let f = Eye {}
+        load_book(mut f,mut a,"/h")
+        assert !f.can_save && !carry_out(mut a,mut f,q,"/h").ok
+        assert std.sys.Fs.read_text(path)? == damaged
+        let _ = recover_file("/h","edits.tsv",Recovery { dry: true })?
+        assert std.sys.Fs.read_text(path)? == damaged
+        let kept = recover_file("/h","edits.tsv",Recovery {})?
+        assert std.sys.Fs.read_text(kept)? == damaged && std.sys.Fs.read_text(path)? == fresh
+        let g = Eye {}
+        load_book(mut g,mut a,"/h")
+        assert carry_out(mut a,mut g,Ask { act: "undo" },"/h").changed == 1
+        assert g.book.guess("/p/$name").blank()
+        assert carry_out(mut a,mut g,Ask { act: "undo" },"/h").changed == 1
+        assert g.book.guess("/p/a.arw").blank()
+    }
+}
+
+test "a partial file, broken inverse, or corrupt backup cannot replace healthy work" {
+    provide { std.sys.MemFs } {
+        assert !valid_history("#\t123\tlabel\n1\t-\t\t/a\n")
+        assert !valid_history("#\t123\tlabel\n1\t-\t\t/a\n1\tp\t\t/b\n")
+        let b = Book {}
+        b.keep("/a",Work { id: 7, flag: .Pick })
+        assert write_edits("/h", b)
+        let source = std.sys.Fs.read_text("/h/edits.tsv")?
+        assert read_book(source[0..source.len()-1].clone()).damaged
+        assert read_book(source.replace("/a", "/b")).damaged
+        let path = backup_path("/h","edits.tsv",false)
+        std.sys.Fs.write_atomic(path,"broken")?
+        assert (try recover_file("/h","edits.tsv",Recovery {})).ok() is .None
+        assert (try recover_file("/h","../edits.tsv",Recovery {})).ok() is .None
+        assert std.sys.Fs.read_text("/h/edits.tsv")? == source
+    }
+}
+
+test "a missing latest backup does not permit a damaged book to replace the previous generation" {
+    provide { std.sys.MemFs } {
+        let initial = "1\tp\t\t/a\n"
+        std.sys.Fs.make_dir_all("/h")?
+        std.sys.Fs.write_atomic("/h/edits.tsv",initial)?
+        let b = load_edits("/h")?
+        b.keep("/b",Work { id: 2, flag: .Pick })
+        assert write_edits("/h",b)
+        std.sys.Fs.remove(backup_path("/h","edits.tsv",false))?
+        std.sys.Fs.write_atomic("/h/edits.tsv","2\tp\t\t/b\n")?
+        assert (try load_edits("/h")).ok() is .None
+        assert !write_edits("/h",b)
+        std.sys.Fs.remove("/h/edits.tsv")?
+        assert (try load_edits("/h")).ok() is .None
+        assert !write_edits("/h",b)
+        let _ = recover_file("/h","edits.tsv",Recovery { previous: true })?
+        assert std.sys.Fs.read_text("/h/edits.tsv")? == initial
+        assert load_edits("/h")?.guess("/a").flag is .Pick
+        assert write_edits("/h",b)
+    }
+}
+
+test "8192 seeded edits each undo and redo and every history unwinds" {
+    let rng = std.rand.seeded(42137)
+    for _ in 0..64u64 {
+        let a = opened(["a.arw"])
+        let history: Vec<Edit> = []
+        for j in 0..128u64 {
+            let initial = a.edit()
+            let next = initial
+            let p = PARAMS[rng.below(PARAMS.len())]
+            if p.id != ANGLE { set_param(mut next,p.id,p.low+(p.high-p.low)*rng.below(1001).to_f32()/1000.0) }
+            next.look = rng.below(LOOKS.len())
+            next.turns = rng.below(4)
+            next.masks = j+1
+            history.push(initial)
+            checkpoint(mut a)
+            change(mut a,next)
+            undo_edit(mut a)
+            assert a.edit() == initial
+            redo_edit(mut a)
+            assert a.edit() == next
+        }
+        while !history.is_empty() {
+            let e = history.pop()?
+            undo_edit(mut a)
+            assert a.edit() == e
+        }
+        assert a.edit() == Edit {} && a.past.back.is_empty()
+    }
+}
+
+test "a deep folder is found and a missing directory is reported" {
+    provide { std.sys.MemFs } {
+        let path = "/photos/a/b/c/d/e/f/g/h/i/j/k/l/m/n"
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.write_atomic("$path/valid.ARW","raw")?
+        let (paths, skipped) = raws_in("/photos")
+        assert paths.len() == 1 && paths[0] == "$path/valid.ARW" && skipped.is_empty()
+        let (none, errors) = raws_in("/gone")
+        assert none.is_empty() && errors.len() == 1 && errors[0] == "/gone"
+    }
+}
+
+test "a late export success preserves the batch failure count" {
+    let a = App { exporting: 3 }
+    finish_export(mut a,false,"")
+    finish_export(mut a,false,"")
+    finish_export(mut a,true,"last.jpg")
+    assert a.exporting == 0 && a.export_failures == 2 && a.note.contains("2 failed")
+}
+
+test "projection follows the crop, brush and turns at preview and export scale" {
+    provide { std.tasks.PoolTasks } {
+        let s = marked(120,80)
+        let edit = after(["horizontal=30","vertical=-52","distortion=20","straighten=6","crop=3:2"],Edit {},1.5)
+        let c = edit.crop
+        let p = c.projection
+        assert p.horizontal == 30 && p.vertical == -52 && p.distortion == 20
+        assert c.quarters(4) == c && c.quarter().projection.horizontal == 52
+        let (w,h) = c.size(s.w,s.h)
+        let full = cut(s,c,0,0,w,h)
+        let tile = cut(s,c,20,12,24,17)
+        for y in 0..17u64 {
+            for x in 0..24u64 {
+                let i = (y*24+x)*4
+                let j = ((y+12)*w+x+20)*4
+                let (u,v) = unframe(c,0,1.5,(x.to_f32()+20.5)/w.to_f32(),(y.to_f32()+12.5)/h.to_f32())
+                assert std.f32.abs(full.px[j].to_f32()-tile.px[i].to_f32()) < 0.0006
+                assert std.f32.abs(tile.px[i].to_f32()*256.0-(120.0*u-0.5)) < 1.0
+                assert std.f32.abs(tile.px[i+1].to_f32()*256.0-(80.0*v-0.5)) < 1.0
+            }
+        }
+        let b = Book {}
+        b.keep("/p",Work { id: 1, edit })
+        assert read_book(session_bytes(b).to_str()?).guess("/p").edit == edit
+    }
+}
+
+test "an older view of a virtual copy cannot overwrite or undo a later update" {
+    provide { std.sys.MemFs } {
+        let first = Work { id: 7, edit: Edit { exposure: 1.0 } }
+        let next = Work { id: 7, edit: Edit { exposure: 2.0 } }
+        add_version("/home","Light",first)?
+        update_version("/home","Light",first,.Some(next),false)?
+        assert (try update_version("/home","Light",first,.None,false)).ok() is .None
+        assert (try update_version("/home","Light",first,.Some(first),false)).ok() is .None
+        assert version_edit("/home",7,"Light")? == next.edit
+        update_version("/home","Light",next,.None,false)?
+        assert version_edit("/home",7,"Light")? == first.edit
+        assert !(std.sys.Fs.exists("/home/edits.tsv") ?? true)
+    }
+}
+
+test "light and white balance reuse the colour cube without changing a pixel" {
+    provide { std.tasks.PoolTasks } {
+        let s = marked(90,60)
+        let cache = ColorCache {}
+        let assets = Assets { lut: parse_cube(SWAP_CUBE) ?? Lut {} }
+        let e = Edit { lut: 7, strength: 65.0, saturation: 15.0 }
+        let _ = take_cube(mut cache,e,assets,false)
+        let initial = styled(e,s,1.0,assets,false)
+        cache.table = move initial.cube
+        e.exposure = 0.8
+        e.temp = -20.0
+        e.shadows = 18.0
+        let found = take_cube(mut cache,e,assets,false)
+        assert !found.is_empty()
+        let actual: Vec<u8> = []
+        let expected: Vec<u8> = []
+        let r = style_with_cube(e,s,1.0,assets,false,move found)
+        render(s,r,mut actual)
+        render(s,styled(e,s,1.0,assets,false),mut expected)
+        assert actual == expected
+        cache.table = move r.cube
+        e.vibrance = 20.0
+        assert take_cube(mut cache,e,assets,false).is_empty()
+        cache.table.push(1.0)
+        assert take_cube(mut cache,e,assets,true).is_empty()
+        cache.table.push(1.0)
+        assert take_cube(mut cache,e,Assets {},true).is_empty()
+    }
+}

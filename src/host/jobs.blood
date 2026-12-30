@@ -2,17 +2,10 @@ namespace hemolumen
 
 pub fn act(job: Job, decoder: Decoder) -> Done needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable } {
     if job.kind is .Assist {
-        let result = if job.operation == "match" {
-            if (try match_grade(job.path,job.home,job.edit,job.to)).ok() is .Some(c) { Assistance.Grade(c) } else { Assistance.Unavailable }
-        } else if job.operation == "generate" {
-            let layers = load_masks(job.home,job.edit.masks) ?? []
-            if job.layer < layers.len() && (try generate_fill(job.path,job.edit,layers[job.layer])).ok() is .Some(fill) {
-                Assistance.Generated(move fill)
-            } else { Assistance.Unavailable }
-        } else {
-            let mask = (try auto_mask(job.path,job.operation,job.edit.lens)).ok()
-            if move mask is .Some(m) { Assistance.Selection(move m) } else { Assistance.Unavailable }
-        }
+        let result = if job.known == 0 || (read_card(job.path) ?? Card {}).id != job.known {
+            Assistance.Unavailable
+        } else { analyse_job(job) }
+        if (read_card(job.path) ?? Card {}).id != job.known { result = .Unavailable }
         return .Assisted { photo: job.photo, serial: job.batch, result: move result }
     }
     if job.kind is .Score { return .Scored { photo: job.photo, value: assess(job.path) ?? Assessment {} } }
@@ -100,6 +93,7 @@ pub fn act(job: Job, decoder: Decoder) -> Done needs { Imaging, Metal, std.sys.F
             .Looks { photo, edit: job.edit, pics: move pics }
         }
         .Export => {
+            if job.known != 0 && job.known != head.id { fail Unreadable {} }
             let _ = export_from(fd, mut head, job.path, job.home, job.edit, job.output, job.to, decoder)?
             .Exported { path: job.to.clone(), ok: true }
         }
@@ -123,4 +117,24 @@ priv fn framed(p: Pic, e: Edit, lens: Lens, lut: Assets, srgb: bool) -> Pic need
 pub fn thumbnail(home: str, path: str, e: Edit, w: u64, h: u64) -> Pic needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } {
     let done = try { act(Job { kind: .Thumb, photo: 0, home: home.clone(), path: path.clone(), edit: e, w, h }, .Blood)? } catch { std.sys.IoError { .. } | Unreadable { .. } => Done.Failed { kind: .Thumb, photo: 0 } }
     if move done is .Pic { pic, .. } { move pic } else { Pic {} }
+}
+
+priv fn analyse_job(job: Job) -> Assistance needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } {
+    let .Some(request) = job.analysis else { return .Unavailable }
+    match request {
+        .Match(reference) => {
+            let curves = match_grade(job.path,job.home,job.edit,reference) ?? { return .Unavailable }
+            .Grade(curves)
+        }
+        .Generate(layer) => {
+            let layers = load_masks(job.home,job.edit.masks) ?? []
+            if layer >= layers.len() { return .Unavailable }
+            let fill = generate_fill(job.path,job.edit,layers[layer],job.known) ?? { return .Unavailable }
+            .Generated(move fill)
+        }
+        .Select(kind) => {
+            let m = auto_mask(job.path,kind,job.edit.lens) ?? { return .Unavailable }
+            .Selection(move m)
+        }
+    }
 }

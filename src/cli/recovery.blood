@@ -1,0 +1,35 @@
+namespace hemolumen.cli
+
+priv fn do_recovery(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
+    let backup = l.verb == "backup"
+    if l.words.len() > 1 || backup && !l.words.is_empty() { fail usage("Use backup, recover, or recover FILE.") }
+    try {
+        if !backup && l.words.is_empty() {
+            let names = hemolumen.recovery_files(home)?
+            if l.has("json") { answer(l, "\"files\":${std.json.encode(names)}") }
+            else { for name in names { tell(name) } }
+            return
+        }
+        let lock = hemolumen.try_lock(home)?
+        let .Some(fd) = move lock else { fail hemolumen.Refusal { code: "busy", message: "Close the window before backing up or restoring library data." } }
+        defer std.sys.Fs.close_quiet(move fd)
+        if backup {
+            let n = hemolumen.snapshot_library(home)?
+            if l.has("json") { answer(l, "\"saved\":$n") } else { tell("Verified and backed up $n files.") }
+            return
+        }
+        let file = l.words[0].clone()
+        let dry = l.has("dry-run")
+        let kept = hemolumen.recover_file(home, file, hemolumen.Recovery { previous: l.has("previous"), dry })?
+        if l.has("json") {
+            answer(l, "\"file\":${quote(file)},\"dry_run\":${if dry { "true" } else { "false" }},\"retained\":${or_null(kept)}")
+        } else {
+            tell(if dry { "Verified backup of $file" } else { "Restored $file" })
+            if !dry && kept != "" { tell("Retained the replaced file at $kept") }
+        }
+    } catch {
+        hemolumen.Refusal { code, message } => fail hemolumen.Refusal { code, message }
+        hemolumen.Unreadable { .. } => fail hemolumen.Refusal { code: "unreadable", message: "Invalid library filename or damaged data. Check the file and recovery copy." }
+        std.sys.IoError { .. } => fail hemolumen.Refusal { code: "not-saved", message: "Could not access the requested recovery files in $home." }
+    }
+}

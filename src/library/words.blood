@@ -22,7 +22,7 @@ pub enum Part {
 
 pub struct Word { pub name: str, pub group: str, pub is: Part, pub about: str }
 
-pub const WORDS: [Word; 67] = [
+pub const WORDS: [Word; 70] = [
     Word { name: "exposure", group: "light", is: .Slider(0), about: "Brightness in stops: 1 is twice the light" }
     Word { name: "contrast", group: "light", is: .Slider(1), about: "Difference between light and dark, around middle grey" }
     Word { name: "highlights", group: "light", is: .Slider(2), about: "The brighter tones; below 0 brings back a bright sky" }
@@ -88,6 +88,9 @@ pub const WORDS: [Word; 67] = [
     Word { name: "color-noise", group: "detail", is: .Slider(45), about: "The same for speckles of color" }
     Word { name: "lens", group: "lens", is: .Lens, about: "as-shot corrects what the camera's JPEG had corrected, full everything the file has data for, off nothing" }
     Word { name: "turns", group: "framing", is: .Turns, about: "Quarter turns clockwise" }
+    Word { name: "horizontal", group: "framing", is: .Slider(53), about: "Adjust horizontal perspective" }
+    Word { name: "vertical", group: "framing", is: .Slider(54), about: "Adjust vertical perspective" }
+    Word { name: "distortion", group: "framing", is: .Slider(55), about: "Correct barrel or pincushion distortion" }
     Word { name: "straighten", group: "framing", is: .Slider(ANGLE), about: "Degrees clockwise; the frame shrinks to stay inside the photo" }
     Word { name: "crop", group: "framing", is: .Frame, about: "A shape such as 4:5 (width:height, as large as fits), the same around a point as in 4:5@0.6,0.5, or LEFT,TOP,WIDTH,HEIGHT; all as shares of the photo from 0 to 1. none takes it off" }
 ]
@@ -280,10 +283,11 @@ pub fn Change.make(c: Change, mut e: Edit, mut shape: f32) fails { Refusal } {
         }
         .Frame => {
             let angle = e.crop.angle
+            let projection = e.crop.projection
             match if c.how is .Usual { Wanted.Whole } else { read_frame(c.text)? } {
-                .Whole => e.crop = Crop {}
-                .Ratio { wide, x, y } => e.crop = Crop { angle }.covering(wide, shape).within(shape).around(x, y, shape).neat(shape)
-                .Box(v) => e.crop = Crop { x: v[0] + v[2] * 0.5, y: v[1] + v[3] * 0.5, w: v[2], h: v[3], angle }.within(shape).neat(shape)
+                .Whole => e.crop = Crop { projection }
+                .Ratio { wide, x, y } => e.crop = Crop { angle, projection }.covering(wide, shape).within(shape).around(x, y, shape).neat(shape)
+                .Box(v) => e.crop = Crop { x: v[0] + v[2] * 0.5, y: v[1] + v[3] * 0.5, w: v[2], h: v[3], angle, projection }.within(shape).neat(shape)
             }
         }
     }
@@ -295,7 +299,7 @@ priv fn straighten(mut e: Edit, angle: f32, shape: f32) {
     let c = e.crop
     let most = Crop { angle: c.angle }.within(shape)
     let only = std.f32.abs(most.w - c.w) + std.f32.abs(most.h - c.h) + std.f32.abs(c.x - 0.5) + std.f32.abs(c.y - 0.5) < 0.004
-    e.crop = (if only { Crop { angle } } else { Crop { angle, ..c } }).within(shape).neat(shape)
+    e.crop = (if only { Crop { angle, projection: c.projection } } else { Crop { angle, ..c } }).within(shape).neat(shape)
 }
 
 /// Every setting that isn't where it starts, or simply every one, as a name and its value in JSON.

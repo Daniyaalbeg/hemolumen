@@ -98,7 +98,7 @@ priv fn identify(mut a: App, mut e: Eye, i: u64, id: u64) {
     if had.id == id { return }
     // A photo that has moved brings its edits along. A second copy doesn't take them from the first.
     let saved: Option<Work> = .None
-    if e.book.exactly(id, place(a.photos[i].path)) is .Some(w) { saved = .Some(w) }
+    if e.book.exactly(id, e.book.location(id,a.photos[i].path)) is .Some(w) { saved = .Some(w) }
     else if e.book.of_photo.get_view(id) is .Some(at) { if !e.here.contains(std.hash.fnv1a(at)) { saved = e.book.exactly(id, at) } }
     a.photos[i].work = settle_work(had, e.book.guess(place(a.photos[i].path)), saved ?? Work {})
     a.photos[i].work.id = id
@@ -109,14 +109,14 @@ priv fn identify(mut a: App, mut e: Eye, i: u64, id: u64) {
 priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<std.sync.Mutex<Desk>>, move sent: Sent) needs { ui.WindowHost } {
     let stale = sent.round != a.round
     let done = move sent.done
-    if stale {
-        // Late work for a folder that is no longer open. Only exports still matter.
-        match done {
-            .Exported { .. } | .Failed { kind: .Export, .. } => if a.exporting > 0 { a.exporting -= 1; a.fresh = true }
-            _ => ()
-        }
-        return
+    // Export jobs survive folder changes. Never index the new folder
+    // with a photo number from an earlier scan.
+    match done {
+        .Exported { path, ok } => { finish_export(mut a, ok, path); return }
+        .Failed { kind: .Export, .. } => { finish_export(mut a, false, ""); return }
+        _ => ()
     }
+    if stale { return }
     match move done {
         .Assisted { photo, serial, result } => finish_assist(mut a,photo,serial,move result)
         .Scored { photo, value } => review_result(mut a,photo,value)
@@ -138,13 +138,14 @@ priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<
         }
         .Index(rows) => indexed(mut a, mut e, move rows)
         .Stored { batch, ok } => pinned(mut a, batch, ok)
-        .Found { photos, last } => {
+        .Found { photos, last, skipped } => {
             a.fresh = true
             let first = a.photos.len()
             for path in photos { list_photo(mut a, mut e, path, false) }
             if last {
                 a.scanning = false
-                if a.photos.is_empty() { a.note = "No RAW photos in that folder" }
+                if skipped > 0 { a.note = "Incomplete scan · $skipped folders unreadable" }
+                else if a.photos.is_empty() { a.note = "No RAW photos in that folder" }
             }
             if photos.len() > 0 {
                 index_photos(mut a, desk, first)
@@ -209,11 +210,7 @@ priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<
                 a.look_h = pics[0].h.to_f32() * k
             }
         }
-        .Exported { path, ok: _ } => {
-            a.fresh = true
-            if a.exporting > 0 { a.exporting -= 1 }
-            if a.exporting == 0 { a.note = "Exported ${std.path.file_name(path) ?? path.clone()}" }
-        }
+        .Exported { .. } => ()
         .Failed { kind, photo, missing } => {
             a.fresh = true
             match kind {
@@ -225,7 +222,6 @@ priv fn accept(mut a: App, mut e: Eye, mut sh: ui.Window, desk: std.sync.Shared<
                     if a.current() == .Some(photo) { a.note = "Original offline" }
                     a.redraw = true
                 }
-                .Export => { if a.exporting > 0 { a.exporting -= 1 }; a.note = "Couldn't export ${a.photos[photo].name}" }
                 // Don't ask again until you come back to this photo.
                 .Looks => a.looks_for = photo
                 .Full => { a.zoomed = false; e.no_full = photo }
@@ -240,4 +236,12 @@ priv fn grow_cell(mut a: App, photo: u64) {
     let .Some(c) = a.thumbs.lookup(photo) else { return }
     let k = std.f32.min((a.cell_w() - 20.0) / c.w, (a.cell_h() - 34.0) / c.h)
     a.thumbs.insert(photo, Cell { w: c.w * k, h: c.h * k, ..c })
+}
+
+priv fn finish_export(mut a: App, ok: bool, path: str) {
+    a.fresh = true
+    if a.exporting > 0 { a.exporting -= 1 }
+    if !ok { a.export_failures += 1 }
+    if a.export_failures > 0 { a.note = "Export incomplete · ${a.export_failures} failed" }
+    else if a.exporting == 0 { a.note = "Exported ${std.path.file_name(path) ?? path.clone()}" }
 }

@@ -1,6 +1,7 @@
 namespace hemolumen
 
 pub struct Styles {
+    versions: VersionPanel = VersionPanel {}
     list: Vec<SavedStyle> = []
     name: str = ""
     show: bool = false
@@ -30,7 +31,7 @@ priv fn import_cube(mut a: App, path: str) needs { std.sys.Fs } fails { std.sys.
     let .Some(lut) = parse_cube(std.sys.Fs.read_text(path) ?? "") else { fail Unreadable {} }
     let bytes = lut.binary()
     let id = std.hash.xxh64(bytes, 17)
-    std.sys.Fs.write_atomic(lut_file(a.styles.home, id), bytes)?
+    protected_write(a.styles.home, "lut-$id.bin", bytes)?
     let name = std.path.file_name(path) ?? "Custom.cube"
     name = name.replace("\n", " ").replace("\r", " ")
     let found = false
@@ -84,8 +85,8 @@ priv fn style_io(mut a: App) needs { std.sys.Fs, ui.desktop.Host } {
     }
     if a.styles.dirty {
         if a.styles.writable {
-            try { std.sys.Fs.write_atomic(std.path.join(a.styles.home, "presets.json"), std.json.encode(a.styles.list))? }
-            catch { std.sys.IoError { .. } => a.note = "Couldn't save presets" }
+            try { protected_write(a.styles.home, "presets.json", std.json.encode(a.styles.list))? }
+            catch { std.sys.IoError { .. } | Unreadable { .. } => { a.note = "Couldn't save presets"; a.fresh = true; return } }
         } else { a.note = "Presets are read-only" }
         a.styles.dirty = false
         a.fresh = true
@@ -160,6 +161,7 @@ priv fn style_panel(a: App, mut v: ui.View<Msg>) {
             }
         }
     }
+    version_panel(a.styles.versions,mut v)
     section(mut v, "batch", "Current grade") { mut v =>
         let count = a.lib.selected.len()
         let group = if count > 0 { "$count selected" } else { "all ${a.shown.len()} shown" }

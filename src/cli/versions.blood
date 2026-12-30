@@ -1,0 +1,42 @@
+namespace hemolumen.cli
+
+priv fn do_versions(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
+    let op = ""
+    for key in ["save","edit","undo","apply"] {
+        if !l.has(key) { continue }
+        if op != "" || l.value(key).trim() == "" { fail usage("Choose one operation and a version name.") }
+        op = key.clone()
+    }
+    let changes = l.has("preset") || l.has("masks") || !l.set.is_empty()
+    if changes && op != "save" && op != "edit" { fail usage("Use --save or --edit with settings.") }
+    if op == "edit" && !changes { fail usage("Choose settings to change on this copy.") }
+    if l.has("variant") && (op != "save" || l.value("variant").trim() == "") { fail usage("Use --variant SOURCE with --save NAME to fork a copy.") }
+    let f = one(l, home)?
+    if op == "" {
+        let names: Vec<str> = []
+        for v in hemolumen.versions(home, f.card.id)? { names.push(v.name.clone()) }
+        if l.has("json") { answer(l, "\"versions\":${std.json.encode(names)}") }
+        else { for name in names { tell(name) } }
+        return
+    }
+    let name = l.value(op)
+    let source = if op == "save" { l.value("variant") } else { name.clone() }
+    let before = f.work
+    if source != "" { before.edit = hemolumen.version_edit(home,f.card.id,source)? }
+    let shape = if check_settings(l.set)? { shape_of(f.path,before.edit)? } else { 0.0 }
+    let q = hemolumen.Ask { act: if op == "apply" { "change" } else { "version" },
+        label: if op == "apply" { "restore $name" } else { name.clone() }, photos: [f.target(shape)],
+        expected: hemolumen.revision(f.path,f.work), version_source: move source,
+        version_expected: hemolumen.revision(f.path,before), base: l.preset.clone(), lut: l.lut,
+        masks: l.masks, set: l.set.clone() }
+    match op {
+        "apply" => { q.base = q.version_expected.trim_end(); q.frame = true; q.masks = .Some(before.edit.masks) }
+        "undo" => q.version_op = .Undo
+        "edit" => q.version_op = .Edit
+        _ => ()
+    }
+    let r = hemolumen.ask(home, q)
+    if !r.ok { fail hemolumen.Refusal { code: r.code.clone(), message: r.message.clone() } }
+    if l.has("json") { answer(l, "\"name\":${quote(name)},\"changed\":${r.changed}") }
+    else { tell(match op { "apply" => "Applied $name", "undo" => "Undid last edit to $name", _ => "Saved $name" }) }
+}

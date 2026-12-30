@@ -1,0 +1,59 @@
+namespace hemolumen
+
+@derive(std.Json)
+pub struct Annotation {
+    pub person: Option<FaceName> = .None
+    pub previous: str = ""
+    pub path: str = ""
+    pub id: u64 = 0
+    pub stars: i32 = -1
+    pub tags: Vec<str> = []
+    pub faces: i32 = -1
+}
+
+pub fn describe_photo(path: str, id: u64, save_index: str) -> Annotation
+    needs { Imaging, Metal, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
+{
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = read_head(fd, path)?
+    if h.id != id { fail Unreadable {} }
+    let p = camera_pic(fd, mut h, 1024, 640, 0, 1024, 1024)?
+    if p.w == 0 { p = still_from(fd, mut h, "", Edit { sharpen: 0.0 }, 1024, .All, .Blood)?.pic }
+    let bytes = Vec.filled<u8>(65536, 0)
+    let room: u64 = if save_index != "" { 1+9*768 } else { 0 }
+    let prints = Vec.filled<u8>(room,0)
+    let n = Imaging.tags(p.px,p.w,p.h,mut bytes.slice_mut(0,65536),mut prints.slice_mut(0,room))
+    if n <= 0 || n > 65536 { fail Unreadable {} }
+    let item = std.json.decode_bytes<Annotation>(bytes.view_of()[0..n.to_u64()]) ?? { fail Unreadable {} }
+    if room != 0 {
+        std.sys.Fs.make_dir_all(save_index)?
+        let end = 1 + 768*(1+prints[0].to_u64())
+        if end > room { fail Unreadable {} }
+        let file = std.bytes.Bytes.new()
+        file.push_u64_le(std.hash.xxh64(prints.view_of()[0..end],id))
+        file.push_bytes(prints.view_of()[0..end])
+        std.sys.Fs.write_atomic(std.path.join(save_index,"$id.bin"),file)?
+    }
+    Annotation { path: path.clone(), id, ..item }
+}
+
+pub fn parse_sidecar(path: str) -> Annotation needs { Imaging, std.sys.Fs } fails { std.sys.IoError, Unreadable } {
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .File) || st.len > 4194304 { fail Unreadable {} }
+    let bytes = Vec.filled<u8>(1048576, 0)
+    let n = Imaging.read_xmp(std.sys.Fs.read(path)?, mut bytes.slice_mut(0,1048576))
+    if n <= 0 || n > 1048576 { fail Unreadable {} }
+    std.json.decode_bytes<Annotation>(bytes.view_of()[0..n.to_u64()]) ?? { fail Unreadable {} }
+}
+
+pub fn sidecar(r: Record) -> str {
+    let out = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+    out.push("<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmp:Rating=\"${r.stars}\"><dc:subject><rdf:Bag>")
+    for word in r.keywords {
+        let value = word.replace("&", "&amp;").replace("<","&lt;").replace(">", "&gt;")
+        out.push("<rdf:li>$value</rdf:li>")
+    }
+    out.push("</rdf:Bag></dc:subject></rdf:Description></rdf:RDF></x:xmpmeta>\n")
+    move out
+}

@@ -1,6 +1,6 @@
 namespace hemolumen.cli
 
-priv fn automatic_options(mut l: Line, home: str) needs { Hands, hemolumen.Metal } fails { hemolumen.Refusal } {
+priv fn automatic_options(mut l: Line, home: str) -> Found needs { Hands, hemolumen.Metal } fails { hemolumen.Refusal } {
     let f = one(l,home)?
     if l.has("auto") || l.has("generate") {
         if l.has("masks") || l.has("match") || l.has("auto") && l.has("generate") {
@@ -10,7 +10,7 @@ priv fn automatic_options(mut l: Line, home: str) needs { Hands, hemolumen.Metal
         if l.has("generate") {
             let n = std.num.parse_u64(l.value("generate")) ?? 0
             if n < 1 || n > layers.len() { fail usage("Choose an existing Remove layer, starting at 1.") }
-            let fill = hemolumen.generate_fill(f.path,f.work.edit,layers[n-1]) ?? {
+            let fill = hemolumen.generate_fill(f.path,f.work.edit,layers[n-1],f.card.id) ?? {
                 fail usage("Generation failed. Paint an enabled Remove layer and install the local models with make models.")
             }
             layers[n-1].fill = move fill
@@ -42,11 +42,13 @@ priv fn automatic_options(mut l: Line, home: str) needs { Hands, hemolumen.Metal
         l.set.push("primary-green=${p[1]}")
         l.set.push("primary-blue=${p[2]}")
     }
+    move f
 }
 
 priv fn save_camera(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
     let f = one(l,home)?
-    try { std.sys.Fs.make_dir_all(home)? } catch { std.sys.IoError { .. } => fail usage("Cannot open the app folder.") }
-    if !hemolumen.save_calibration(home,f.card.camera,f.work.edit) { fail usage("Could not save calibration. Choose a RAW with a camera model.") }
+    let r = hemolumen.ask(home,hemolumen.Ask { act: "calibrate", photos: [f.target(0.0)],
+        label: f.card.camera.clone(), expected: hemolumen.revision(f.path,f.work) })
+    if !r.ok { fail hemolumen.Refusal { code: r.code.clone(), message: r.message.clone() } }
     if l.has("json") { answer(l,"\"camera\":${quote(f.card.camera)}") } else { tell("Saved for ${f.card.camera}") }
 }

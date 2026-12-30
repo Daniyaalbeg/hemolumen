@@ -12,8 +12,18 @@ priv fn shell(a: App, bell: i32, ear: i32, mut sh: ui.app.Shell<u64, Msg>) {
     if a.callers.len() > 0 { sh.every("callers", std.time.millis(5), .Listen) }
 }
 
-/// `ear` is where commands call, and `hidden` runs without showing a window, for checks.
-pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.Shared<std.sync.Mutex<Desk>>, tokens: std.sync.Channel<u8>, out: std.sync.Channel<Sent>, bell: i32, ear: Option<std.os.Fd>, hands: u64, requests: std.sync.Channel<Snapshot>, replies: std.sync.Channel<WriteResult>) -> bool
+priv struct WindowWorkers {
+    desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    tokens: std.sync.Channel<u8>
+    out: std.sync.Channel<Sent>
+    bell: i32
+    hands: u64
+    requests: std.sync.Channel<Snapshot>
+    replies: std.sync.Channel<WriteResult>
+}
+
+/// The owner keeps worker channels alive until the window returns.
+priv fn window_loop(start: str, tour: Option<str>, hidden: bool, ear: Option<std.os.Fd>, workers: WindowWorkers) -> bool
     needs { Imaging, Metal, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks, LibRaw, Bell }
 {
     let a = App {}
@@ -35,11 +45,11 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
     let left_ns: u64 = 0
     let taken: Vec<(Kind, u64)> = []
     let ear_no: i32 = if ear is .Some(f) { f.borrow().raw_fd() } else { -1 }
-    while r.next(mut a, { s, mut sh => shell(s, bell, ear_no, mut sh) }, { id, s, mut v => draw(id, s, mut v) }, { mut s, move m, mut c => on(mut s, m, mut c) }) {
-        Bell.hush(bell)
+    while r.next(mut a, { s, mut sh => shell(s, workers.bell, ear_no, mut sh) }, { id, s, mut v => draw(id, s, mut v) }, { mut s, move m, mut c => on(mut s, m, mut c) }) {
+        Bell.hush(workers.bell)
         mask_io(mut a)
-        poll_writes(mut a, mut writes, replies)
-        if ear is .Some(f) { hear(f, mut a, mut e, home, mut writes, replies) }
+        poll_writes(mut a, mut writes, workers.replies)
+        if ear is .Some(f) { hear(f, mut a, mut e, home, mut writes, workers.replies) }
         if a.want_quit { break }
         let more = false
         let t0 = std.perf.now_ns()
@@ -52,17 +62,17 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
                 let last = if start != "" { start.clone() } else if known { a.lib.data.last.clone() } else { (std.sys.Fs.read_text(std.path.join(home, "last.txt")) ?? "").trim() }
                 if start != "--open" && (last != "" || known) {
                     let path = if last == "" { "" } else { absolute(last) }
-                    open_folder(mut a, mut e, mut sh, desk, path)
+                    open_folder(mut a, mut e, mut sh, workers.desk, path)
                     if touring || trying && !is_raw(last) { a.land_on = "" }
-                    poke(tokens, hands)
+                    poke(workers.tokens, workers.hands)
                 }
             }
             let n: u64 = 0
             taken.clear()
             while n < 32 {
-                let .Ok(d) = out.try_recv() else { break }
+                let .Ok(d) = workers.out.try_recv() else { break }
                 if finished(d.done) is .Some(f) { taken.push(f) }
-                accept(mut a, mut e, mut sh, desk, move d)
+                accept(mut a, mut e, mut sh, workers.desk, move d)
                 a.replan = true
                 n += 1
             }
@@ -75,19 +85,20 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
         }
         let asked = std.mem.replace(mut a.want_path, Option<str>.None)
         if move asked is .Some(p) {
-            drain_writes(mut a, mut writes, replies)
+            drain_writes(mut a, mut writes, workers.replies)
             if !finish_changes(mut a, mut e, home) { a.fresh = true; r.invalidate(WINDOW); continue }
-            let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, desk, p) }
-            poke(tokens, hands)
+            let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, workers.desk, p) }
+            poke(workers.tokens, workers.hands)
             if p != "" { let _ = std.sys.Fs.write_atomic(std.path.join(home, "last.txt"), p) ?? () }
         }
+        version_io(mut a)
         style_io(mut a)
         monitor_io(mut a)
         mask_io(mut a)
         if a.styles.sheet.save { save_contact(mut a) }
-        if a.lib.prepare { pin_folder(mut a, desk); poke(tokens, hands) }
-        autosave(mut a, mut e, mut writes, requests, std.perf.now_ns())
-        if a.want_export { a.want_export = false; begin_export(mut a, desk); poke(tokens, hands) }
+        if a.lib.prepare { pin_folder(mut a, workers.desk); poke(workers.tokens, workers.hands) }
+        autosave(mut a, mut e, mut writes, workers.requests, std.perf.now_ns())
+        if a.want_export { a.want_export = false; begin_export(mut a, workers.desk); poke(workers.tokens, workers.hands) }
         let t1 = std.perf.now_ns()
         if a.redraw { let _ = r.with_window(WINDOW) { mut sh => paint(mut a, mut e, mut sh) }; if touring { e.took[1].push(std.perf.now_ns() - t1) } }
         let t2 = std.perf.now_ns()
@@ -98,7 +109,7 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
             let _ = r.with_window(WINDOW) { mut sh => tidy(mut a, mut e, mut sh) }
             let jobs = plan(a, e, std.perf.now_ns())
             let some = jobs.len() > 0
-            std.sync.Shared.with_mutex(desk) { mut d =>
+            std.sync.Shared.with_mutex(workers.desk) { mut d =>
                 for t in taken { for i in 0..d.posted.len() { if d.posted[i].0 == t.0 && d.posted[i].1 == t.1 { let _ = d.posted.swap_remove(i) ?? t; break } } }
                 let left: Vec<Job> = []
                 for j in move jobs {
@@ -110,7 +121,7 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
                 d.wants = move left
                 d.decoder = a.decoder
             }
-            if some || a.lib.pending > 0 { poke(tokens, hands) }
+            if some || a.lib.pending > 0 { poke(workers.tokens, workers.hands) }
         }
         if a.fresh { a.fresh = false; r.invalidate(WINDOW) }
         if more { r.wake_now() }
@@ -120,12 +131,12 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
             else if swapping {
                 trial.swap(a, start)
                 let next = std.mem.replace(mut trial.reopen, Option<str>.None)
-                if move next is .Some(p) { drain_writes(mut a, mut writes, replies); let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, desk, p) }; poke(tokens, hands) }
+                if move next is .Some(p) { drain_writes(mut a, mut writes, workers.replies); let _ = r.with_window(WINDOW) { mut sh => open_folder(mut a, mut e, mut sh, workers.desk, p) }; poke(workers.tokens, workers.hands) }
             } else { let _ = r.with_window(WINDOW) { mut sh => trial.next(a, e, sh) } }
             let asked = std.mem.replace(mut trial.command, Option<Ask>.None)
-            if move asked is .Some(q) { drain_writes(mut a, mut writes, replies); let _ = carry_out(mut a, mut e, q, home) }
+            if move asked is .Some(q) { drain_writes(mut a, mut writes, workers.replies); let _ = carry_out(mut a, mut e, q, home) }
             if trial.compare { trial.compare = false; trial.apart = screen_apart(a, e) }
-            if trial.export_to is .Some(i) { trial.export_to = .None; send_export(mut a, desk, [i], trial.to); poke(tokens, hands) }
+            if trial.export_to is .Some(i) { trial.export_to = .None; send_export(mut a, workers.desk, [i], trial.to); poke(workers.tokens, workers.hands) }
             if trial.over { break }
         }
         if touring {
@@ -135,12 +146,12 @@ pub fn window_loop(start: str, tour: Option<str>, hidden: bool, desk: std.sync.S
             r.wake_now()
             let _ = r.with_window(WINDOW) { mut sh => guide.watch(a, e, sh) }
             if (if guide.to.ends_with("/pictures") { guide.pictures(a, e) } else { guide.next(a, mut e) }) is .Some(m) { let _ = r.send(mut a, WINDOW, m, { mut s, move m, mut c => on(mut s, m, mut c) }) }
-            if guide.over { report_jobs(desk); break }
+            if guide.over { report_jobs(workers.desk); break }
             left_ns = std.perf.now_ns()
         }
     }
     hang_up(mut a)
-    drain_writes(mut a, mut writes, replies)
+    drain_writes(mut a, mut writes, workers.replies)
     if touring { std.sys.Stdio.eprintln("longest autosave handoff: ${hemolumen.spike.ms(writes.longest)} ms") }
     save_library(mut a, home)
     let saved = finish_changes(mut a, mut e, home)
@@ -226,24 +237,25 @@ pub fn run(folder: str, tour: Option<str>, hidden: bool, ear: Option<std.os.Fd>)
     let requests = std.sync.Channel.new<Snapshot>(1)
     let replies = std.sync.Channel.new<WriteResult>(1)
     let home = home_dir()
+    let workers = WindowWorkers { desk, tokens, out, bell: wait, hands, requests, replies }
     let good = scope {
-        let saver = fork { writer(home, requests, replies, ring) }
+        let saver = fork { writer(home, workers.requests, workers.replies, ring) }
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..hands { crew.push_linear(fork { work(desk, tokens, out, ring) }) }
-        let good = window_loop(folder, tour, hidden, desk, tokens, out, wait, ear, hands, requests, replies)
-        std.sync.Channel.close(requests)
+        for _ in 0..hands { crew.push_linear(fork { work(workers.desk, workers.tokens, workers.out, ring) }) }
+        let good = window_loop(folder, tour, hidden, ear, workers)
+        std.sync.Channel.close(workers.requests)
         std.tasks.Task.join_ok(move saver)
-        std.sync.Channel.close(replies)
-        std.sync.Shared.with_mutex(desk) { mut d => d.wants.clear(); d.exports.clear(); d.files.clear(); d.pins.clear(); d.search = .None }
-        std.sync.Channel.close(tokens)
-        std.sync.Channel.close(out)
+        std.sync.Channel.close(workers.replies)
+        std.sync.Shared.with_mutex(workers.desk) { mut d => d.wants.clear(); d.exports.clear(); d.files.clear(); d.pins.clear(); d.search = .None }
+        std.sync.Channel.close(workers.tokens)
+        std.sync.Channel.close(workers.out)
         for t in move crew { std.tasks.Task.join_ok(move t) }
         good
     }
-    std.sync.Channel.release(move requests)
-    std.sync.Channel.release(move replies)
-    std.sync.Channel.release(move tokens)
-    std.sync.Channel.release(move out)
-    std.sync.Shared.release_mutex(move desk)
+    std.sync.Channel.release(move workers.requests)
+    std.sync.Channel.release(move workers.replies)
+    std.sync.Channel.release(move workers.tokens)
+    std.sync.Channel.release(move workers.out)
+    std.sync.Shared.release_mutex(move workers.desk)
     if good { 0 } else { 1 }
 }

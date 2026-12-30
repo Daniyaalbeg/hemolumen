@@ -4,9 +4,39 @@ namespace hemolumen
 // it. Places and sizes are shares of the photo, so the same crop fits the RAW, the camera's JPEG and
 // every size in between. Nothing here changes a pixel until `cut`.
 
+/// Signed whole slider positions. This stays small in each undo checkpoint.
+@derive(Copy, Eq)
+pub struct Projection {
+    pub horizontal: i8 = 0
+    pub vertical: i8 = 0
+    pub distortion: i8 = 0
+}
+
+pub fn Projection.turned(p: Projection, n: u64) -> Projection {
+    let q = p
+    for _ in 0..n%4 { q = Projection { horizontal: -q.vertical, vertical: q.horizontal, ..q } }
+    q
+}
+
+/// Inverse projective transform and radial lens adjustment in full-image
+/// coordinates. Fit the most displaced corner so the frame has no empty edges.
+@inline(always)
+pub fn Projection.source(p: Projection, x: f32, y: f32) -> (f32,f32) {
+    if p == (Projection {}) { return (x,y) }
+    let u = x*2.0-1.0
+    let v = y*2.0-1.0
+    let a = p.horizontal.to_f32()*0.002
+    let b = p.vertical.to_f32()*0.002
+    let d = p.distortion.to_f32()*0.0018
+    let k = (1.0-std.f32.abs(a)-std.f32.abs(b))/std.f32.max(0.5,1.0+a*u+b*v)
+    let scale = k*(1.0+d*0.5*(u*u+v*v))/(1.0+std.f32.max(d,0.0))
+    (0.5+u*0.5*scale,0.5+v*0.5*scale)
+}
+
 /// The part of a photo that is kept.
 @derive(Copy, Eq)
 pub struct Crop {
+    pub projection: Projection = Projection {}
     /// The middle of the frame. Straightening pivots here, so what is in the middle stays there.
     pub x: f32 = 0.5
     pub y: f32 = 0.5
@@ -64,7 +94,7 @@ pub fn Crop.within(c: Crop, shape: f32) -> Crop {
 
 /// A frame around the whole photo is no crop at all.
 pub fn Crop.neat(c: Crop, shape: f32) -> Crop {
-    if c.angle == 0.0 && c.w > 0.9995 && c.h > 0.9995 { Crop {} } else { Crop { shape, ..c } }
+    if c.angle == 0.0 && c.w > 0.9995 && c.h > 0.9995 { Crop { projection: c.projection } } else { Crop { shape, ..c } }
 }
 
 /// The smallest frame of a given shape around this one, or the largest that fits the photo.
@@ -79,7 +109,7 @@ pub fn Crop.covering(c: Crop, ratio: f32, shape: f32) -> Crop {
 /// The frame after the photo is turned a quarter clockwise.
 pub fn Crop.quarter(c: Crop) -> Crop {
     if c.whole() { return c }
-    Crop { x: 1.0 - c.y, y: c.x, w: c.h, h: c.w, angle: c.angle, shape: if c.shape > 0.0 { 1.0 / c.shape } else { 0.0 } }
+    Crop { projection: c.projection.turned(1), x: 1.0 - c.y, y: c.x, w: c.h, h: c.w, angle: c.angle, shape: if c.shape > 0.0 { 1.0 / c.shape } else { 0.0 } }
 }
 pub fn Crop.quarters(c: Crop, n: u64) -> Crop { let out = c; for _ in 0..n % 4 { out = out.quarter() }; out }
 
@@ -136,7 +166,8 @@ pub fn Crop.around(c: Crop, x: f32, y: f32, shape: f32) -> Crop {
     let from = c.on_screen(shape)
     let to = Crop { x, y, ..c }.on_screen(shape)
     let side = toward(from, Box4 { x: to.x, ..from }, c.angle, shape)
-    from_screen(toward(side, Box4 { y: to.y, ..side }, c.angle, shape), c.angle, shape)
+    let moved = from_screen(toward(side, Box4 { y: to.y, ..side }, c.angle, shape), c.angle, shape)
+    Crop { projection: c.projection, ..moved }
 }
 
 /// What part of the frame is held: -1, 0 or 1 across and down. Both 0 moves the whole frame.
@@ -153,7 +184,7 @@ pub fn dragged(from: Crop, grip: Grip, dx: f32, dy: f32, ratio: f32, shape: f32)
         let (rx, ry) = c.reach(shape)
         c.x = std.f32.clamp(c.x, std.f32.min(rx, 0.5), std.f32.max(1.0 - rx, 0.5))
         c.y = std.f32.clamp(c.y, std.f32.min(ry, 0.5), std.f32.max(1.0 - ry, 0.5))
-        return c
+        return Crop { projection: from.projection, ..c }
     }
     let gx = grip.x.to_f32()
     let gy = grip.y.to_f32()
@@ -173,7 +204,8 @@ pub fn dragged(from: Crop, grip: Grip, dx: f32, dy: f32, ratio: f32, shape: f32)
         got = toward(got, Box4 { x: a.x + gx * (w - a.w) * 0.5, w, ..got }, from.angle, shape)
         got = toward(got, Box4 { y: a.y + gy * (h - a.h) * 0.5, h, ..got }, from.angle, shape)
     }
-    from_screen(got, from.angle, shape)
+    let fitted = from_screen(got, from.angle, shape)
+    Crop { projection: from.projection, ..fitted }
 }
 
 // ---- Pixels ----
@@ -183,19 +215,19 @@ pub fn cut(s: Scene, c: Crop, x: u64, y: u64, w: u64, h: u64) -> Scene needs { s
     let (kw, kh) = c.size(s.w, s.h)
     let mx = c.x * s.w.to_f32()
     let my = c.y * s.h.to_f32()
-    if c.angle == 0.0 {
+    if c.angle == 0.0 && c.projection == (Projection {}) {
         // Whole pixels, copied as they are.
         let left = std.f32.clamp(std.f32.round(mx - kw.to_f32() * 0.5), 0.0, (s.w - kw).to_f32()).to_u64()
         let top = std.f32.clamp(std.f32.round(my - kh.to_f32() * 0.5), 0.0, (s.h - kh).to_f32()).to_u64()
         return crop(s, left + x, top + y, std.num.min(w, kw), std.num.min(h, kh))
     }
-    lay(s, c.angle, mx, my, 1.0, x.to_f32() - kw.to_f32() * 0.5, y.to_f32() - kh.to_f32() * 0.5, w, h)
+    lay(s, c.angle, mx, my, 1.0, x.to_f32() - kw.to_f32() * 0.5, y.to_f32() - kh.to_f32() * 0.5, w, h, c.projection)
 }
 
 /// Draw `s` turned clockwise by `angle` around its point (mx, my) at `k` times its size, on a sheet
 /// of `w` by `h` whose corner is at (x0, y0) from that point. The fourth channel says how much of
 /// each pixel the photo covers.
-pub fn lay(s: Scene, angle: f32, mx: f32, my: f32, k: f32, x0: f32, y0: f32, w: u64, h: u64) -> Scene needs { std.tasks.Tasks } {
+pub fn lay(s: Scene, angle: f32, mx: f32, my: f32, k: f32, x0: f32, y0: f32, w: u64, h: u64, projection: Projection = Projection {}) -> Scene needs { std.tasks.Tasks } {
     if w == 0 || h == 0 || s.w == 0 || s.h == 0 { return Scene {} }
     let (sn, cs) = lean(angle)
     let px = Vec.filled<f16>(w * h * 4, 0.0)
@@ -210,7 +242,7 @@ pub fn lay(s: Scene, angle: f32, mx: f32, my: f32, k: f32, x0: f32, y0: f32, w: 
             let dy = y0 + (i * 16 + r).to_f32() + 0.5
             let fx = mx + (dx * cs + dy * sn) / k - 0.5
             let fy = my + (dy * cs - dx * sn) / k - 0.5
-            lean_row(src, sw, sh, fx, fy, sx, sy, mut rows[r * w * 4..(r + 1) * w * 4])
+            lean_row(src, sw, sh, fx, fy, sx, sy, projection, mut rows[r * w * 4..(r + 1) * w * 4])
         }
     }
     Scene { w, h, px: move px, cam: s.cam, white: s.white, noise: s.noise }
@@ -218,7 +250,7 @@ pub fn lay(s: Scene, angle: f32, mx: f32, my: f32, k: f32, x0: f32, y0: f32, w: 
 
 /// One row, sampled along a slanted line with Catmull-Rom weights, which keep detail crisp.
 @overflow(wrap)
-priv fn lean_row(src: [f16], sw: u64, sh: u64, fx: f32, fy: f32, sx: f32, sy: f32, mut out: [f16]) {
+priv fn lean_row(src: [f16], sw: u64, sh: u64, fx: f32, fy: f32, sx: f32, sy: f32, projection: Projection, mut out: [f16]) {
     let ew = sw.to_i64() - 1
     let eh = sh.to_i64() - 1
     for x in 0..out.len() / 4 {
@@ -227,6 +259,11 @@ priv fn lean_row(src: [f16], sw: u64, sh: u64, fx: f32, fy: f32, sx: f32, sy: f3
         // How much of this pixel is over the photo.
         let over = std.f32.min(std.f32.min(px, ew.to_f32() - px), std.f32.min(py, eh.to_f32() - py)) + 1.0
         if over <= 0.0 { std.simd.f16x4.store_slice(std.simd.f32x4.splat(0.0).to_f16(), mut out, x * 4); continue }
+        if projection != (Projection {}) {
+            let (u,v) = projection.source((px+0.5)/sw.to_f32(),(py+0.5)/sh.to_f32())
+            px = u*sw.to_f32()-0.5
+            py = v*sh.to_f32()-0.5
+        }
         let bx = std.f32.floor(px)
         let by = std.f32.floor(py)
         let wx = taps(px - bx)

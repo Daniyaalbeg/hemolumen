@@ -58,22 +58,25 @@ priv fn paint_sheet(mut a: App, mut e: Eye, mut sh: ui.Window, i: u64, edit: Edi
     let noise = edit.calm((e.half.scene.w * e.half.shot.preview_scale()).to_f32() / e.plain.w.to_f32())
     settle_noise(mut e.detail, mut e.plain, noise, .Keep)
     let (uw, uh) = a.sheet()
-    let k = a.sheet_scale() * a.scale
+    // Keep the same sheet geometry while turning. Resample fewer pixels
+    // during motion, then repaint at the display scale on release.
+    let density = if a.drag == .Some(ANGLE) { std.f32.min(a.scale, 1.0) } else { a.scale }
+    let k = a.sheet_scale() * density
     let w = std.num.max(std.f32.round(uw * k).to_u64(), 1)
     let h = std.num.max(std.f32.round(uh * k).to_u64(), 1)
     let r = styled(edit, e.detail.quiet, e.half.base, a.styles.table, e.half.shot.rgb is .Some(_))
     let (l, t, fw, fh) = a.frame()
-    r.part = .Some([w.to_f32() * -0.5 - l * a.scale, h.to_f32() * -0.5 - t * a.scale, fw * a.scale, fh * a.scale])
+    r.part = .Some([w.to_f32() * -0.5 - l * density, h.to_f32() * -0.5 - t * density, fw * density, fh * density])
     let ph = e.detail.quiet.h.to_f32()
-    e.sheet = lay(e.detail.quiet, edit.crop.angle, e.detail.quiet.w.to_f32() * 0.5, ph * 0.5, k / ph, w.to_f32() * -0.5, h.to_f32() * -0.5, w, h)
+    e.sheet = lay(e.detail.quiet, edit.crop.angle, e.detail.quiet.w.to_f32() * 0.5, ph * 0.5, k / ph, w.to_f32() * -0.5, h.to_f32() * -0.5, w, h, edit.crop.projection)
     draw_frame(e.sheet, r, mut e.out)
     if edit.crop.angle != 0.0 { blank_outside(e.sheet, 0x16, mut e.out) }
     e.holds = .None
     e.grade = 3
     e.screen = sh.replace_image(e.screen, e.out, w, h)
     a.image = e.screen
-    a.image_w = w.to_f32() / a.scale
-    a.image_h = h.to_f32() / a.scale
+    a.image_w = w.to_f32() / density
+    a.image_h = h.to_f32() / density
 }
 
 /// Finish the part of the photo that is on screen when zoomed in. Moving about reuses what was there
@@ -175,8 +178,11 @@ priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { Imaging, Metal,
 
     if a.cropping && half { paint_sheet(mut a, mut e, mut sh, i, edit); return }
     if a.zoomed && (full || half) {
-        let times: u64 = if full { 1 } else { e.half.shot.preview_scale() }
-        let (kw, kh) = if full { c.size(e.full.scene.w, e.full.scene.h) } else { c.size(e.half.scene.w, e.half.scene.h) }
+        // Pan and noise changes invalidate the expensive full-resolution
+        // detail tile. Use the resident half RAW during the gesture only.
+        let native = full && !(half && e.half.lens == edit.lens && quick_detail(a))
+        let times: u64 = if native { 1 } else { e.half.shot.preview_scale() }
+        let (kw, kh) = if native { c.size(e.full.scene.w, e.full.scene.h) } else { c.size(e.half.scene.w, e.half.scene.h) }
         // The stage's own padding is dropped, so that a zoomed photo fills it.
         let vw = std.num.max(std.num.min((sw + (EDGE * 2.0 * a.scale).to_u64()) / times, kw), 1)
         let vh = std.num.max(std.num.min((shh + (EDGE * 2.0 * a.scale).to_u64()) / times, kh), 1)
@@ -186,11 +192,11 @@ priv fn paint(mut a: App, mut e: Eye, mut sh: ui.Window) needs { Imaging, Metal,
         a.zy = std.f32.clamp(a.zy, hy, std.f32.max(1.0 - hy, hy))
         let x = std.num.min(((a.zx - hx) * kw.to_f32()).to_u64(), kw - vw)
         let y = std.num.min(((a.zy - hy) * kh.to_f32()).to_u64(), kh - vh)
-        let base = if full { e.full.base } else { e.half.base }
+        let base = if native { e.full.base } else { e.half.base }
         let edge = edit.edge(1.0 / times.to_f32())
         let calmer = edit.calm(times.to_f32())
         let (left, top, width, height) = render_area(edit,a.styles.table,x,y,vw,vh,kw,kh)
-        let now = Cut { photo: i, full, crop: c, x: left, y: top, w: width, h: height }
+        let now = Cut { photo: i, full: native, crop: c, x: left, y: top, w: width, h: height }
         if e.close_for != now || e.close_edge != edge || e.close_calm != calmer { zoom_in(mut e, now, edge, calmer, base, kw, kh) }
         let r = styled(edit, e.close, base, a.styles.table, e.half.shot.rgb is .Some(_))
         r.part = .Some([left.to_f32(), top.to_f32(), kw.to_f32(), kh.to_f32()])

@@ -143,7 +143,10 @@ priv fn bar(a: App, mut v: ui.View<Msg>) {
             words(mut v, "count", "$count${if a.scanning { ", searching" } else { "" }}", 12.0, ui.FACE_REGULAR, SOFT)
         }
         v.space()
-        if a.exporting > 0 { words(mut v, "busy", "Exporting ${a.exporting}", 12.0, ui.FACE_REGULAR, SOFT) }
+        if a.read_only || !a.lib.writable || !a.styles.writable {
+            words(mut v, "readonly", if a.read_only { "Edits read-only · recover" } else if !a.lib.writable { "Library read-only" } else { "Recipes read-only" }, 12.0, ui.FACE_MEDIUM, INK)
+        }
+        else if a.exporting > 0 { words(mut v, "busy", "Exporting ${a.exporting}", 12.0, ui.FACE_REGULAR, SOFT) }
         else if a.note != "" { words(mut v, "note", shortened(a.note, if a.w < 1150.0 { 24 } else { 50 }), 12.0, ui.FACE_REGULAR, SOFT) }
         if !a.photos.is_empty() {
             v.spacer("s1", .Fixed(8.0), .Fixed(1.0))
@@ -469,7 +472,10 @@ priv fn crop_panel(a: App, e: Edit, mut v: ui.View<Msg>) {
             chip(mut v, "tall", "Portrait", a.tall, if a.tall { .Settled } else { .Swap })
         }
     }
-    section(mut v, "level", "Level") { mut v => slider(a, e, mut v, ANGLE) }
+    section(mut v, "level", "Geometry") { mut v =>
+        slider(a, e, mut v, ANGLE)
+        for id in 53..56u64 { slider(a,e,mut v,id) }
+    }
     v.row("finish", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
         v.button_styled("done", "Done", v.style(ui.Style {
             pad: ui.Insets { left: 18.0, right: 18.0, top: 8.0, bottom: 8.0 }, radius: 7.0

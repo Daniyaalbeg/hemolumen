@@ -1,6 +1,9 @@
 name: Hemolumen checks
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -39,3 +42,20 @@ jobs:
           blood pkg fetch
       - name: Compile layers, test, sign, compare RAWs and measure the editor
         run: make verify PYTHON="$RUNNER_TEMP/photos/bin/python"
+
+  # Never run untrusted pull request code on a machine holding a photo library.
+  hardware:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (vars.HEMOLUMEN_HARDWARE == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: [self-hosted, macOS, ARM64, hemolumen-metal]
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Verify Metal, signed editor, Core ML and camera references
+        run: |
+          blood pkg fetch
+          uv venv --python 3.12 "$RUNNER_TEMP/hemolumen-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python="$RUNNER_TEMP/hemolumen-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/bin/python"
+          uv pip install --python "$python" Pillow==13.0.0
+          make verify-hardware PYTHON="$python"

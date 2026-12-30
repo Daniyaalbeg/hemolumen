@@ -1,0 +1,67 @@
+namespace hemolumen.cli
+
+priv fn do_relink(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
+    if l.words.len() != 2 { fail usage("Use relink OLD_FOLDER NEW_FOLDER [--dry-run].") }
+    let lock = hemolumen.try_lock(home) ?? { fail usage("Cannot lock the library.") }
+    let .Some(fd) = move lock else { fail hemolumen.Refusal { code: "busy", message: "Close the window before relinking a folder." } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let r = hemolumen.relink(home, hemolumen.absolute(l.words[0]), hemolumen.absolute(l.words[1]), l.has("dry-run"))
+    if !r.ok { fail hemolumen.Refusal { code: r.code.clone(), message: r.message.clone() } }
+    if l.has("json") { answer(l, "\"changed\":${r.changed},\"dry_run\":${l.has("dry-run")}") }
+    else { tell("${if l.has("dry-run") { "Would relink" } else { "Relinked" }} ${r.changed} photos") }
+}
+
+priv fn annotate(home: str, items: Vec<hemolumen.Annotation>) needs { Hands } fails { hemolumen.Refusal } {
+    let r = hemolumen.ask(home, hemolumen.Ask { act: "annotate", base: std.json.encode(items) })
+    if !r.ok { fail hemolumen.Refusal { code: r.code.clone(), message: r.message.clone() } }
+}
+
+priv fn do_tags(l: Line, home: str) needs { hemolumen.Metal, Hands } fails { hemolumen.Refusal } {
+    if l.words.is_empty() { fail usage("Choose RAW photos or a folder to tag.") }
+    if l.has("visual") && l.has("keyword") { fail usage("Choose --visual or --keyword.") }
+    let keyword = l.value("keyword").trim()
+    if l.has("keyword") && (keyword == "" || keyword.len() > 512) { fail usage("Choose a keyword up to 512 bytes.") }
+    let index = if l.has("visual") && !l.has("dry-run") { std.path.join(home,"visual-v1") } else { "" }
+    let b = gather(l,l.words,home,0,0)?
+    let items: Vec<hemolumen.Annotation> = []
+    for f in b.photos {
+        if l.has("keyword") {
+            items.push(hemolumen.Annotation { path: f.path.clone(), id: f.card.id, tags: [keyword.clone()] })
+            continue
+        }
+        let got = hemolumen.describe_photo(f.path,f.card.id,index) ?? { fail hemolumen.Refusal { code: "unreadable", message: "Could not classify ${f.path}." } }
+        items.push(move got)
+    }
+    if !l.has("dry-run") && !items.is_empty() { annotate(home,items)? }
+    if l.has("json") { answer(l, "\"photos\":${std.json.encode(items)},\"dry_run\":${l.has("dry-run")}${skipped_json(b)}") }
+    else { for item in items { tell("${item.path}  ${std.text.join(item.tags,", ")}") } }
+}
+
+priv fn do_xmp(l: Line, home: str) needs { Hands } fails { hemolumen.Refusal } {
+    if l.has("import") == l.has("output") { fail usage("Choose --import FILE.xmp or -o FILE.xmp.") }
+    let f = one(l,home)?
+    let file = hemolumen.absolute(if l.has("import") { l.value("import") } else { l.value("output") })
+    if !hemolumen.lower_text(file).ends_with(".xmp") { fail usage("Choose an .xmp file.") }
+    if l.has("import") {
+        let info = hemolumen.parse_sidecar(file) ?? { fail usage("Could not read XMP ratings and keywords.") }
+        info.path = f.path.clone()
+        info.id = f.card.id
+        annotate(home,[move info])?
+    } else {
+        let c = catalog_for(home)?
+        let xml = for row in c.photos { if row.path == f.path && row.id == f.card.id { break hemolumen.sidecar(row) } } else { fail usage("Open the photo in the library first.") }
+        try {
+            let fd = std.sys.Fs.open(file,.CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            errdefer { let _ = std.sys.Fs.remove(file) ?? () }
+            std.sys.Fs.write_all(fd,xml)?
+        } catch { std.sys.IoError { .. } => fail hemolumen.Refusal { code: "not-saved", message: "Choose a writable, unused XMP filename." } }
+    }
+    if l.has("json") { answer(l,"\"file\":${quote(file)}") } else { tell(file) }
+}
+
+priv fn catalog_for(home: str) -> hemolumen.Catalog needs { Hands } fails { hemolumen.Refusal } {
+    let reply = hemolumen.ask(home, hemolumen.Ask { act: "library" })
+    if !reply.ok && reply.code != "not-running" { fail hemolumen.Refusal { code: reply.code.clone(), message: reply.message.clone() } }
+    hemolumen.read_catalog(home) ?? { fail hemolumen.Refusal { code: "unreadable", message: "Cannot read the photo library. Inspect recovery copies with hemolumen recover." } }
+}

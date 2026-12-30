@@ -5,5 +5,8 @@
   "preview_p95": 40,
   "slider_p50": 25,
   "slider_p95": 50,
+  "noise_p95": 100,
+  "pan_p95": 100,
+  "straighten_p95": 100,
   "autosave": 16.67
 }

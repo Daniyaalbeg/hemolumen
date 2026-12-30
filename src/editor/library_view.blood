@@ -94,6 +94,7 @@ priv fn sources(a: App, mut v: ui.View<Msg>) {
         words(mut v, "guide", "Search examples", 12.0, ui.FACE_MEDIUM, INK)
         words(mut v, "example", "camera:sony  iso>=800", 11.5, ui.FACE_REGULAR, SOFT)
         words(mut v, "example2", "date:2025-04  lens:35mm", 11.5, ui.FACE_REGULAR, SOFT)
+        words(mut v, "example3", "faces  person:sam  tag:beach", 11.5, ui.FACE_REGULAR, SOFT)
     }
 }
 

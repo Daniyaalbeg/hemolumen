@@ -1,0 +1,84 @@
+namespace hemolumen
+
+priv struct VersionPanel {
+    owner: u64 = 0
+    name: str = ""
+    items: Vec<Version> = []
+    pending: Option<VersionAction> = .None
+}
+
+pub enum VersionAction {
+    Save(u64)
+    Apply { id: u64, name: str }
+    Update { id: u64, name: str, from: str, undo: bool }
+}
+
+priv fn version_io(mut a: App) needs { std.sys.Fs, LibRaw } {
+    let pending = std.mem.replace(mut a.styles.versions.pending, Option<VersionAction>.None)
+    if !a.styles.show || !(a.mode is .Photo) { return }
+    let .Some(i) = a.current() else { return }
+    let work = a.photos[i].work
+    let id = if a.photos[i].sure { work.id } else { 0 }
+    if a.styles.versions.owner != id {
+        a.styles.versions = VersionPanel { owner: id }
+        a.fresh = true
+        if id != 0 {
+            a.styles.versions.items = versions(a.styles.home,id) ?? { a.note = "Cannot read saved versions"; return }
+        }
+    }
+    let .Some(action) = move pending else { return }
+    a.fresh = true
+    let expected = match action { .Save(n) => n, .Apply { id: n, .. } | .Update { id: n, .. } => n }
+    if id == 0 || id != expected || (read_card(a.photos[i].path) ?? Card {}).id != id {
+        a.note = "Photo changed · reopen the folder"
+        return
+    }
+    try {
+        match action {
+            .Save(_) => {
+                let name = a.styles.versions.name.trim()
+                add_version(a.styles.home,name,work)?
+                a.styles.versions.name = ""
+                a.styles.versions.items = versions(a.styles.home,id)?
+                a.note = "Saved version $name"
+            }
+            .Apply { name, .. } => {
+                let restored = version_edit(a.styles.home,id,name)?
+                if work.edit != restored { checkpoint(mut a); change(mut a,restored); a.replan = true }
+                a.note = "Restored $name"
+            }
+            .Update { name, from, undo, .. } => {
+                let .Some(entry) = read_line(from) else { a.note = "Cannot read version"; return }
+                if !undo && entry.1.edit == work.edit { a.note = "$name already matches"; return }
+                update_version(a.styles.home,name,entry.1,if undo { .None } else { .Some(work) },false)?
+                a.styles.versions.items = versions(a.styles.home,id)?
+                a.note = if undo { "Undid update to $name" } else { "Updated $name" }
+            }
+        }
+    } catch { Refusal { message, .. } => a.note = move message }
+}
+
+priv fn version_panel(state: VersionPanel, mut v: ui.View<Msg>) {
+    section(mut v,"versions","Versions of this photo") { mut v =>
+        if state.owner == 0 { words(mut v,"busy","Reading photo…",11.0,ui.FACE_REGULAR,SOFT); return }
+        v.row("add",ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+            let st = entry_style(mut v)
+            v.field("name","Version name",state.name,ui.FieldSpec { style: st,h: .Fixed(30.0) }) { move name => .VersionName(move name) }
+            tool(mut v,"save","Save",true,.Version(.Save(state.owner)))
+        }
+        words(mut v,"hint","Update saves your current edit to that copy.",11.0,ui.FACE_REGULAR,SOFT)
+        for i in 0..state.items.len() {
+            v.col_ix(i,ui.Box { w: .Fill,gap: 3.0 }) { mut v =>
+                let item = state.items[i]
+                words(mut v,"label",shortened(item.name,32),12.0,ui.FACE_REGULAR,INK)
+                v.row("actions",ui.Box { w: .Fill,gap: 4.0,align: .Center }) { mut v =>
+                    tool(mut v,"apply","Restore",false,.Version(.Apply { id: state.owner, name: item.name.clone() }))
+                    tool(mut v,"update","Update",false,.Version(.Update { id: state.owner, name: item.name.clone(), from: item.line.clone(), undo: false }))
+                    if !item.past.is_empty() {
+                        tool(mut v,"undo","Undo",false,.Version(.Update { id: state.owner, name: item.name.clone(), from: item.line.clone(), undo: true }))
+                    }
+                }
+            }
+        }
+    }
+}

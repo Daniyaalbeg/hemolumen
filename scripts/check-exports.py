@@ -31,6 +31,24 @@ def main(app, raw, root):
     with Image.open(root / "ramp.jpg") as im:
         assert im.size == (480, 320)
     before = render("before.jpg")
+    delivery = root / "website.json"
+    publish = ["export", raw, "--to", root, "--json", "--resume"]
+    marked = json.loads(run(*publish, "--name", "Test-{index}-{name}", "--watermark", "© Studio",
+                            "--size", "480", "--format", "png", "--save-settings", delivery))
+    target = Path(marked["files"][0]["file"])
+    assert target.name == f"Test-0001-{raw.stem}.png"
+    again = [*publish, "--settings", delivery]
+    assert json.loads(run(*again))["reused"] == 1
+    unmarked = json.loads(run(*publish, "--format", "png", "--size", "480"))
+    with Image.open(target) as stamped, Image.open(unmarked["files"][0]["file"]) as plain:
+        box = ImageChops.difference(stamped.convert("RGB"), plain.convert("RGB")).getbbox()
+        assert box and box[0] > stamped.width / 2 and box[1] > stamped.height * .8, box
+    original = target.read_bytes()
+    changed = original[:-1] + bytes([original[-1] ^ 1])
+    target.write_bytes(changed)
+    assert json.loads(run(*again))["reused"] == 0 and target.read_bytes() == changed
+    run(*publish, "--name", "../bad", ok=False)
+    run(*publish, "--save-settings", delivery, ok=False)
     file = root / "layers.json"
     for bad in ([{"kind": "brush", "points": [{"x": -1, "y": 1}]}],
                 [{"kind": "unknown"}], [{"kind": "linear"}] * 9):
@@ -43,6 +61,7 @@ def main(app, raw, root):
     run("set", raw, "--masks", file, "--dry-run")
     assert json.loads(run("masks", raw)) == []
     run("set", raw, "--masks", file)
+    assert json.loads(run(*again))["reused"] == 0
     saved = json.loads(run("masks", raw, "--json"))["masks"]
     assert len(saved) == 4 and len(saved[0]["points"]) == 2
     after = render("after.jpg")

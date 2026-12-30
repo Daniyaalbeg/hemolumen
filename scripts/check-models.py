@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 from PIL import Image, ImageChops, ImageStat
+from check_generation import check_generation
 
 ASTRONAUT = 'https://raw.githubusercontent.com/scikit-image/scikit-image/v0.22.0/skimage/data/astronaut.png'
 
@@ -54,6 +55,34 @@ def check(app, sony, root):
     def layers(photo):
         return run('masks', photo, offline=True)['masks']
 
+    # Visual search also works with the originals disconnected. A second,
+    # slightly darker copy should be closer to the portrait than the landscape.
+    copy = root / 'studio.raw'
+    copy.write_bytes(bytes(v*9//10 for v in portrait.read_bytes()))
+    copy.with_suffix('.size').write_text("512 512")
+    dry = run("tag", portrait, "--visual", "--dry-run")
+    assert dry["dry_run"] and dry["photos"][0]["faces"] > 0
+    assert not (root / "home/visual-v1").exists() and run("library")["total"] == 0
+    indexed = run("tag", portrait, copy, sony, "--visual")
+    assert indexed["photos"][0]["faces"] >= 1
+    copy.rename(root / "detached")
+    close = run("similar", portrait)["photos"]
+    assert close[0]["path"] == str(copy) and close[0]["similarity"] > close[1]["similarity"]
+    assert run("similar", portrait, "--face", "1")["photos"][0]["path"] == str(copy)
+    run("people", portrait, "--face", "1", "--name", "Studio")
+    run("people", portrait, "--face", "1", "--name", "Wrong", ok=False)
+    assert run("people")["people"] == ["Studio"]
+    group = run("people", "--name", "Studio")
+    assert group["examples"] == 1 and len(group["confirmed"]) == 1, group
+    assert group["suggestions"] and group["suggestions"][0]["path"] == str(copy), group
+    assert run("library", "person:studio")["total"] == 1
+    run("xmp", portrait, "-o", root / "portrait.xmp")
+    assert "Studio" not in (root / "portrait.xmp").read_text()
+    run("people", portrait, "--face", "1", "--forget")
+    assert run("library", "person:studio")["total"] == 0
+    run("tag", portrait, "--keyword", "NASA")
+    assert run("library", "faces", "tag:nasa")["total"] == 1
+    print("Passed offline visual search, people suggestions, private labels and keyword filtering.")
     base = render(portrait)
     regions = {}
     for kind in ('people', 'skin', 'hair', 'portrait', 'vegetation', 'sky'):
@@ -106,6 +135,7 @@ def check(app, sony, root):
     run('set', portrait, '--masks', masks, offline=True)
     assert ImageChops.difference(filled, render(portrait)).getbbox() is None
     print('Passed semantic masks, portrait, generation, failure, dry run, undo, offline replay and PNG export.')
+    check_generation(app, portrait, sony)
 
 
 if __name__ == '__main__':

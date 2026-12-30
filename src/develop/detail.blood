@@ -18,11 +18,32 @@ pub fn take_frame(move s: Scene, c: Crop, w: u64, h: u64) -> Scene needs { std.t
 /// A cache belongs to one framed scene. Replace it when changing the source,
 /// orientation, lens correction, crop or output size. Colour edits reuse both passes.
 pub struct Detail {
+    colors: ColorCache = ColorCache {}
     quiet: Scene = Scene {}
     quiet_for: Option<Calm> = .None
     fit: Scene = Scene {}
     fit_for: Option<Edge> = .None
     base: f32 = 0.0
+}
+
+// Exclude only settings handled by the matrix and tone curve. New settings
+// invalidate the cache by default. A missing LUT must never reuse a prior LUT.
+priv struct ColorCache {
+    key: Edit = Edit {}
+    srgb: bool = false
+    profile: i32 = 0
+    edge: u64 = 0
+    table: Vec<f32> = []
+}
+
+priv fn take_cube(mut c: ColorCache, e: Edit, assets: Assets, srgb: bool) -> Vec<f32> {
+    let key = Edit { exposure: 0.0, contrast: 0.0, shadows: 0.0, highlights: 0.0, whites: 0.0,
+                     blacks: 0.0, temp: 0.0, tint: 0.0, ..e }
+    if key != c.key || c.srgb != srgb || c.profile != assets.profile || c.edge != assets.lut.edge {
+        c = ColorCache { key, srgb, profile: assets.profile, edge: assets.lut.edge }
+        return []
+    }
+    std.mem.replace(mut c.table,[])
 }
 
 @derive(Copy)
@@ -49,15 +70,21 @@ pub fn finish_frame(mut plain: Scene, mut d: Detail, reuse: Reuse, e: Edit, base
     let h = plain.h
     let edge = e.edge(w.to_f32() / full_width.to_f32())
     settle_noise(mut d, mut plain, e.calm(full_width.to_f32() / w.to_f32()), reuse)
-    let r = styled(e, d.quiet, base, lut, srgb)
-    if edge.idle() { draw_frame(d.quiet, r, mut out); return }
-    if d.fit_for != .Some(edge) || d.base != base {
-        d.fit = sharpen(d.quiet, edge, base, 0, 0, w, h)
-        d.fit_for = .Some(edge)
-        d.base = base
+    let r = if reuse is .Keep {
+        let table = take_cube(mut d.colors,e,lut,srgb)
+        style_with_cube(e,d.quiet,base,lut,srgb,move table)
+    } else { styled(e,d.quiet,base,lut,srgb) }
+    if edge.idle() { draw_frame(d.quiet, r, mut out) }
+    else {
+        if d.fit_for != .Some(edge) || d.base != base {
+            d.fit = sharpen(d.quiet, edge, base, 0, 0, w, h)
+            d.fit_for = .Some(edge)
+            d.base = base
+        }
+        if reuse is .Release { d.quiet = Scene {} }
+        draw_frame(d.fit, r, mut out)
     }
-    if reuse is .Release { d.quiet = Scene {} }
-    draw_frame(d.fit, r, mut out)
+    if reuse is .Keep { d.colors.table = move r.cube }
 }
 
 /// A rectangle with `m` pixels more on every side, as far as the photo goes.

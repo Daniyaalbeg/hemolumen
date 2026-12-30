@@ -53,13 +53,14 @@ priv fn inpaint(scene: Scene, base: f32, m: Layer) -> Fill needs { Imaging } fai
     move area
 }
 
-pub fn generate_fill(path: str, e: Edit, layer: Layer) -> Fill
+pub fn generate_fill(path: str, e: Edit, layer: Layer, expected: u64) -> Fill
     needs { Imaging, std.sys.Fs, LibRaw, std.tasks.Tasks } fails { std.sys.IoError, Unreadable }
 {
     if layer.kind != "remove" || layer.points.is_empty() || !layer.enabled { fail Unreadable {} }
     let fd = std.sys.Fs.open(path,.Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let head = read_head(fd,path)?
+    if head.id != expected { fail Unreadable {} }
     let (scene,base,_) = develop_raw(fd,mut head,Edit { lens: e.lens },false,.Blood)?
     inpaint(scene,base,layer)?
 }

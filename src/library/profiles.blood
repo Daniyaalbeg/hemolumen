@@ -13,13 +13,14 @@ priv fn calibration_path(home: str, camera: str) -> str {
 pub fn save_calibration(home: str, camera: str, e: Edit) -> bool needs { std.sys.Fs } {
     if camera == "" { return false }
     let bytes = std.json.encode(CameraProfile { camera: camera.clone(), red: e.primary[0], green: e.primary[1], blue: e.primary[2] })
-    try { std.sys.Fs.write_atomic(calibration_path(home,camera),bytes)? } catch { std.sys.IoError { .. } => return false }
+    try { protected_write(home, std.path.file_name(calibration_path(home,camera)) ?? "", bytes)? } catch { std.sys.IoError { .. } | Unreadable { .. } => return false }
     true
 }
 
 pub fn calibration(home: str, camera: str) -> Option<[f32;3]> needs { std.sys.Fs } {
     if camera == "" { return .None }
     let bytes = std.sys.Fs.read(calibration_path(home,camera)) ?? []
+    if !known_copy(home,std.path.file_name(calibration_path(home,camera)) ?? "",bytes) { return .None }
     let p = try { std.json.decode_bytes<CameraProfile>(bytes)? } catch { std.json.Bad { .. } => return .None }
     if p.camera != camera { return .None }
     let primary = [p.red,p.green,p.blue]
